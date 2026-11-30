@@ -2,6 +2,7 @@
 import math
 
 import httpx
+import numpy as np
 import pytest
 import trimesh
 
@@ -187,7 +188,7 @@ def hill_with_tower() -> trimesh.Trimesh:
 def test_contour_walls_of_off_center_tower_stay_in_one_piece(fastening):
     # раньше разрез шёл через центр основания: у одной половины выше холма оставались
     # отдельно стоящие ушки-пластины и полоска стенки — на печати они ломались
-    r = mold.make_mold(hill_with_tower(), "silicone_box", {"shape": "contour", "fastening": fastening})
+    r = mold.make_mold(hill_with_tower(), "silicone_box", {"shape": "contour", "fastening": fastening, "tier_h": 0})
     assert not r.info["wall_breaks_mm"] and not r.warnings
     h1, h2 = r.parts
     for p in (h1, h2):
@@ -199,3 +200,92 @@ def test_contour_walls_of_off_center_tower_stay_in_one_piece(fastening):
         top = m.slice(m.bounding_box()[5] - 5).bounds()
         assert top[3] - top[1] < 60, p.name
     assert (mold.to_manifold(h1.mesh) ^ mold.to_manifold(h2.mesh)).volume() < 0.01
+
+
+@pytest.mark.parametrize("shape", ["contour", "box"])
+@pytest.mark.parametrize("fastening", ["clips", "bolts"])
+def test_tall_walls_are_split_into_tiers_that_stack(shape, fastening):
+    # высокие тонкие стенки на A1 (стол ездит) раскачиваются и к концу печати трескаются:
+    # программа делит их на ярусы, верхний входит в бортик нижнего
+    r = mold.make_mold(hill_with_tower(), "silicone_box", {"shape": shape, "fastening": fastening})
+    n = r.info["tiers"]
+    assert n == 2 and len(r.parts) == 4 and not r.warnings
+    assert "ярус" in " ".join(r.info["steps"])
+    ms = [mold.to_manifold(p.mesh) for p in r.parts]
+    for p, m in zip(r.parts, ms):
+        assert p.mesh.is_watertight and len(p.mesh.split(only_watertight=False)) == 1, p.name
+        assert p.size_mm[2] <= 120, p.name
+        assert p.overhang_cm2 < mold.SUPPORT_MIN_CM2, p.name
+        assert not mold.wall_breaks(m), p.name
+    # детали в сборе нигде не пересекаются, бортик нижнего яруса заходит на верхний
+    for i in range(4):
+        for j in range(i + 1, 4):
+            assert (ms[i] ^ ms[j]).volume() < 0.01, (r.parts[i].name, r.parts[j].name)
+    low_top = max(m.bounding_box()[5] for m in ms[:2])
+    up_bottom = min(m.bounding_box()[2] for m in ms[2:])
+    assert low_top - up_bottom == pytest.approx(mold.TIER_J, abs=0.1)
+    # и без щелей: в сборе на любой высоте стенка — замкнутое кольцо вокруг полости
+    whole = mold.Manifold.batch_boolean(ms, mold.OpType.Add)
+    bb = whole.bounding_box()
+    z = 1.0
+    while z < bb[5] - 4:
+        holes = 0
+        for poly in whole.slice(z).to_polygons():
+            x, y = poly[:, 0], poly[:, 1]
+            holes += 0.5 * float((x * (np.roll(y, -1)) - y * (np.roll(x, -1))).sum()) < -100
+        assert holes >= 1, z
+        z += 3.0
+
+
+def cup() -> trimesh.Trimesh:
+    """Стакан-подсвечник: Ø60 × 50, полость Ø40 глубиной 35 со скруглённым дном."""
+    body = mold.Manifold.cylinder(50, 30, 30, 96)
+    hole = mold.Manifold.cylinder(35, 20, 20, 96).translate((0, 0, 15 + 5)) + \
+        mold.Manifold.sphere(20, 96).scale((1, 1, 0.5)).translate((0, 0, 20))
+    return mold.to_trimesh(body - hole)
+
+
+def plug_clearance(model: mold.Manifold, plug: mold.Manifold, d: float) -> int:
+    """Сколько раз заглушка, раздутая «шаром» радиуса d, задевает модель (по срезам)."""
+    from manifold3d import JoinType
+    hits = 0
+    bb = plug.bounding_box()
+    for z in np.arange(bb[2] - d, model.bounding_box()[5], 0.5):
+        ms = model.slice(z)
+        for t in np.arange(-d, d + 0.01, 0.5):
+            ps = plug.slice(z + t)
+            if ps.is_empty():
+                continue
+            if (ps.offset(math.sqrt(max(0.0, d * d - t * t)), JoinType.Round, 2.0, 16) ^ ms).area() > 0.05:
+                hits += 1
+    return hits
+
+
+@pytest.mark.parametrize("shape", ["contour", "box"])
+def test_cup_gets_plug_with_5mm_gap(shape):
+    # полость сверху: заглушка на 5 мм меньше полости со всех сторон и до дна — силикон затекает в зазор
+    r = mold.make_mold(cup(), "silicone_box", {"shape": shape})
+    assert r.info["plug_gap_mm"] == 5 and not r.warnings
+    plug = next(p for p in r.parts if p.name == "Заглушка полости")
+    assert plug.mesh.is_watertight and len(plug.mesh.split(only_watertight=False)) == 1
+    assert plug.overhang_cm2 < mold.SUPPORT_MIN_CM2
+    assert "заглушк" in " ".join(r.info["steps"]) and "5 мм" in " ".join(r.info["steps"])
+    P = mold.to_manifold(plug.mesh).rotate((180, 0, 0))          # деталь лежит для печати — ставим как в сборке
+    for w in r.parts:
+        if w is not plug:
+            assert (P ^ mold.to_manifold(w.mesh)).volume() < 0.01, w.name
+    M = mold.centered(mold.to_manifold(cup()))
+    p2 = mold.cup_plug(M, 5.0, M.bounding_box()[5] + 11, None, 4.0)
+    assert plug_clearance(M, p2, 4.9) == 0          # нигде не ближе 5 мм
+    assert plug_clearance(M, p2, 5.5) > 0           # и не больше, чем нужно: 5 мм
+    # силикона меньше на объём заглушки
+    r0 = mold.make_mold(cup(), "silicone_box", {"shape": shape, "plug_gap": 0})
+    assert len(r0.parts) == len(r.parts) - 1
+    assert r.info["silicone_cm3"] < r0.info["silicone_cm3"] - 10
+
+
+def test_solid_model_has_no_plug_and_thin_cover_warns():
+    r = mold.make_mold(vase(), "silicone_box", {"shape": "contour"})
+    assert not any(p.name.startswith("Заглушка") for p in r.parts) and r.info["plug_gap_mm"] == 0
+    r = mold.make_mold(cup(), "silicone_box", {"shape": "contour", "over": 1})
+    assert any("не соединится" in w for w in r.warnings)
