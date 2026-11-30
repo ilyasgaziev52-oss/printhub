@@ -719,7 +719,7 @@ async function moldDialog(id) {
         <label class="field">Силикон над моделью, мм<input name="over" type="number" value="8" step="0.5" min="3"></label>
         <label class="field">Стенки опалубки, мм<input name="wall" type="number" value="2.4" step="0.2" min="1.2"></label>
         <label class="field">Крепление стенок<select name="fastening">
-          <option value="clips" selected>прищепки / зажимы</option><option value="bolts">болты M3</option><option value="none">без креплений</option></select></label>
+          <option value="printed" selected>печатные скобы</option><option value="clips">прищепки / зажимы</option><option value="bolts">болты M3</option><option value="none">без креплений</option></select></label>
       </div>
       <div class="checks">
         <label title="Обычно не нужно — стенки ставятся на ровный стол вокруг модели"><input type="checkbox" name="with_base"> печатать дно</label>
@@ -770,7 +770,7 @@ async function moldDialog(id) {
       ? `<li>Силикона: <b>${fmtNum(i.silicone_g, 0)} г</b> (${fmtNum(i.silicone_cm3, 0)} см³), с запасом 10% — <b>${fmtNum(i.silicone_g_with_reserve, 0)} г</b></li>
          ${i.box_silicone_g ? `<li>Экономия: <b>${i.saved_pct}%</b> — прямоугольному коробу понадобилось бы ${fmtNum(i.box_silicone_g, 0)} г</li>` : ''}
          <li>Уровень заливки: ${fmtNum(i.fill_height_mm, 0)} мм от дна, ${i.shape === 'contour' ? 'по низу' : 'внутри'} ${i.inner_mm.slice(0, 2).join(' × ')} мм</li>
-         ${i.tiers > 1 ? `<li>Стенки высокие — разделены на <b>${i.tiers} ${i.tiers < 5 ? 'яруса' : 'ярусов'}</b> по ~${fmtNum(i.inner_mm[2] / i.tiers, 0)} мм: на стыках фланцы — штырьки нижнего входят в отверстия верхнего, фланцы стягиваются зажимами. Высокие тонкие стенки на принтере с ездящим столом (A1) раскачиваются и трескаются к концу печати, низкие ярусы печатаются надёжно</li>` : ''}
+         ${i.tiers > 1 ? `<li>Стенки высокие — разделены на <b>${i.tiers} ${i.tiers < 5 ? 'яруса' : 'ярусов'}</b> по ~${fmtNum(i.inner_mm[2] / i.tiers, 0)} мм: на стыках шип нижнего яруса входит в паз верхнего по всему кругу, через стык — печатная скоба. Высокие тонкие стенки на принтере с ездящим столом (A1) раскачиваются и трескаются к концу печати, низкие ярусы печатаются надёжно</li>` : ''}
          ${i.plug_gap_mm ? `<li>У модели полость сверху — добавлена <b>заглушка</b> с зазором ${fmtNum(i.plug_gap_mm, 0)} мм до модели со всех сторон и до дна: туда затечёт силикон</li>` : ''}`
       : `<li>Разъём: <b>${esc(i.split_desc || `на высоте ${fmtNum(i.split_mm, 1)} мм`)}</b>${i.split_auto && i.split_axis === 'z' ? ' (по самому широкому месту)' : ''}</li>
          ${i.undercut_by_axis && Object.keys(i.undercut_by_axis).length > 1 ? `<li class="muted">Поднутрения: ${Object.entries(i.undercut_by_axis).map(([a, v]) => `${a === 'z' ? 'горизонт.' : 'поперёк ' + a.toUpperCase()} — ${fmtNum(v, 1)} см²`).join(', ')}</li>` : ''}

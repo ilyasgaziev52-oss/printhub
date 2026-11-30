@@ -17,15 +17,20 @@ def vase() -> trimesh.Trimesh:
                                  engine="manifold")
 
 
+def walls_of(r):
+    """Детали опалубки без печатных скоб (скобы — несколько отдельных тел на одном столе)."""
+    return [p for p in r.parts if not p.name.startswith("Скобы")]
+
+
 def test_silicone_box():
     cyl = trimesh.creation.cylinder(radius=10, height=40, sections=64).apply_translation([5, 7, 20])
     r = mold.make_mold(cyl, "silicone_box", {"gap": 8, "over": 8, "shape": "box"})
-    assert [p.name for p in r.parts] == ["Стенка — половина 1", "Стенка — половина 2"]   # без дна — ставится на стол
-    for p in r.parts:
+    assert [p.name for p in r.parts] == ["Стенка — половина 1", "Стенка — половина 2", "Скобы — 4 шт."]   # без дна
+    for p in walls_of(r):
         assert p.mesh.is_watertight and len(p.mesh.split(only_watertight=False)) == 1, p.name
         assert p.mesh.bounds[0][2] == pytest.approx(0, abs=1e-3)                         # ровный низ
     rb = mold.make_mold(cyl, "silicone_box", {"gap": 8, "over": 8, "with_base": True, "shape": "box"})
-    assert [p.name for p in rb.parts] == ["Дно опалубки", "Стенка — половина 1", "Стенка — половина 2"]
+    assert [p.name for p in rb.parts] == ["Дно опалубки", "Стенка — половина 1", "Стенка — половина 2", "Скобы — 4 шт."]
     assert all(p.mesh.is_watertight for p in rb.parts)
     i = r.info
     assert i["inner_mm"][:2] == [36.0, 36.0] and i["fill_height_mm"] == 48.0
@@ -84,18 +89,20 @@ async def test_mold_endpoint(tmp_path):
 
 
 def test_silicone_box_fastening():
-    """По умолчанию — ушки под прищепки (тонкие, без отверстий); болты — толще и с отверстиями; можно без креплений."""
+    """По умолчанию — печатные скобы; прищепки — ушки тоньше и короче; болты — толще и с отверстиями; можно без креплений."""
     cyl = trimesh.creation.cylinder(radius=10, height=30, sections=64).apply_translation([0, 0, 15])
-    clips = mold.make_mold(cyl, "silicone_box", {})
+    printed = mold.make_mold(cyl, "silicone_box", {})
+    clips = mold.make_mold(cyl, "silicone_box", {"fastening": "clips"})
     bolts = mold.make_mold(cyl, "silicone_box", {"fastening": "bolts"})
     plain = mold.make_mold(cyl, "silicone_box", {"fastening": "none"})
+    assert "4 печатные скобы" in printed.info["bolts"] and printed.info["clips"] == 4
     assert "прищепк" in clips.info["bolts"] and "M3" in bolts.info["bolts"] and plain.info["bolts"] == ""
     v = lambda r: r.parts[0].mesh.volume                            # noqa: E731  ушки под болты толще, чем под прищепки
     assert v(bolts) > v(clips) > v(plain)
     assert clips.parts[0].mesh.extents[1] > plain.parts[0].mesh.extents[1] + 15          # ушки торчат с двух сторон
-    for r in (clips, bolts, plain):
-        assert all(p.mesh.is_watertight and len(p.mesh.split(only_watertight=False)) == 1 for p in r.parts)
-    assert any("прищепк" in s for s in clips.info["steps"])
+    for r in (printed, clips, bolts, plain):
+        assert all(p.mesh.is_watertight and len(p.mesh.split(only_watertight=False)) == 1 for p in walls_of(r))
+    assert any("прищепк" in s for s in clips.info["steps"]) and any("скобы" in s for s in printed.info["steps"])
     assert mold.make_mold(cyl, "silicone_box", {"bolts": True}).info["bolts"].startswith("4 болта")   # старый параметр
 
 
@@ -114,7 +121,7 @@ def test_contour_mold_saves_silicone():
     r = mold.make_mold(tower, "silicone_box", {"gap": 7})
     i = r.info
     assert i["shape"] == "contour" and i["saved_pct"] >= 40 and i["silicone_g"] < i["box_silicone_g"]
-    for p in r.parts:
+    for p in walls_of(r):
         assert p.mesh.is_watertight and len(p.mesh.split(only_watertight=False)) == 1
     # объём силикона ≈ «модель + отступ 7 мм» по слоям минус модель — в разумных пределах
     assert 0.2 * i["box_silicone_g"] < i["silicone_g"] < 0.7 * i["box_silicone_g"]
@@ -210,28 +217,26 @@ def test_tall_walls_are_split_into_tiers_that_stack(shape, fastening):
     r = mold.make_mold(hill_with_tower(), "silicone_box", {"shape": shape, "fastening": fastening})
     n = r.info["tiers"]
     assert n == 2 and len(r.parts) == 4 and not r.warnings
-    assert "ярус" in " ".join(r.info["steps"]) and "фланцы" in " ".join(r.info["steps"])
+    assert "ярус" in " ".join(r.info["steps"]) and "паз верхнего" in " ".join(r.info["steps"])
     ms = [mold.to_manifold(p.mesh) for p in r.parts]
     for p, m in zip(r.parts, ms):
         assert p.mesh.is_watertight and len(p.mesh.split(only_watertight=False)) == 1, p.name
         assert p.size_mm[2] <= 120, p.name
         assert p.overhang_cm2 < mold.SUPPORT_MIN_CM2, p.name
         assert not mold.wall_breaks(m), p.name
-    # детали в сборе нигде не пересекаются; ярусы стоят фланец на фланец, штырьки нижнего — в отверстиях верхнего
+    # детали в сборе нигде не пересекаются; ярусы стоят фланец на фланец, шип нижнего — в пазу верхнего
     for i in range(4):
         for j in range(i + 1, 4):
             assert (ms[i] ^ ms[j]).volume() < 0.01, (r.parts[i].name, r.parts[j].name)
     zt = min(m.bounding_box()[2] for m in ms[2:])
     low_top = max(m.bounding_box()[5] for m in ms[:2])
-    assert low_top - zt == pytest.approx(mold.PIN_H, abs=0.05)
+    assert low_top - zt == pytest.approx(mold.RIDGE_H, abs=0.2)
     for lo_, up_ in ((ms[0], ms[2]), (ms[1], ms[3])):
         a, b = lo_.slice(zt - 0.5), up_.slice(zt + 0.5)
-        flange = (a ^ b).area()
-        assert flange > 200, flange                                  # фланцы лежат друг на друге — есть что зажать
-        pins = [c for c in lo_.slice(zt + 1.0).decompose()]
-        assert len(pins) >= 1, "нет штырьков"
-        for c in pins:                                               # каждый штырёк — в отверстии верхнего фланца
-            assert (c ^ b).area() < 0.01
+        assert (a ^ b).area() > 200                                  # фланцы лежат друг на друге — есть что зажать
+        ridge = lo_.slice(zt + 0.5)
+        assert ridge.area() > 100                                    # шип идёт по всему стыку
+        assert (ridge ^ b).area() < 0.01                             # и сидит в пазу верхнего фланца
     # и без щелей: в сборе на любой высоте стенка — замкнутое кольцо вокруг полости
     whole = mold.Manifold.batch_boolean(ms, mold.OpType.Add)
     bb = whole.bounding_box()
@@ -279,16 +284,17 @@ def test_cup_gets_plug_with_5mm_gap(shape):
     assert plug.overhang_cm2 < mold.SUPPORT_MIN_CM2
     assert "заглушк" in " ".join(r.info["steps"]) and "5 мм" in " ".join(r.info["steps"])
     P = mold.to_manifold(plug.mesh).rotate((180, 0, 0))          # деталь лежит для печати — ставим как в сборке
-    for w in r.parts:
+    for w in walls_of(r):
         if w is not plug:
             assert (P ^ mold.to_manifold(w.mesh)).volume() < 0.01, w.name
+    assert (P ^ r.assembly["clips"]).volume() < 0.01          # вилки планки и печатные скобы не мешают друг другу
     M = mold.centered(mold.to_manifold(cup()))
     p2 = mold.cup_plug(M, 5.0, M.bounding_box()[5] + 11, None, 4.0)
     assert plug_clearance(M, p2, 4.9) == 0          # нигде не ближе 5 мм
     assert plug_clearance(M, p2, 5.5) > 0           # и не больше, чем нужно: 5 мм
     # силикона меньше на объём заглушки
     r0 = mold.make_mold(cup(), "silicone_box", {"shape": shape, "plug_gap": 0})
-    assert len(r0.parts) == len(r.parts) - 1
+    assert len(walls_of(r0)) == len(walls_of(r)) - 1
     assert r.info["silicone_cm3"] < r0.info["silicone_cm3"] - 10
 
 
@@ -297,3 +303,29 @@ def test_solid_model_has_no_plug_and_thin_cover_warns():
     assert not any(p.name.startswith("Заглушка") for p in r.parts) and r.info["plug_gap_mm"] == 0
     r = mold.make_mold(cup(), "silicone_box", {"shape": "contour", "over": 1})
     assert any("не соединится" in w for w in r.warnings)
+
+
+@pytest.mark.parametrize("shape", ["contour", "box"])
+def test_printed_clips_hold_halves_and_tiers(shape):
+    # без канцелярских зажимов: печатные скобы на ушках; скоба через стык ярусов держит и ярусы
+    r = mold.make_mold(hill_with_tower(), "silicone_box", {"shape": shape})
+    assert r.info["tiers"] == 2 and 2 * 2 * 1 + 2 <= r.info["clips"] <= 2 * 2 * 2 + 2   # 1–2 на стык половин в ярусе + через стык
+    clips = next(p for p in r.parts if p.name.startswith("Скобы"))
+    assert clips.mesh.is_watertight and len(clips.mesh.split(only_watertight=False)) == r.info["clips"]
+    assert clips.overhang_cm2 < mold.SUPPORT_MIN_CM2 and clips.size_mm[2] <= 24.5
+    at = r.assembly["clips"]                                                # скобы на местах, без натяга
+    walls = [mold.to_manifold(p.mesh) for p in walls_of(r)]
+    for w, p in zip(walls, walls_of(r)):
+        assert (at ^ w).volume() < 0.05, p.name                             # садятся на ушки, ничего не задевают
+    # выступы скоб — в канавках ушков: скоба, раздутая на выступ, без канавок задевала бы ушки
+    whole = mold.Manifold.batch_boolean(walls, mold.OpType.Add)
+    assert len(at.decompose()) == r.info["clips"]                            # скобы не наезжают друг на друга
+    # скоба через стык охватывает оба яруса
+    zt = min(m.bounding_box()[2] for m, p in zip(walls, walls_of(r)) if p.name.startswith("Ярус 2"))
+    across = [c for c in at.decompose() if c.bounding_box()[2] < zt - 3 and c.bounding_box()[5] > zt + 3]
+    assert len(across) == 2
+    for c in across:
+        lo = whole ^ mold.box(-1e4, 1e4, -1e4, 1e4, -1e4, zt)
+        up = whole ^ mold.box(-1e4, 1e4, -1e4, 1e4, zt, 1e4)
+        grow = c.scale((0.95, 1.0, 1.0))                                    # щёки чуть внутрь — касаются ушков обоих ярусов
+        assert (grow ^ lo).volume() > 1 and (grow ^ up).volume() > 1

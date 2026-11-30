@@ -102,6 +102,7 @@ class MoldResult:
     parts: list[MoldPart]
     info: dict[str, Any]
     warnings: list[str]
+    assembly: dict[str, Any] = field(default_factory=dict)   # детали на своих местах в сборе (для проверок, не в файл)
 
     def to_dict(self) -> dict[str, Any]:
         return {"kind": self.kind, "info": self.info, "warnings": self.warnings,
@@ -146,18 +147,39 @@ def print_overhang(m: Manifold, layer: float = 0.2, reach: float = 0.3) -> tuple
     return round(tot / 100.0, 2), sorted(round(zz, 1) for _, zz in spots[:3])
 
 
-def layout(parts: list[MoldPart], gap: float = 8.0) -> list[tuple[MoldPart, tuple[float, float]]]:
-    """Раскладка деталей в ряд на столе (низ каждой — на z=0), центр ряда — в начале координат."""
-    placed, x = [], 0.0
+def layout(parts: list[MoldPart], gap: float = 8.0, bed: tuple[float, float] = (250.0, 250.0)
+           ) -> list[tuple[MoldPart, tuple[float, float]]]:
+    """Раскладка деталей на столе рядами (низ каждой — на z=0), всё вместе — по центру в начале координат.
+    Длинные детали ставятся вдоль Y; ряд переносится, когда не помещается по ширине стола (bed, мм)."""
     for p in parts:
-        lo, hi = p.mesh.bounds
-        p.mesh.apply_translation((-lo[0] + x, -(lo[1] + hi[1]) / 2, -lo[2]))
-        placed.append((p, (x + (hi[0] - lo[0]) / 2, 0.0)))
-        x += (hi[0] - lo[0]) + gap
-    shift = -(x - gap) / 2
-    for p, _ in placed:
-        p.mesh.apply_translation((shift, 0, 0))
-    return placed
+        ext = p.mesh.extents
+        if ext[0] > ext[1] + 1 and ext[0] > bed[0] * 0.5:        # длинной стороной вдоль Y — так больше влезает в ряд
+            p.mesh.apply_transform(trimesh.transformations.rotation_matrix(math.pi / 2, (0, 0, 1)))
+    order = sorted(parts, key=lambda p: -p.mesh.extents[1])
+    rows, row, w = [], [], 0.0
+    for p in order:
+        pw = p.mesh.extents[0]
+        if row and w + gap + pw > bed[0]:
+            rows.append(row)
+            row, w = [], 0.0
+        w += (gap if row else 0.0) + pw
+        row.append(p)
+    if row:
+        rows.append(row)
+    placed, y = {}, 0.0
+    total_d = sum(max(p.mesh.extents[1] for p in r) for r in rows) + gap * (len(rows) - 1)
+    for r in rows:
+        d = max(p.mesh.extents[1] for p in r)
+        rw = sum(p.mesh.extents[0] for p in r) + gap * (len(r) - 1)
+        x = -rw / 2
+        for p in r:
+            lo, hi = p.mesh.bounds
+            cy = total_d / 2 - y - d / 2
+            p.mesh.apply_translation((x - lo[0], cy - (lo[1] + hi[1]) / 2, -lo[2]))
+            placed[id(p)] = (x + (hi[0] - lo[0]) / 2, cy)
+            x += (hi[0] - lo[0]) + gap
+        y += d + gap
+    return [(p, placed[id(p)]) for p in parts]
 
 
 def to_3mf(parts: list[MoldPart], title: str, bed_center: tuple[float, float] = (128.0, 128.0)) -> bytes:
@@ -196,7 +218,7 @@ class SiliconeBoxOptions:
     over: float = 8.0          # слой силикона над моделью, мм
     wall: float = 2.4          # толщина стенки опалубки
     base: float = 3.0          # толщина дна
-    fastening: str = "clips"   # чем стягивать половины стенок: clips — прищепки/зажимы, bolts — болты M3, none
+    fastening: str = "printed"  # чем стягивать половины: printed — печатные скобы, clips — прищепки/зажимы, bolts — болты M3, none
     bolts: Optional[bool] = None  # старый параметр: True → болты, False → без креплений
     with_base: bool = False    # печатать дно; по умолчанию нет — стенки ставятся на ровный стол/доску
     density: float = 1.10      # плотность силикона, г/см³
@@ -222,7 +244,93 @@ def _apply_locks(halves: list[Manifold], locks: list[tuple[Manifold, Manifold]])
     return [halves[0] + t, halves[1] - g]
 
 
-FASTEN_TXT = {"clips": "прищепками или канцелярскими зажимами", "bolts": "болтами M3", "none": ""}
+FASTEN_TXT = {"printed": "печатными скобами", "clips": "прищепками или канцелярскими зажимами", "bolts": "болтами M3",
+              "none": ""}
+EARS = {"printed": (4.0, 14.0), "clips": (4.0, 10.0), "bolts": (6.0, 9.0), "none": (4.0, 10.0)}   # ушки: полутолщина, длина
+
+# печатные скобы: П-образная скоба надевается на пару ушков снаружи; щёки зажимают ушки с натягом,
+# выступы-ромбы на щеках входят в V-канавки ушков — скоба не сползает, а скоба через стык ярусов держит и ярусы
+CLIP_T, CLIP_PRE, CLIP_REACH, CLIP_GAP = 2.4, 0.15, 9.3, 0.2   # толщина щёк, натяг на сторону, глубина, зазор у торца
+BUMP, GROOVE = 0.6, 0.8                                       # выступ на щеке и глубина канавки на ушке, мм
+
+
+def _clips_word(n: int) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return "печатная скоба"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return "печатные скобы"
+    return "печатных скоб"
+
+
+def clip_height(tier: float) -> float:
+    return min(24.0, max(10.0, tier / 2 - 2))
+
+
+def _diamond(axis: str, r: float, length: float) -> Manifold:
+    """Призма с сечением-ромбом (полудиагональ r, грани под 45°) вдоль оси axis, по центру в начале координат."""
+    a = r * math.sqrt(2)
+    if axis == "y":
+        return Manifold.cube((a, length, a), True).rotate((0, 45, 0))
+    return Manifold.cube((a, a, length), True).rotate((0, 0, 45))
+
+
+def printed_clip(h: float, ear_w: float, pre: float = CLIP_PRE) -> Manifold:
+    """Скоба на пару ушков: торец ушков — y = 0, ушки x ∈ [−ear_w, ear_w], середина скобы — z = 0.
+    Щёки по бокам ушков (натяг pre на сторону), спинка за торцом; выступы на щеках — на z = ±h/4.
+    Печатается стоя, без поддержек (выступы и заходные фаски — под 45°)."""
+    xi, y0 = ear_w - pre, -CLIP_REACH
+    xo = xi + CLIP_T
+    c = box(-xo, xo, y0, CLIP_GAP + CLIP_T, -h / 2, h / 2) - box(-xi, xi, y0 - 1, CLIP_GAP, -h / 2 - 1, h / 2 + 1)
+    for sx in (-1, 1):
+        c -= _diamond("z", 0.8, h + 2).translate((sx * xi, y0, 0))                    # заходная фаска
+        for sz in (-1, 1):
+            c += _diamond("y", BUMP, CLIP_GAP - y0 - 1.2).translate((sx * xi, (y0 + 1.2 + CLIP_GAP) / 2, sz * h / 4))
+    return c
+
+
+def _clip_spots(tiers: list[float], h: float, top_reserve: float = 0.0) -> list[float]:
+    """Где скобы по высоте (середины): по одной через каждый стык ярусов, и в каждом ярусе по две на стык половин
+    (одна, если ярус низкий) — так, чтобы скобы не наезжали друг на друга."""
+    joints = tiers[1:-1]
+    zs = list(joints)
+    for za, zb in zip(tiers[:-1], tiers[1:]):
+        lo = za + (h + 1.0 if za in joints else h / 2 + 0.5)
+        hi = zb - (h + 1.0 if zb in joints else h / 2 + 0.5 + (top_reserve if zb == tiers[-1] else 0.0))
+        if hi - lo >= 2 * (h + 1.0):
+            zs += [lo + (hi - lo) / 4, lo + 3 * (hi - lo) / 4] if (hi - lo) / 2 >= h + 1.0 else [lo, hi]
+        elif hi - lo >= h + 1.0:
+            zs += [lo, hi]
+        else:
+            zs.append((lo + hi) / 2 if hi >= lo else (za + zb) / 2)
+    return sorted(zs)
+
+
+def _with_printed_clips(named: list[tuple[str, Manifold]], tiers: list[float], ear_w: float,
+                        ear_end, top_reserve: float = 0.0) -> tuple[list[tuple[str, Manifold]], Manifold, int, Manifold]:
+    """Канавки на ушках под выступы скоб и сами скобы. ear_end(sy, z) — где торец ушка (y) на высоте z.
+    Возвращает (детали с канавками, скобы для печати — сеткой, сколько скоб, скобы на местах без натяга — для проверки)."""
+    h = clip_height(min(b - a for a, b in zip(tiers[:-1], tiers[1:])))
+    clip = printed_clip(h, ear_w)
+    clip0 = printed_clip(h, ear_w, pre=0.0)
+    grooves, placed = [], []
+    for zc in _clip_spots(tiers, h, top_reserve):
+        for sy in (-1, 1):
+            ends = [ear_end(sy, z) for z in np.linspace(zc - h / 2, zc + h / 2, 13)]   # спинка — за самым длинным местом
+            ye = max(ends) if sy > 0 else min(ends)
+            placed.append((clip0 if sy > 0 else clip0.mirror((0, 1, 0))).translate((0, ye, zc)))
+            for dz in (-h / 4, h / 4):
+                for sx in (-1, 1):
+                    grooves.append(_diamond("y", GROOVE, CLIP_REACH + 1.7)
+                                   .translate((sx * ear_w, ye - sy * (CLIP_REACH + 1.7) / 2 + sy * 1.0, zc + dz)))
+    g = Manifold.batch_boolean(grooves, OpType.Add)
+    named = [(nm, m - g) for nm, m in named]
+    n = len(placed)
+    cols = max(1, int(math.ceil(math.sqrt(n))))
+    bb = clip.bounding_box()
+    w, d = bb[3] - bb[0] + 4, bb[4] - bb[1] + 4
+    grid = Manifold.batch_boolean([clip.translate((k % cols * w, k // cols * d, h / 2)) for k in range(n)], OpType.Add)
+    return named, grid, n, Manifold.batch_boolean(placed, OpType.Add)
+
 
 
 def silicone_box(model_tm: trimesh.Trimesh, o: SiliconeBoxOptions | None = None) -> MoldResult:
@@ -247,7 +355,7 @@ def silicone_box(model_tm: trimesh.Trimesh, o: SiliconeBoxOptions | None = None)
     ring = Manifold.extrude(outer - inner, H + groove_d).translate((0, 0, -groove_d))
     ow, od = iw + 2 * o.wall, idp + 2 * o.wall
     # «ушки» на стыках половин (x=0): под прищепки — гладкие (вместе 8 мм), с шипом и пазом, под болты — толще и с отверстиями
-    ear_w, ear_l = (4.0, 10.0) if o.fastening == "clips" else (6.0, 9.0)
+    ear_w, ear_l = EARS[o.fastening]
     locks, ear_rects = [], []
     if o.fastening != "none":
         for sy in (-1, 1):
@@ -266,14 +374,23 @@ def silicone_box(model_tm: trimesh.Trimesh, o: SiliconeBoxOptions | None = None)
     n_tiers = tier_count(H, o.tier_h)
     er = CrossSection.batch_boolean(ear_rects, OpType.Add) if ear_rects else None
     cuts = [(round(k * H / n_tiers, 2), inner, er) for k in range(1, n_tiers)]
-    parts = [_part(nm, m) for nm, m in _tiered(ring, cuts, o.wall, locks, holes, -groove_d, H)]
+    named = _tiered(ring, cuts, o.wall, locks, holes, -groove_d, H)
     plug = _with_plug(model, o, H, fill_h, {1: (od / 2 + ear_l, od / 2), -1: (-od / 2 - ear_l, -od / 2)}
                       if o.fastening != "none" else None, ear_w)
-    extra = {"tiers": n_tiers, "plug_gap_mm": o.plug_gap if plug else 0}
+    clips = None
+    if o.fastening == "printed":
+        named, grid, n_clips, at = _with_printed_clips(named, [0.0] + [c[0] for c in cuts] + [H], ear_w,
+                                                       lambda sy, z: sy * (od / 2 + ear_l),
+                                                       FORK_D + 1.0 if plug else 0.0)
+        clips = (grid, n_clips, at)
+    parts = [_part(nm, m) for nm, m in named]
+    if clips:
+        parts.append(_part(f"Скобы — {clips[1]} шт.", clips[0]))
+    extra = {"tiers": n_tiers, "plug_gap_mm": o.plug_gap if plug else 0, "clips": clips[1] if clips else 0}
     steps_place = ["Поставьте мастер-модель на ровную гладкую поверхность (стекло, пластик, ламинат) и приклейте "
                    "термоклеем, чтобы не всплыла",
-                   "Поставьте вокруг половины стенок, вставив шип одной в паз другой" + (f", стяните {FASTEN_TXT[o.fastening]} за ушки" if o.fastening != "none" else "") +
-                   "; низ стенок промажьте пластилином или термоклеем, чтобы силикон не подтекал" + _tier_steps(n_tiers)]
+                   "Поставьте вокруг половины стенок, вставив шип одной в паз другой" + _fasten_step(o.fastening) +
+                   "; низ стенок промажьте пластилином или термоклеем, чтобы силикон не подтекал" + _tier_steps(n_tiers, o.fastening)]
     box_cm3 = (inner.area() * fill_h - model.volume()) / 1000.0 - (plug[1] if plug else 0.0)
     if plug:
         parts.append(plug[0])
@@ -281,6 +398,8 @@ def silicone_box(model_tm: trimesh.Trimesh, o: SiliconeBoxOptions | None = None)
     if not o.with_base:
         res = _silicone_result(o, box_cm3, [iw, idp], H, fill_h, parts, steps_place, extra)
         res.warnings += plug[3] if plug else []
+        if clips:
+            res.assembly["clips"] = clips[2]
         return res
     # дно: плита с пазом под стенки и отметкой контура модели
     margin = 5.0 + (ear_l if o.fastening != "none" else 0.0)
@@ -301,11 +420,13 @@ def silicone_box(model_tm: trimesh.Trimesh, o: SiliconeBoxOptions | None = None)
 
     parts.insert(0, _part("Дно опалубки", plate))
     steps_place = ["Приклейте мастер-модель к дну по отметке (термоклей или двусторонний скотч), стрелка — перед модели",
-                   "Вставьте половины стенок в паз дна, шип одной — в паз другой" + (f", стяните {FASTEN_TXT[o.fastening]} за ушки" if o.fastening != "none" else "") + _tier_steps(n_tiers)]
+                   "Вставьте половины стенок в паз дна, шип одной — в паз другой" + _fasten_step(o.fastening) + _tier_steps(n_tiers, o.fastening)]
     if plug:
         steps_place.append(plug[2])
     res = _silicone_result(o, box_cm3, [iw, idp], H, fill_h, parts, steps_place, extra)
     res.warnings += plug[3] if plug else []
+    if clips:
+        res.assembly["clips"] = clips[2]
     return res
 
 
@@ -314,6 +435,7 @@ def _silicone_result(o: "SiliconeBoxOptions", cavity_cm3: float, inner_mm: list[
                      extra: Optional[dict[str, Any]] = None) -> MoldResult:
     n_walls = sum(1 for p in parts if p.name.startswith(("Стенка", "Ярус")))
     has_plug = any(p.name.startswith("Заглушка") for p in parts)
+    n_clips = sum(int(p.name.split("— ")[1].split()[0]) for p in parts if p.name.startswith("Скобы"))
     warnings = []
     if o.gap < 5:
         warnings.append("Отступ меньше 5 мм — силиконовая форма будет тонкой и может порваться при извлечении")
@@ -324,12 +446,16 @@ def _silicone_result(o: "SiliconeBoxOptions", cavity_cm3: float, inner_mm: list[
         "silicone_cm3": round(cavity_cm3, 1),
         "silicone_g": round(cavity_cm3 * o.density, 0),
         "silicone_g_with_reserve": round(cavity_cm3 * o.density * 1.1, 0),
-        "bolts": {"clips": "4 прищепки или канцелярских зажима (по 2 на каждый стык)",
-                  "bolts": "4 болта M3×16 с гайками", "none": ""}[o.fastening],
+        "bolts": {"clips": "4 прищепки или канцелярских зажима (по 2 на каждый стык)" if n_walls <= 2 else
+                  f"{2 * n_walls} прищепок или зажимов (по 2 на каждый стык половин) и зажимы или скотч на стыки ярусов",
+                  "bolts": f"{2 * n_walls} болта M3×16 с гайками" if n_walls <= 2 else f"{2 * n_walls} болтов M3×16 с гайками",
+                  "printed": f"{n_clips} {_clips_word(n_clips)} — печатаются вместе со стенками, покупать ничего не нужно",
+                  "none": ""}[o.fastening],
         "steps": [
             "Напечатайте " + ("дно, " if o.with_base else "") +
             ("две половины стенок" if n_walls == 2 else f"{n_walls // 2} яруса стенок (по две половины)" if n_walls < 10
              else f"{n_walls // 2} ярусов стенок (по две половины)") + (" и заглушку" if has_plug else "") +
+            (f", скобы ({n_clips} шт.)" if n_clips else "") +
             ", мастер-модель — отдельно",
             *steps_place,
             "Промажьте стенки и модель разделителем (вазелин или спрей-разделитель)",
@@ -554,11 +680,12 @@ def _limit_45(C: list[CrossSection], dz: float) -> list[CrossSection]:
     return [c.simplify(0.05) for c in C]
 
 
-# ярусы высокой опалубки: на стыке у обоих ярусов фланцы наружу — их стягивают зажимами, штырьки нижнего
-# фланца входят в отверстия верхнего (ярусы встают точно друг над другом и не сдвигаются)
-TIER_F, TIER_T = 8.0, 3.0             # ширина фланца за стенкой и толщина каждого фланца, мм
-TIER_K = TIER_F + TIER_T              # снизу стенка нижнего яруса утолщается к фланцу под 45° — без поддержек
-PIN_R, PIN_H, PIN_CL = 2.0, 2.6, 0.3  # штырьки: радиус, высота, зазор в отверстии
+# ярусы высокой опалубки: на стыке у обоих ярусов фланцы наружу — их стягивают зажимами; по всему стыку
+# на фланце нижнего яруса — шип (гребень), снизу во фланце верхнего — паз по нему: стык садится в паз
+TIER_F, TIER_T, TIER_TU = 4.5, 3.0, 4.0   # ширина полки за стенкой (дальше на ушках — щёки скоб); толщина полки нижнего и верхнего яруса, мм
+TIER_K = TIER_F + TIER_T                  # снизу стенка нижнего яруса утолщается к фланцу под 45° — без поддержек
+RIDGE_W, RIDGE_V, RIDGE_CL = 2.8, 1.0, 0.3   # шип: ширина, высота прямой части (дальше — скос 45° до острия), зазор
+RIDGE_H = RIDGE_V + RIDGE_W / 2
 
 
 def tier_count(H: float, tier_h: float) -> int:
@@ -569,29 +696,24 @@ def tier_count(H: float, tier_h: float) -> int:
     return int(math.ceil(H / tier_h))
 
 
-def _pin_spots(ci: CrossSection, wall: float, keep_out: float) -> list[tuple[float, float]]:
-    """Где штырьки: по середине фланца, у каждой половины по два — подальше от стыка (ушки — у x = 0)."""
-    mid = ci.offset(wall + TIER_F / 2, JoinType.Round, 2.0, 48)
-    pts = np.concatenate([np.asarray(p) for p in mid.to_polygons()])
-    out = []
-    for sx in (-1, 1):
-        cand = pts[sx * pts[:, 0] >= keep_out]
-        if not len(cand):
-            continue
-        for a in (math.radians(40), -math.radians(40)):
-            d = np.array([sx * math.cos(a), math.sin(a)])
-            out.append(tuple(cand[int(np.argmax(cand @ d))]))
-    uniq = []
-    for p in out:
-        if all(math.hypot(p[0] - q[0], p[1] - q[1]) > 3 * PIN_R for q in uniq):
-            uniq.append(p)
-    return uniq
+def _ridge(ci: CrossSection, wall: float, z0: float, half_w: float, v: float) -> Manifold:
+    """Кольцевой гребень по середине фланца: прямая часть высотой v, сверху — скос 45° с обеих сторон до острия."""
+    mid = wall + TIER_F / 2
+
+    def ring(hw: float) -> CrossSection:
+        return ci.offset(mid + hw, JoinType.Round, 2.0, 24) - ci.offset(mid - hw, JoinType.Round, 2.0, 24)
+    parts = [Manifold.extrude(ring(half_w), v + 0.01).translate((0, 0, z0))]
+    k, hw = 0, half_w - SUB
+    while hw > 0.05:
+        parts.append(Manifold.extrude(ring(hw), SUB + 0.01).translate((0, 0, z0 + v + k * SUB)))
+        k, hw = k + 1, hw - SUB
+    return Manifold.batch_boolean(parts, OpType.Add)
 
 
-def _joint(ci: CrossSection, wall: float, zt: float, keep_out: float) -> tuple[Manifold, Manifold]:
-    """Стык ярусов на высоте zt для контура полости ci: (что добавить нижнему ярусу, что — верхнему).
-    Нижнему: стенка под 45° утолщается наружу до фланца шириной TIER_F, на фланце штырьки.
-    Верхнему: такой же фланец снизу (печатается на столе) с отверстиями под штырьки."""
+def _joint(ci: CrossSection, wall: float, zt: float) -> tuple[Manifold, Manifold, Manifold, Manifold]:
+    """Стык ярусов на высоте zt для контура полости ci: (нижнему ярусу — утолщение и фланец, нижнему — шип,
+    верхнему — фланец, из верхнего вырезать — паз). Нижний: стенка под 45° утолщается наружу до фланца TIER_F.
+    Верхний: фланец печатается на столе, паз снизу — с крышей 45°, тоже без поддержек."""
     n = int(math.ceil(TIER_F / SUB))
     parts = []
     z0 = zt - TIER_K
@@ -600,28 +722,25 @@ def _joint(ci: CrossSection, wall: float, zt: float, keep_out: float) -> tuple[M
         parts.append(Manifold.extrude(ci.offset(w, JoinType.Round, 2.0, 24) - ci, SUB + 0.01).translate((0, 0, z0 + k * SUB)))
     ring = ci.offset(wall + TIER_F, JoinType.Round, 2.0, 24) - ci
     parts.append(Manifold.extrude(ring, TIER_T).translate((0, 0, zt - TIER_T)))
-    spots = _pin_spots(ci, wall, keep_out)
-    pins = [Manifold.cylinder(PIN_H + 0.01, PIN_R, PIN_R * 0.8, 32).translate((x, y, zt - 0.01)) for x, y in spots]
-    lower = Manifold.batch_boolean(parts + pins, OpType.Add)
-    upper = Manifold.extrude(ring, TIER_T).translate((0, 0, zt))
-    if spots:
-        upper -= Manifold.batch_boolean([Manifold.cylinder(TIER_T + 1, PIN_R + PIN_CL, PIN_R + PIN_CL, 32)
-                                         .translate((x, y, zt - 0.5)) for x, y in spots], OpType.Add)
-    return lower, upper
+    lower = Manifold.batch_boolean(parts, OpType.Add)
+    ridge = _ridge(ci, wall, zt - 0.01, RIDGE_W / 2, RIDGE_V + 0.01)
+    upper = Manifold.extrude(ring, TIER_TU).translate((0, 0, zt))
+    groove = _ridge(ci, wall, zt - 0.5, RIDGE_W / 2 + RIDGE_CL, RIDGE_V + RIDGE_CL + 0.5)
+    return lower, ridge, upper, groove
 
 
 def _tiered(walls: Manifold, cuts: list[tuple[float, CrossSection, Optional[CrossSection]]], wall: float,
-            locks: list[tuple[Manifold, Manifold]], holes, z_lo: float, z_hi: float,
-            keep_out: float = 10.0) -> list[tuple[str, Manifold]]:
+            locks: list[tuple[Manifold, Manifold]], holes, z_lo: float, z_hi: float) -> list[tuple[str, Manifold]]:
     """Делит стенки на ярусы по высотам cuts (z, контур полости там, ушки там), каждый ярус — на половины
-    по x = 0 с шипом-пазом; на стыках — фланцы со штырьками (_joint); holes(z0, z1) — отверстия под болты.
-    Возвращает [(имя, деталь)]."""
+    по x = 0 с шипом-пазом; на стыках ярусов — фланцы и кольцевой шип-паз (_joint); holes(z0, z1) — отверстия
+    под болты. Возвращает [(имя, деталь)]."""
     big = 1e4
     zs = [z_lo - 1.0] + [c[0] for c in cuts] + [z_hi + 1.0]
     n = len(zs) - 1
-    joints = [_joint(ci, wall, zt, keep_out) for zt, ci, _ in cuts]
+    joints = [_joint(ci, wall, zt) for zt, ci, _ in cuts]
     tongue = Manifold.batch_boolean([a for a, _ in locks], OpType.Add) if locks else None
     groove = Manifold.batch_boolean([b for _, b in locks], OpType.Add) if locks else None
+    side = [box(-big, 0, -big, big, -big, big), box(0, big, -big, big, -big, big)]
     out = []
     for k in range(n):
         za, zb = zs[k], zs[k + 1]
@@ -630,10 +749,17 @@ def _tiered(walls: Manifold, cuts: list[tuple[float, CrossSection, Optional[Cros
         if k < n - 1:
             tier = tier + joints[k][0]
         if k > 0:
-            tier = (tier + (joints[k - 1][1] ^ slab)) - (joints[k - 1][0] - box(-big, big, -big, big, -big, cuts[k - 1][0]))
-        halves = [tier ^ box(-big, 0, -big, big, -big, big), tier ^ box(0, big, -big, big, -big, big)]
+            tier = tier + (joints[k - 1][2] ^ slab)
+        halves = [tier ^ side[0], tier ^ side[1]]
         if tongue is not None:
             halves = [halves[0] + (tongue ^ slab), halves[1] - groove]
+        if k < n - 1:                                   # шип стыка — поверх, чтобы паз шип-паза половин его не резал
+            rid = [joints[k][1] ^ sd for sd in side]
+            if tongue is not None:                      # не заходит в шип половины 1
+                rid[1] = rid[1] - tongue
+            halves = [h_ + r_ for h_, r_ in zip(halves, rid)]
+        if k > 0:                                       # паз стыка — в последнюю очередь, сквозь шип половин
+            halves = [h_ - joints[k - 1][3] for h_ in halves]
         hs = holes(max(za, 0.0), min(zb, z_hi))
         if hs:
             halves = [h_ - hs for h_ in halves]
@@ -642,10 +768,20 @@ def _tiered(walls: Manifold, cuts: list[tuple[float, CrossSection, Optional[Cros
     return out
 
 
-def _tier_steps(n: int) -> str:
-    return ("" if n == 1 else f"; стенки из {n} ярусов: соберите каждый ярус отдельно, поставьте ярусы друг на "
-            "друга — штырьки на фланце нижнего входят в отверстия фланца верхнего — и стяните фланцы канцелярскими "
-            "зажимами, по 2–3 на каждую половину; стык снаружи промажьте пластилином")
+def _tier_steps(n: int, fastening: str) -> str:
+    if n == 1:
+        return ""
+    hold = ("на стык ярусов с каждой стороны наденьте печатную скобу — половиной на нижний ярус, половиной на верхний"
+            if fastening == "printed" else "стык ярусов стяните зажимами за полки или обмотайте малярным скотчем")
+    return (f"; стенки из {n} ярусов: соберите каждый ярус отдельно и поставьте ярусы друг на друга — шип на полке "
+            f"нижнего входит в паз верхнего по всему кругу; {hold}; стык снаружи промажьте пластилином")
+
+
+def _fasten_step(fastening: str) -> str:
+    if fastening == "printed":
+        return (", на ушки снаружи наденьте печатные скобы до упора — выступы скобы войдут в канавки ушков "
+                "(по 2 скобы на каждый стык половин)")
+    return f", стяните {FASTEN_TXT[fastening]} за ушки" if fastening != "none" else ""
 
 
 SUB = 0.25   # шаг скоса стенки по высоте, мм — не больше слоя печати, чтобы слайсер не видел уступов
@@ -721,7 +857,7 @@ def contour_box(model_tm: trimesh.Trimesh, o: "SiliconeBoxOptions") -> MoldResul
     cut_i = []
     for k in range(1, n_tiers):
         i = int(round(k * H / n_tiers / dz))
-        lo, hi = max(0, i - int(math.ceil((TIER_K + 3) / dz))), min(len(C) - 1, i + int(math.ceil((TIER_T + 3) / dz)))
+        lo, hi = max(0, i - int(math.ceil((TIER_K + 3) / dz))), min(len(C) - 1, i + int(math.ceil((TIER_TU + 3) / dz)))
         U = CrossSection.batch_boolean(C[lo:hi + 1], OpType.Add).simplify(0.05)
         C[lo:hi + 1] = [U] * (hi + 1 - lo)
         cut_i.append(i)
@@ -736,7 +872,7 @@ def contour_box(model_tm: trimesh.Trimesh, o: "SiliconeBoxOptions") -> MoldResul
     C = [c.translate((-xc, 0)) for c in C]
     x0, y0, _, x1, y1, h = model.bounding_box()
     groove_d, cl = (1.6 if o.with_base else 0.0), 0.25
-    ear_w, ear_l = (4.0, 10.0) if o.fastening == "clips" else (6.0, 9.0)
+    ear_w, ear_l = EARS[o.fastening]
     big = 1e4
     allsegs = []
     for i, (za, c) in enumerate(zip(zs, C)):
@@ -814,8 +950,6 @@ def contour_box(model_tm: trimesh.Trimesh, o: "SiliconeBoxOptions") -> MoldResul
 
     cuts = [(zs[i], C[i], ear_cs[seg_at(zs[i])]) for i in cut_i]
     named = _tiered(walls, cuts, o.wall, locks, holes, -groove_d, H)
-    parts = [_part(nm, m) for nm, m in named]
-    breaks = sorted({z for _, m in named for z in wall_breaks(m)})
     ears_top = None
     if o.fastening != "none":                # где ушки и стенка на глубину вилки планки заглушки
         band = CrossSection.square((BAR_W + 1.0, 2 * big), True)
@@ -824,17 +958,25 @@ def contour_box(model_tm: trimesh.Trimesh, o: "SiliconeBoxOptions") -> MoldResul
         ears_top = {1: (max(edge[1][j] for j in near), max(b[3] for b in wb)),
                     -1: (min(edge[-1][j] for j in near), min(b[1] for b in wb))}
     plug = _with_plug(model, o, H, fill_h, ears_top, ear_w)
+    clips = None
+    if o.fastening == "printed":
+        named, grid, n_clips, at = _with_printed_clips(named, [0.0] + [c[0] for c in cuts] + [H], ear_w,
+                                                       lambda sy, z: edge[sy][seg_at(z)],
+                                                       FORK_D + 1.0 if plug else 0.0)
+        clips = (grid, n_clips, at)
+    parts = [_part(nm, m) for nm, m in named]
+    breaks = sorted({z for _, m in named for z in wall_breaks(m)})
 
     vol = sum(c.area() * max(0.0, min(dz, fill_h - za)) for za, c in zip(zs, C))
     cavity_cm3 = (vol - model.volume()) / 1000.0 - (plug[1] if plug else 0.0)
     iw, idp = (x1 - x0) + 2 * o.gap, (y1 - y0) + 2 * o.gap
     box_cm3 = (rrect(iw, idp, min(4.0, o.gap)).area() * fill_h - model.volume()) / 1000.0
     cb = C[0].bounds()
-    fasten = f", стяните {FASTEN_TXT[o.fastening]} за ушки" if o.fastening != "none" else ""
+    fasten = _fasten_step(o.fastening)
     steps_place = ["Поставьте мастер-модель на ровную гладкую поверхность (стекло, пластик, ламинат) и приклейте "
                    "термоклеем, чтобы не всплыла",
                    "Поставьте вокруг половины стенок, вставив шип одной в паз другой" + fasten +
-                   "; низ стенок промажьте пластилином или термоклеем, чтобы силикон не подтекал" + _tier_steps(n_tiers)]
+                   "; низ стенок промажьте пластилином или термоклеем, чтобы силикон не подтекал" + _tier_steps(n_tiers, o.fastening)]
     if o.with_base:
         foot = C[0]
         plate = Manifold.extrude(foot.offset(o.wall + 6.0, JoinType.Round, 2.0, 24), o.base).translate((0, 0, -o.base))
@@ -847,14 +989,18 @@ def contour_box(model_tm: trimesh.Trimesh, o: "SiliconeBoxOptions") -> MoldResul
                                       0.5).translate((0, 0, -0.45))
         parts.insert(0, _part("Дно опалубки", plate))
         steps_place = ["Приклейте мастер-модель к дну по отметке (термоклей или двусторонний скотч)",
-                       "Вставьте половины стенок в паз дна, шип одной — в паз другой" + fasten + _tier_steps(n_tiers)]
+                       "Вставьте половины стенок в паз дна, шип одной — в паз другой" + fasten + _tier_steps(n_tiers, o.fastening)]
     if plug:
         parts.append(plug[0])
         steps_place.append(plug[2])
-    extra = {"tiers": n_tiers, "plug_gap_mm": o.plug_gap if plug else 0, "box_silicone_g": round(box_cm3 * o.density, 0),
+    if clips:
+        parts.append(_part(f"Скобы — {clips[1]} шт.", clips[0]))
+    extra = {"tiers": n_tiers, "plug_gap_mm": o.plug_gap if plug else 0, "clips": clips[1] if clips else 0, "box_silicone_g": round(box_cm3 * o.density, 0),
              "saved_pct": round(max(0.0, (1 - cavity_cm3 / box_cm3)) * 100) if box_cm3 > 0 else 0}
     res = _silicone_result(o, cavity_cm3, [cb[2] - cb[0], cb[3] - cb[1]], H, fill_h, parts, steps_place, extra)
     res.info["wall_breaks_mm"] = breaks[:5]
+    if clips:
+        res.assembly["clips"] = clips[2]
     if plug:
         res.warnings += plug[3]
     if breaks:
