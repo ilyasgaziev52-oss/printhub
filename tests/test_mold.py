@@ -169,3 +169,33 @@ def test_wall_halves_lock_with_tongue_and_groove(shape, fastening):
     a, b = mold.to_manifold(h1.mesh), mold.to_manifold(h2.mesh)
     assert (a ^ b).volume() < 0.01
     assert "шип" in " ".join(r.info["steps"])
+
+
+def hill_with_tower() -> trimesh.Trimesh:
+    """Холм и башня со шпилем у края холма (как «Коктобе»): верх модели смещён от центра основания."""
+    hill = trimesh.creation.icosphere(subdivisions=4, radius=60.0)
+    hill.apply_scale((1.0, 0.8, 0.45))
+    tower = trimesh.creation.cylinder(radius=5.0, height=150.0, sections=48)
+    tower.apply_translation((12.0, 0, 90.0))
+    deck = trimesh.creation.cylinder(radius=11.0, height=6.0, sections=64)
+    deck.apply_translation((12.0, 0, 120.0))
+    m = mold.to_manifold(hill) + mold.to_manifold(tower) + mold.to_manifold(deck)
+    return mold.to_trimesh(m ^ mold.box(-100, 100, -100, 100, 0, 200))
+
+
+@pytest.mark.parametrize("fastening", ["clips", "bolts"])
+def test_contour_walls_of_off_center_tower_stay_in_one_piece(fastening):
+    # раньше разрез шёл через центр основания: у одной половины выше холма оставались
+    # отдельно стоящие ушки-пластины и полоска стенки — на печати они ломались
+    r = mold.make_mold(hill_with_tower(), "silicone_box", {"shape": "contour", "fastening": fastening})
+    assert not r.info["wall_breaks_mm"] and not r.warnings
+    h1, h2 = r.parts
+    for p in (h1, h2):
+        m = mold.to_manifold(p.mesh)
+        assert p.mesh.is_watertight and len(p.mesh.split(only_watertight=False)) == 1, p.name
+        assert not mold.wall_breaks(m), p.name
+        assert p.overhang_cm2 < mold.SUPPORT_MIN_CM2, p.name
+        # у башни стенка с ушками узкая: ушки не тянутся пластинами до края холма
+        top = m.slice(m.bounding_box()[5] - 5).bounds()
+        assert top[3] - top[1] < 60, p.name
+    assert (mold.to_manifold(h1.mesh) ^ mold.to_manifold(h2.mesh)).volume() < 0.01

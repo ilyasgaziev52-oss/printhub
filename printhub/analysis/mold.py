@@ -386,18 +386,75 @@ def _morph(a: CrossSection, b: CrossSection, t: float, d: float) -> CrossSection
     return (u ^ a.offset(t * d, JoinType.Round, 2.0, 12) ^ b.offset((1 - t) * d, JoinType.Round, 2.0, 12)).simplify(0.02)
 
 
+def _chord(c: CrossSection, w: float = 0.2) -> CrossSection:
+    """Часть контура на линии разреза x = 0 (узкая полоса шириной w)."""
+    return c ^ CrossSection.square((w, 2e4), True)
+
+
+def _split_plane(C: list[CrossSection]) -> tuple[bool, float, int]:
+    """Где делить стенки на половины. Плоскость x = c (или y = c — тогда модель поворачивается на 90°)
+    должна на каждой высоте пересекать контур полости ровно в двух местах и подальше от его краёв.
+    Иначе у одной половины наверху (башня, шпиль не по центру основания) остаются отдельно стоящие
+    тонкие полоски — при печати они раскачиваются и ломаются. Возвращает (повернуть, c, сколько слоёв плохо)."""
+    uniq = []
+    for c in C:
+        if not uniq or uniq[-1] is not c:
+            uniq.append(c)
+    best = None
+    for rot in (False, True):
+        cs = [c.rotate(90) for c in uniq] if rot else uniq
+        bs = [c.bounds() for c in cs]
+        lo, hi = max(b[0] for b in bs), min(b[2] for b in bs)
+        if hi - lo < 1.0:                            # одной плоскостью все слои не пересечь — ищем по всей ширине
+            lo, hi = min(b[0] for b in bs), max(b[2] for b in bs)
+        for x in np.linspace(lo, hi, 13)[1:-1]:
+            bad = sum(1 for c in cs if len(_chord(c.translate((-x, 0))).decompose()) != 1)
+            margin = min(min(x - b[0], b[2] - x) for b in bs)
+            key = (bad, -round(margin, 1), rot, abs(x))
+            if best is None or key < best[0]:
+                best = (key, rot, float(x), bad)
+    return best[1], best[2], best[3]
+
+
+def wall_breaks(m: Manifold, step: float = 1.0, min_area: float = 2.0, min_run: float = 6.0) -> list[float]:
+    """Высоты (мм от низа), где сечение детали распадается на несколько кусков подряд на min_run мм и больше:
+    такие куски стоят отдельно и при печати высоких стенок ломаются (короткие разрывы — отверстия под болты)."""
+    bb = m.bounding_box()
+    hits, z = [], bb[2] + step / 2
+    while z < bb[5]:
+        if sum(1 for c in m.slice(z).decompose() if c.area() > min_area) > 1:
+            hits.append(round(z - bb[2], 1))
+        z += step
+    out, run = [], []
+    for zz in hits + [None]:
+        if zz is not None and run and zz - run[-1] <= step + 1e-6:
+            run.append(zz)
+            continue
+        if run and run[-1] - run[0] + step >= min_run:
+            out.extend(run)
+        run = [zz] if zz is not None else []
+    return out
+
+
 def contour_box(model_tm: trimesh.Trimesh, o: "SiliconeBoxOptions") -> MoldResult:
     model = centered(to_manifold(model_tm))
-    x0, y0, _, x1, y1, h = model.bounding_box()
+    h = model.bounding_box()[5]
     fill_h = h + o.over
     H = fill_h + 3.0
     dz = 1.0 if H <= 120 else 2.0
     zs, C = _bands(model, h, H, dz, o.gap)
+    # линия разреза — через середину контура на всех высотах сразу, а не только у основания
+    rot, xc, bad = _split_plane(C)
+    if rot:
+        model = model.rotate((0, 0, 90))
+        C = [c.rotate(90) for c in C]
+    model = model.translate((-xc, 0, 0))
+    C = [c.translate((-xc, 0)) for c in C]
+    x0, y0, _, x1, y1, h = model.bounding_box()
     groove_d, cl = (1.6 if o.with_base else 0.0), 0.25
     ear_w, ear_l = (4.0, 10.0) if o.fastening == "clips" else (6.0, 9.0)
     big = 1e4
-    rings, ears, locks, allsegs = [], [], [], []
-    strip = CrossSection.square((2 * ear_w, 2 * big), True)
+    allsegs = []
     for i, (za, c) in enumerate(zip(zs, C)):
         top = min(za + dz, H)
         z0 = za - (groove_d if i == 0 else 0.0)
@@ -413,30 +470,58 @@ def contour_box(model_tm: trimesh.Trimesh, o: "SiliconeBoxOptions") -> MoldResul
                 sc = _morph(c, nxt, k / n, dz)
                 segs.append((za + k * dz / n, za + (k + 1) * dz / n, sc, sc.offset(o.wall, JoinType.Round, 2.0, 24)))
         allsegs.extend(segs)
-    # ушки — ровной вертикальной полосой с прямым краем (удобно ставить прищепки, шип идёт прямо),
-    # от стенки, где бы она ни была на этой высоте, до общего края
-    edge = {}
+    # ушки — по обе стороны стыка (x = 0). Внутренний край — от полости (ушко всегда срастается со стенкой
+    # этой половины), внешний — ровный: на ear_l дальше самой широкой стенки на этой высоте и выше.
+    # Край никогда не выходит наружу с высотой (печать без поддержек) и не уходит к основанию,
+    # если модель кверху сужается: у башни ушки остаются у её стенки, а не висят пластинами в 5 см.
+    chords = []
     for zb, zt, sc, ou in allsegs:
-        rings.append(Manifold.extrude(ou - sc, zt - zb + 0.01).translate((0, 0, zb)))
-        sb = (ou ^ strip).bounds()
-        edge[-1] = min(edge.get(-1, 0.0), sb[1])
-        edge[1] = max(edge.get(1, 0.0), sb[3])
-        if o.fastening != "none":
-            for yb, sy in ((sb[1], -1), (sb[3], 1)):
-                ears.append((sy, yb - sy * o.wall * 0.6, max(zb, 0.0), zt))
-    if o.fastening != "none":
-        ears = [box(-ear_w, ear_w, min(y0_, edge[sy] + sy * ear_l), max(y0_, edge[sy] + sy * ear_l), zb, zt + 0.01)
-                for sy, y0_, zb, zt in ears]
+        ch_o, ch_c = _chord(ou), _chord(sc)
+        bo = ch_o.bounds() if not ch_o.is_empty() else None
+        bc = ch_c.bounds() if not ch_c.is_empty() else bo
+        chords.append((bo, bc))
+    edge = {1: [0.0] * len(allsegs), -1: [0.0] * len(allsegs)}
+    run = {1: -big, -1: big}
+    for j in range(len(allsegs) - 1, -1, -1):
+        bo = chords[j][0]
+        if bo is not None:
+            run[1], run[-1] = max(run[1], bo[3]), min(run[-1], bo[1])
+        edge[1][j], edge[-1][j] = run[1] + ear_l, run[-1] - ear_l
+    pieces, locks = [], []
+    for j, (zb, zt, sc, ou) in enumerate(allsegs):
+        sec = ou - sc
+        bo, bc = chords[j]
+        if o.fastening != "none" and bc is not None:
+            rects = CrossSection.batch_boolean(
+                [CrossSection.square((2 * ear_w, edge[1][j] - bc[3] + 0.3)).translate((-ear_w, bc[3] - 0.3)),
+                 CrossSection.square((2 * ear_w, bc[1] - edge[-1][j] + 0.3)).translate((-ear_w, edge[-1][j]))],
+                OpType.Add)
+            ears = rects - sc
+            if zb < 0:                               # в паз дна уходит только стенка, без ушек
+                pieces.append(Manifold.extrude(sec, -zb + 0.01).translate((0, 0, zb)))
+                zb = 0.0
+            sec = sec + ears
+        pieces.append(Manifold.extrude(sec, zt - zb + 0.01).translate((0, 0, zb)))
+    if o.fastening != "none":                        # шип-паз по середине ушка; где край ушка сдвигается — сдвигается и шип
+        has = [ch[1] is not None for ch in chords]
         for sy in (-1, 1):
-            locks.append(_lock(edge[sy] + sy * ear_l / 2, 0.0, H + 0.01))
-    walls = Manifold.batch_boolean(rings + ears, OpType.Add)
+            j0 = 0
+            for j in range(1, len(allsegs) + 1):
+                if j == len(allsegs) or has[j] != has[j0] or abs(edge[sy][j] - edge[sy][j0]) > 1e-6:
+                    if has[j0]:
+                        zb, zt = max(allsegs[j0][0], 0.0), allsegs[j - 1][1] + (0.01 if j == len(allsegs) else 0.02)
+                        locks.append(_lock(edge[sy][j0] - sy * ear_l / 2, zb, zt))
+                    j0 = j
+    walls = Manifold.batch_boolean(pieces, OpType.Add)
     halves = [walls ^ box(-big, 0, -big, big, -big, big), walls ^ box(0, big, -big, big, -big, big)]
     halves = _apply_locks(halves, locks)
+    breaks = sorted({z for h_ in halves for z in wall_breaks(h_)})
     if o.fastening == "bolts":                      # отверстия под болты на ¼ и ¾ высоты (насквозь, и через шип)
         for zf in (0.25, 0.75):
             z = H * zf
+            j = next((k for k, s_ in enumerate(allsegs) if s_[0] <= z < s_[1]), len(allsegs) - 1)
             for sy in (-1, 1):
-                hole = teardrop_x(1.75, -ear_w - 1, ear_w + 1, edge[sy] + sy * ear_l / 2, z)
+                hole = teardrop_x(1.75, -ear_w - 1, ear_w + 1, edge[sy][j] - sy * ear_l / 2, z)
                 halves = [h_ - hole for h_ in halves]
     parts = [_part("Стенка — половина 1", halves[0]), _part("Стенка — половина 2", halves[1])]
 
@@ -465,7 +550,12 @@ def contour_box(model_tm: trimesh.Trimesh, o: "SiliconeBoxOptions") -> MoldResul
                        "Вставьте половины стенок в паз дна, шип одной — в паз другой" + fasten]
     extra = {"box_silicone_g": round(box_cm3 * o.density, 0),
              "saved_pct": round(max(0.0, (1 - cavity_cm3 / box_cm3)) * 100) if box_cm3 > 0 else 0}
-    return _silicone_result(o, cavity_cm3, [cb[2] - cb[0], cb[3] - cb[1]], H, fill_h, parts, steps_place, extra)
+    res = _silicone_result(o, cavity_cm3, [cb[2] - cb[0], cb[3] - cb[1]], H, fill_h, parts, steps_place, extra)
+    res.info["wall_breaks_mm"] = breaks[:5]
+    if breaks:
+        res.warnings.append(f"Стенка на высоте {breaks[0]:.0f}–{breaks[-1]:.0f} мм разделена на отдельные куски: "
+                            "сложная форма в плане. Лучше выбрать «прямоугольный короб» — он печатается надёжнее")
+    return res
 
 
 # ------------------------------------------------------------------ разъёмная форма
