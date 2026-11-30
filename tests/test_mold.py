@@ -210,7 +210,7 @@ def test_tall_walls_are_split_into_tiers_that_stack(shape, fastening):
     r = mold.make_mold(hill_with_tower(), "silicone_box", {"shape": shape, "fastening": fastening})
     n = r.info["tiers"]
     assert n == 2 and len(r.parts) == 4 and not r.warnings
-    assert "ярус" in " ".join(r.info["steps"])
+    assert "ярус" in " ".join(r.info["steps"]) and "скотч" in " ".join(r.info["steps"])
     ms = [mold.to_manifold(p.mesh) for p in r.parts]
     for p, m in zip(r.parts, ms):
         assert p.mesh.is_watertight and len(p.mesh.split(only_watertight=False)) == 1, p.name
