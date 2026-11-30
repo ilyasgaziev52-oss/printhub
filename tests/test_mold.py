@@ -210,20 +210,28 @@ def test_tall_walls_are_split_into_tiers_that_stack(shape, fastening):
     r = mold.make_mold(hill_with_tower(), "silicone_box", {"shape": shape, "fastening": fastening})
     n = r.info["tiers"]
     assert n == 2 and len(r.parts) == 4 and not r.warnings
-    assert "ярус" in " ".join(r.info["steps"]) and "скотч" in " ".join(r.info["steps"])
+    assert "ярус" in " ".join(r.info["steps"]) and "фланцы" in " ".join(r.info["steps"])
     ms = [mold.to_manifold(p.mesh) for p in r.parts]
     for p, m in zip(r.parts, ms):
         assert p.mesh.is_watertight and len(p.mesh.split(only_watertight=False)) == 1, p.name
         assert p.size_mm[2] <= 120, p.name
         assert p.overhang_cm2 < mold.SUPPORT_MIN_CM2, p.name
         assert not mold.wall_breaks(m), p.name
-    # детали в сборе нигде не пересекаются, бортик нижнего яруса заходит на верхний
+    # детали в сборе нигде не пересекаются; ярусы стоят фланец на фланец, штырьки нижнего — в отверстиях верхнего
     for i in range(4):
         for j in range(i + 1, 4):
             assert (ms[i] ^ ms[j]).volume() < 0.01, (r.parts[i].name, r.parts[j].name)
+    zt = min(m.bounding_box()[2] for m in ms[2:])
     low_top = max(m.bounding_box()[5] for m in ms[:2])
-    up_bottom = min(m.bounding_box()[2] for m in ms[2:])
-    assert low_top - up_bottom == pytest.approx(mold.TIER_J, abs=0.1)
+    assert low_top - zt == pytest.approx(mold.PIN_H, abs=0.05)
+    for lo_, up_ in ((ms[0], ms[2]), (ms[1], ms[3])):
+        a, b = lo_.slice(zt - 0.5), up_.slice(zt + 0.5)
+        flange = (a ^ b).area()
+        assert flange > 200, flange                                  # фланцы лежат друг на друге — есть что зажать
+        pins = [c for c in lo_.slice(zt + 1.0).decompose()]
+        assert len(pins) >= 1, "нет штырьков"
+        for c in pins:                                               # каждый штырёк — в отверстии верхнего фланца
+            assert (c ^ b).area() < 0.01
     # и без щелей: в сборе на любой высоте стенка — замкнутое кольцо вокруг полости
     whole = mold.Manifold.batch_boolean(ms, mold.OpType.Add)
     bb = whole.bounding_box()

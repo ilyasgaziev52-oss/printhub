@@ -554,8 +554,11 @@ def _limit_45(C: list[CrossSection], dz: float) -> list[CrossSection]:
     return [c.simplify(0.05) for c in C]
 
 
-# ярусы высокой опалубки: нижний ярус сверху утолщается и заканчивается бортиком, в который входит верхний
-TIER_K, TIER_J, TIER_CL, TIER_T = 6.0, 5.0, 0.25, 1.6   # утолщение под бортиком, высота бортика, зазор, толщина
+# ярусы высокой опалубки: на стыке у обоих ярусов фланцы наружу — их стягивают зажимами, штырьки нижнего
+# фланца входят в отверстия верхнего (ярусы встают точно друг над другом и не сдвигаются)
+TIER_F, TIER_T = 8.0, 3.0             # ширина фланца за стенкой и толщина каждого фланца, мм
+TIER_K = TIER_F + TIER_T              # снизу стенка нижнего яруса утолщается к фланцу под 45° — без поддержек
+PIN_R, PIN_H, PIN_CL = 2.0, 2.6, 0.3  # штырьки: радиус, высота, зазор в отверстии
 
 
 def tier_count(H: float, tier_h: float) -> int:
@@ -566,33 +569,57 @@ def tier_count(H: float, tier_h: float) -> int:
     return int(math.ceil(H / tier_h))
 
 
-def _collar(ci: CrossSection, er: Optional[CrossSection], wall: float, zt: float) -> Manifold:
-    """Стык ярусов на высоте zt для контура полости ci: снизу стенка плавно (45°) утолщается наружу,
-    выше zt — бортик вокруг низа верхнего яруса с зазором; er — ушки верхнего яруса (в бортике под них вырез)."""
-    grow = TIER_CL + TIER_T
-    n = int(math.ceil(grow / SUB))
+def _pin_spots(ci: CrossSection, wall: float, keep_out: float) -> list[tuple[float, float]]:
+    """Где штырьки: по середине фланца, у каждой половины по два — подальше от стыка (ушки — у x = 0)."""
+    mid = ci.offset(wall + TIER_F / 2, JoinType.Round, 2.0, 48)
+    pts = np.concatenate([np.asarray(p) for p in mid.to_polygons()])
+    out = []
+    for sx in (-1, 1):
+        cand = pts[sx * pts[:, 0] >= keep_out]
+        if not len(cand):
+            continue
+        for a in (math.radians(40), -math.radians(40)):
+            d = np.array([sx * math.cos(a), math.sin(a)])
+            out.append(tuple(cand[int(np.argmax(cand @ d))]))
+    uniq = []
+    for p in out:
+        if all(math.hypot(p[0] - q[0], p[1] - q[1]) > 3 * PIN_R for q in uniq):
+            uniq.append(p)
+    return uniq
+
+
+def _joint(ci: CrossSection, wall: float, zt: float, keep_out: float) -> tuple[Manifold, Manifold]:
+    """Стык ярусов на высоте zt для контура полости ci: (что добавить нижнему ярусу, что — верхнему).
+    Нижнему: стенка под 45° утолщается наружу до фланца шириной TIER_F, на фланце штырьки.
+    Верхнему: такой же фланец снизу (печатается на столе) с отверстиями под штырьки."""
+    n = int(math.ceil(TIER_F / SUB))
     parts = []
     z0 = zt - TIER_K
-    for k in range(n + 1):
-        w = wall + grow * min(1.0, k / n)
-        za = z0 + k * SUB if k < n else z0 + n * SUB
-        zb = z0 + (k + 1) * SUB if k < n else zt
-        parts.append(Manifold.extrude(ci.offset(w, JoinType.Round, 2.0, 24) - ci, zb - za + 0.01).translate((0, 0, za)))
-    big = 1e4
-    thick = Manifold.batch_boolean(parts, OpType.Add) ^ box(-big, big, -big, big, -big, zt)   # не заходит в верхний ярус
-    ring = ci.offset(wall + grow, JoinType.Round, 2.0, 24) - ci.offset(wall + TIER_CL, JoinType.Round, 2.0, 24)
-    if er is not None:
-        ring = ring - er.offset(TIER_CL, JoinType.Round, 2.0, 12)
-    return thick + Manifold.extrude(ring, TIER_J + 0.01).translate((0, 0, zt - 0.01))
+    for k in range(n):
+        w = wall + TIER_F * (k + 1) / n
+        parts.append(Manifold.extrude(ci.offset(w, JoinType.Round, 2.0, 24) - ci, SUB + 0.01).translate((0, 0, z0 + k * SUB)))
+    ring = ci.offset(wall + TIER_F, JoinType.Round, 2.0, 24) - ci
+    parts.append(Manifold.extrude(ring, TIER_T).translate((0, 0, zt - TIER_T)))
+    spots = _pin_spots(ci, wall, keep_out)
+    pins = [Manifold.cylinder(PIN_H + 0.01, PIN_R, PIN_R * 0.8, 32).translate((x, y, zt - 0.01)) for x, y in spots]
+    lower = Manifold.batch_boolean(parts + pins, OpType.Add)
+    upper = Manifold.extrude(ring, TIER_T).translate((0, 0, zt))
+    if spots:
+        upper -= Manifold.batch_boolean([Manifold.cylinder(TIER_T + 1, PIN_R + PIN_CL, PIN_R + PIN_CL, 32)
+                                         .translate((x, y, zt - 0.5)) for x, y in spots], OpType.Add)
+    return lower, upper
 
 
 def _tiered(walls: Manifold, cuts: list[tuple[float, CrossSection, Optional[CrossSection]]], wall: float,
-            locks: list[tuple[Manifold, Manifold]], holes, z_lo: float, z_hi: float) -> list[tuple[str, Manifold]]:
+            locks: list[tuple[Manifold, Manifold]], holes, z_lo: float, z_hi: float,
+            keep_out: float = 10.0) -> list[tuple[str, Manifold]]:
     """Делит стенки на ярусы по высотам cuts (z, контур полости там, ушки там), каждый ярус — на половины
-    по x = 0 с шипом-пазом; holes(z0, z1) — отверстия под болты для яруса. Возвращает [(имя, деталь)]."""
+    по x = 0 с шипом-пазом; на стыках — фланцы со штырьками (_joint); holes(z0, z1) — отверстия под болты.
+    Возвращает [(имя, деталь)]."""
     big = 1e4
     zs = [z_lo - 1.0] + [c[0] for c in cuts] + [z_hi + 1.0]
     n = len(zs) - 1
+    joints = [_joint(ci, wall, zt, keep_out) for zt, ci, _ in cuts]
     tongue = Manifold.batch_boolean([a for a, _ in locks], OpType.Add) if locks else None
     groove = Manifold.batch_boolean([b for _, b in locks], OpType.Add) if locks else None
     out = []
@@ -601,8 +628,9 @@ def _tiered(walls: Manifold, cuts: list[tuple[float, CrossSection, Optional[Cros
         slab = box(-big, big, -big, big, za, zb)
         tier = walls ^ slab
         if k < n - 1:
-            zt, ci, er = cuts[k]
-            tier = tier + (_collar(ci, er, wall, zt) - box(-big, big, -big, big, zt + TIER_J, big))
+            tier = tier + joints[k][0]
+        if k > 0:
+            tier = (tier + (joints[k - 1][1] ^ slab)) - (joints[k - 1][0] - box(-big, big, -big, big, -big, cuts[k - 1][0]))
         halves = [tier ^ box(-big, 0, -big, big, -big, big), tier ^ box(0, big, -big, big, -big, big)]
         if tongue is not None:
             halves = [halves[0] + (tongue ^ slab), halves[1] - groove]
@@ -615,10 +643,9 @@ def _tiered(walls: Manifold, cuts: list[tuple[float, CrossSection, Optional[Cros
 
 
 def _tier_steps(n: int) -> str:
-    return ("" if n == 1 else f"; стенки из {n} ярусов: соберите нижний, на него поставьте следующий — его низ "
-            "входит в бортик нижнего, каждый ярус стяните отдельно. Каждый стык снаружи обмотайте малярным скотчем "
-            "или прихватите термоклеем по кругу и промажьте пластилином: силикон давит снизу на наклонные стенки и "
-            "может приподнять верхний ярус — тогда он потечёт через стык")
+    return ("" if n == 1 else f"; стенки из {n} ярусов: соберите каждый ярус отдельно, поставьте ярусы друг на "
+            "друга — штырьки на фланце нижнего входят в отверстия фланца верхнего — и стяните фланцы канцелярскими "
+            "зажимами, по 2–3 на каждую половину; стык снаружи промажьте пластилином")
 
 
 SUB = 0.25   # шаг скоса стенки по высоте, мм — не больше слоя печати, чтобы слайсер не видел уступов
@@ -694,7 +721,7 @@ def contour_box(model_tm: trimesh.Trimesh, o: "SiliconeBoxOptions") -> MoldResul
     cut_i = []
     for k in range(1, n_tiers):
         i = int(round(k * H / n_tiers / dz))
-        lo, hi = max(0, i - int(math.ceil((TIER_K + 3) / dz))), min(len(C) - 1, i + int(math.ceil((TIER_J + 3) / dz)))
+        lo, hi = max(0, i - int(math.ceil((TIER_K + 3) / dz))), min(len(C) - 1, i + int(math.ceil((TIER_T + 3) / dz)))
         U = CrossSection.batch_boolean(C[lo:hi + 1], OpType.Add).simplify(0.05)
         C[lo:hi + 1] = [U] * (hi + 1 - lo)
         cut_i.append(i)
