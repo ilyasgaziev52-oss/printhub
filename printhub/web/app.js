@@ -716,7 +716,7 @@ async function moldDialog(id) {
         <label class="field">Форма стенок<select name="shape">
           <option value="contour" selected>по контуру модели</option><option value="box">прямоугольный короб</option></select></label>
         <label class="field" title="Расстояние от модели до стенки — это толщина силиконовой формы по бокам">Отступ от модели, мм<input name="gap" type="number" value="7" step="0.5" min="3"></label>
-        <label class="field">Силикон над моделью, мм<input name="over" type="number" value="8" step="0.5" min="3"></label>
+        <label class="field" title="Пусто — по высоте модели: 4–8 мм">Силикон над моделью, мм<input name="over" type="number" placeholder="авто" step="0.5" min="3"></label>
         <label class="field">Стенки опалубки, мм<input name="wall" type="number" value="2.4" step="0.2" min="1.2"></label>
         <label class="field">Крепление стенок<select name="fastening">
           <option value="printed" selected>печатные скобы</option><option value="clips">прищепки / зажимы</option><option value="bolts">болты M3</option><option value="none">без креплений</option></select></label>
@@ -758,7 +758,7 @@ async function moldDialog(id) {
   $('#mold-go', f).onclick = async () => {
     const k = kind();
     const options = k === 'silicone_box'
-      ? { shape: g('shape').value, gap: +g('gap').value, over: +g('over').value, wall: +g('wall').value, fastening: g('fastening').value, with_base: g('with_base').checked }
+      ? { shape: g('shape').value, gap: +g('gap').value, over: g('over').value === '' ? null : +g('over').value, wall: +g('wall').value, fastening: g('fastening').value, with_base: g('with_base').checked }
       : { material: g('material').value, wall: +g('wall2').value, axis: g('axis').value, split: g('split').value === '' || g('axis').value === 'vertical' ? 'auto' : +g('split').value,
           sprue_d: +g('sprue_d').value, vents: g('vents').checked, keys: g('keys').checked, bolts: g('bolts2').checked };
     const btn = $('#mold-go', f); btn.disabled = true; btn.textContent = 'Строю…';

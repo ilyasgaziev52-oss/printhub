@@ -329,3 +329,16 @@ def test_printed_clips_hold_halves_and_tiers(shape):
         up = whole ^ mold.box(-1e4, 1e4, -1e4, 1e4, zt, 1e4)
         grow = c.scale((0.95, 1.0, 1.0))                                    # щёки чуть внутрь — касаются ушков обоих ярусов
         assert (grow ^ lo).volume() > 1 and (grow ^ up).volume() > 1
+
+
+def test_formwork_height_scales_with_model():
+    # небольшая модель: силикона над ней 4–5 мм, стенки на 2 мм выше заливки — не «на четверть выше модели»
+    small = trimesh.creation.box(extents=[40, 30, 44]).apply_translation([0, 0, 22])
+    r = mold.make_mold(small, "silicone_box", {"shape": "contour"})
+    H = r.info["inner_mm"][2]
+    assert r.info["fill_height_mm"] == pytest.approx(44 + mold.auto_over(44), abs=0.05)
+    assert H - 44 <= 7.5 and H / 44 < 1.18
+    # высокая — как раньше 8 мм; заданное вручную — как задано
+    assert mold.auto_over(150) == 8.0 and mold.auto_over(20) == 4.0
+    r2 = mold.make_mold(small, "silicone_box", {"shape": "contour", "over": 10})
+    assert r2.info["fill_height_mm"] == pytest.approx(54, abs=0.05)

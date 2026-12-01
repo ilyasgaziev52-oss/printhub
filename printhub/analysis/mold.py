@@ -215,7 +215,7 @@ def to_3mf(parts: list[MoldPart], title: str, bed_center: tuple[float, float] = 
 class SiliconeBoxOptions:
     gap: float = 7.0           # отступ от модели до стенки, мм (толщина силикона по бокам)
     shape: str = "contour"     # contour — стенки по форме модели (меньше силикона); box — прямоугольный короб
-    over: float = 8.0          # слой силикона над моделью, мм
+    over: Optional[float] = None  # слой силикона над моделью, мм; None — по высоте модели (auto_over)
     wall: float = 2.4          # толщина стенки опалубки
     base: float = 3.0          # толщина дна
     fastening: str = "printed"  # чем стягивать половины: printed — печатные скобы, clips — прищепки/зажимы, bolts — болты M3, none
@@ -225,6 +225,15 @@ class SiliconeBoxOptions:
     tier_h: float = 120.0      # стенки выше — делятся на ярусы примерно такой высоты (0 — не делить)
     plug_gap: float = 5.0      # полость сверху (стакан, подсвечник) — заглушка с таким зазором до модели (0 — без неё)
 
+
+
+WALL_ABOVE = 2.0   # стенки выше уровня заливки на столько, мм
+
+
+def auto_over(h: float) -> float:
+    """Слой силикона над моделью по её высоте: невысокой модели хватает 4–5 мм (у модели 45 мм опалубка
+    была на четверть выше самой модели), высокой — до 8 мм."""
+    return round(min(8.0, max(4.0, 0.1 * h + 1.0)), 1)
 
 LOCK_D, LOCK_W, LOCK_CL = 1.6, 2.4, 0.2   # шип на стыке половин: выступ, ширина, зазор в пазу, мм
 
@@ -344,8 +353,10 @@ def silicone_box(model_tm: trimesh.Trimesh, o: SiliconeBoxOptions | None = None)
     model = centered(to_manifold(model_tm))
     x0, y0, _, x1, y1, h = model.bounding_box()
     iw, idp = (x1 - x0) + 2 * o.gap, (y1 - y0) + 2 * o.gap              # внутренний размер короба
+    if o.over is None:
+        o.over = auto_over(h)
     fill_h = h + o.over                                                 # уровень заливки
-    H = fill_h + 3.0                                                    # стенки чуть выше уровня заливки
+    H = fill_h + WALL_ABOVE                                             # стенки чуть выше уровня заливки
     r_in = min(4.0, o.gap)
     inner = rrect(iw, idp, r_in)
     outer = inner.offset(o.wall, JoinType.Round, 2.0, 32)
@@ -847,8 +858,10 @@ def wall_breaks(m: Manifold, step: float = 1.0, min_area: float = 2.0, min_run: 
 def contour_box(model_tm: trimesh.Trimesh, o: "SiliconeBoxOptions") -> MoldResult:
     model = centered(to_manifold(model_tm))
     h = model.bounding_box()[5]
+    if o.over is None:
+        o.over = auto_over(h)
     fill_h = h + o.over
-    H = fill_h + 3.0
+    H = fill_h + WALL_ABOVE
     dz = 1.0 if H <= 120 else 2.0
     zs, C = _bands(model, h, H, dz, o.gap)
     # высокие стенки — ярусами; у каждого стыка контур постоянный, чтобы бортик нижнего яруса
