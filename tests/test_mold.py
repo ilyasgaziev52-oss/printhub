@@ -342,3 +342,20 @@ def test_formwork_height_scales_with_model():
     assert mold.auto_over(150) == 8.0 and mold.auto_over(20) == 4.0
     r2 = mold.make_mold(small, "silicone_box", {"shape": "contour", "over": 10})
     assert r2.info["fill_height_mm"] == pytest.approx(54, abs=0.05)
+
+
+def test_thin_spire_with_3mm_gap():
+    # антенна/шпиль: кончик в сечении — доли миллиметра; упрощение контура стирало его, полость над моделью
+    # пропадала, и при отступе 3 мм одна половина стенок выходила пустой (TypeError в _part)
+    spire = trimesh.util.concatenate([trimesh.creation.cone(radius=1.6, height=60, sections=32),
+                                      trimesh.creation.cylinder(radius=4, height=3, sections=32).apply_translation([0, 0, 1.5])])
+    spire = mold.to_trimesh(mold.to_manifold(spire))
+    r = mold.make_mold(spire, "silicone_box", {"shape": "contour", "gap": 3, "wall": 2.0})
+    walls = walls_of(r)
+    assert len(walls) == 2
+    H = r.info["inner_mm"][2]
+    for p in walls:
+        assert p.mesh.is_watertight and len(p.mesh.split(only_watertight=False)) == 1, p.name
+        assert p.mesh.extents[2] == pytest.approx(H, abs=0.1), p.name          # стенка до самого верха
+        assert p.overhang_cm2 < 0.2, p.name
+    assert r.info["silicone_cm3"] > 0

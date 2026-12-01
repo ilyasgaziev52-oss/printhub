@@ -646,6 +646,13 @@ def _outer_only(cs: CrossSection) -> CrossSection:
     return CrossSection(outer, FillRule.NonZero) if outer else cs
 
 
+def _simplify_keep(cs: CrossSection, eps: float) -> CrossSection:
+    """simplify, который не стирает мелкий контур целиком: сечение кончика шпиля или антенны — доли миллиметра,
+    simplify(eps) превращает его в пустоту, и над моделью полость опалубки пропадает."""
+    s = cs.simplify(eps)
+    return cs if s.is_empty() and not cs.is_empty() else s
+
+
 def _bands(model: Manifold, h: float, H: float, dz: float, gap: float) -> tuple[list[float], list[CrossSection]]:
     """Контур полости по высоте: силуэт модели в каждом слое dz + отступ gap; переходы между слоями не круче 45°."""
     zs = [i * dz for i in range(int(math.ceil(H / dz)))]
@@ -670,7 +677,8 @@ def _bands(model: Manifold, h: float, H: float, dz: float, gap: float) -> tuple[
     # сглаживание, чтобы стенка не повторяла окна и балконы:
     # по высоте — объединяем соседние слои в пределах ±6 мм; в плане — «перешагиваем» выемки уже 12 мм
     k = max(1, int(round(6.0 / dz)))
-    raw = [CrossSection.batch_boolean(raw[max(0, i - k): i + k + 1], OpType.Add).simplify(0.05) for i in range(len(raw))]
+    raw = [_simplify_keep(CrossSection.batch_boolean(raw[max(0, i - k): i + k + 1], OpType.Add), 0.05)
+           for i in range(len(raw))]
     R = 6.0
     C = [_outer_only(c.offset(gap + R, JoinType.Round, 2.0, 16).offset(-R, JoinType.Round, 2.0, 16)).simplify(0.1)
          for c in raw]
@@ -923,6 +931,8 @@ def contour_box(model_tm: trimesh.Trimesh, o: "SiliconeBoxOptions") -> MoldResul
     pieces, locks, ear_cs = [], [], [None] * len(allsegs)
     for j, (zb, zt, sc, ou) in enumerate(allsegs):
         sec = ou - sc
+        if sec.is_empty():             # выдавливание пустого сечения портит всё объединение стенок
+            continue
         bo, bc = chords[j]
         if o.fastening != "none" and bc is not None:
             rects = CrossSection.batch_boolean(
