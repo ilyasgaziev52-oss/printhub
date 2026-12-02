@@ -1,10 +1,10 @@
-"""Фигурка «Девушка с книгой» (QyzPU 1944) для смоляного принтера Anycubic Photon Mono M7.
+"""Фигурка «Девушка с книгой» (QyzARU 1944) для смоляного принтера Anycubic Photon Mono M7.
 
 Исходник — скульптура Meshy (FBX/PLY/STL, одно замкнутое тело). Скрипт:
   * масштабирует девушку до 170 мм и ставит на постамент Ø 82,4 × 31 мм (в сборе 200,6 мм);
   * вешает на мочки серьги (треугольник с подвесками), сзади сращённые с косой, чтобы не отломились;
   * гравирует на обложке книги «Білімді қыз – білімді ұлт кепілі.» с орнаментом;
-  * строит постамент: медальон «QyzPU 1944» с геральдическими лилиями, розетки, полосы с шариками,
+  * строит постамент: медальон «QyzARU 1944» с геральдическими лилиями, розетки, полосы с шариками,
     пояс «қошқар мүйіз» сверху и цепочку овалов снизу;
   * сохраняет цельную модель и полую (стенка 2,5 мм, сливные отверстия в дне).
 
@@ -314,6 +314,7 @@ def pedestal_profile() -> CrossSection:
     return CrossSection([np.array(pts)], FillRule.NonZero)
 
 
+MEDALLION = ("QyzARU", "1944")
 DRUM_R = 38.8
 DRUM_ZC = 16.6
 LOW_BAND = (40.2, 3.65)    # радиус и центр нижнего пояса (овалы)
@@ -363,11 +364,28 @@ def pedestal() -> tuple[Manifold, Manifold]:
                     rod = rod.mirror((1, 0, 0))
                 reliefs.append(wrap(rod, DRUM_R - 0.15, 0, zline, 0.6))
     body = Manifold.batch_boolean([body] + reliefs, OpType.Add)
-    # надпись медальона (гравировка)
-    t1 = text_cs("QyzPU", 2.1, bold=0.05).translate((0, 0.6))
-    t2 = text_cs("1944", 2.1, bold=0.05).translate((0, -2.8))
-    cutter = engrave_on_cyl(t1 + t2, DRUM_R, 0, DRUM_ZC, 0.5)
+    # надпись медальона (гравировка): две строки внутри кольца
+    cutter = engrave_on_cyl(medallion_text(ring_r - 1.25 - 0.4), DRUM_R, 0, DRUM_ZC, 0.5)
     return body, cutter
+
+
+def medallion_text(limit: float, lines: tuple[str, str] = MEDALLION, cap: float = 1.9, gap: float = 0.55) -> CrossSection:
+    """Две строки по центру круга радиуса limit. Если первая не влезает — буквы сужаются по ширине
+    (не ниже 75 %), высота остаётся крупной."""
+    t1, t2 = text_cs(lines[0], cap, bold=0.05), text_cs(lines[1], cap, bold=0.05)
+    _, y0, _, y1 = t1.bounds()
+    _, c0, _, c1 = t2.bounds()
+    b1 = 0.3                                                  # базовая линия первой строки над центром
+    b2 = b1 + y0 - gap - c1
+    t1, t2 = t1.translate((0, b1)), t2.translate((0, b2))
+
+    def fits(k: float) -> bool:
+        return all(math.hypot(abs(x) * k, y) <= limit for t in (t1, t2) for poly_ in t.to_polygons() for x, y in poly_)
+    k = 1.0
+    while not fits(k) and k > 0.75:
+        k -= 0.01
+    print(f"   медальон: «{lines[0]} / {lines[1]}», заглавные {cap} мм, ширина букв {k * 100:.0f} %")
+    return (t1 + t2).scale((k, 1.0))
 
 
 # ================================================================ серьга
@@ -656,7 +674,7 @@ def build(src: Path, out: Path) -> dict[str, Path]:
     t = to_trimesh(model)
     print(f"   итог: {t.extents.round(1)} мм, {len(t.faces)} треугольников, замкнута: {t.is_watertight}, "
           f"объём {t.volume / 1000:.0f} см³")
-    paths = {"solid": out / "QyzPU_girl_M7_solid.stl", "hollow": out / "QyzPU_girl_M7_hollow.stl"}
+    paths = {"solid": out / "QyzARU_girl_M7_solid.stl", "hollow": out / "QyzARU_girl_M7_hollow.stl"}
     export_stl(model, paths["solid"])
     print("полая версия…")
     hol, info = hollow(model)
