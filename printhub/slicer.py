@@ -251,15 +251,27 @@ async def slice_with_orca(slicer_path: str, model_path: str, *, machine: str, pr
     for d in (job, out_dir, datadir):
         d.mkdir(parents=True, exist_ok=True)
 
+    machine_name = ""
+
     def flat(src: str, name: str, overrides: Optional[dict[str, Any]] = None) -> str:
         out = job / name
         data = resolve_profile(src, root)
+        # Плоский профиль самодостаточен. С пометкой «User» без родителя (inherits) Bambu Studio 2.x
+        # отказывается резать даже STL: «process not compatible with printer», код -17.
+        data["from"] = "system"
+        data.pop("is_custom_defined", None)
+        if machine_name and isinstance(data.get("compatible_printers"), list):
+            # профили выбраны пользователем явно — считаем их совместимыми с выбранным принтером
+            if data["compatible_printers"] and machine_name not in data["compatible_printers"]:
+                data["compatible_printers"] = data["compatible_printers"] + [machine_name]
+            data["compatible_printers_condition"] = ""
         for k, v in (overrides or {}).items():
             data[k] = v if isinstance(v, (list, dict)) else str(v)
         out.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
         return str(out)
 
     m_json = flat(machine, "machine.json")
+    machine_name = str(json.loads(Path(m_json).read_text(encoding="utf-8")).get("name", ""))
     p_json = flat(process, "process.json", process_overrides)
     f_jsons = [flat(f, f"filament_{i}.json") for i, f in enumerate(filaments) if f]
     out_name = "result.gcode.3mf"
@@ -292,7 +304,33 @@ async def slice_with_orca(slicer_path: str, model_path: str, *, machine: str, pr
             except ValueError:
                 pass
         raise ValueError(f"Слайсер завершился с кодом {rc}{': ' + reason if reason else ''}\n{log_text[-1500:]}")
+    await asyncio.to_thread(_set_printer_model_id, result, Path(machine), m_json)
     return str(result), log_text
+
+
+def _set_printer_model_id(gcode_3mf: Path, machine_src: Path, machine_flat: str) -> None:
+    """Код модели принтера (A1 — N2S, P1S — C12…) в паспорте .gcode.3mf. Консольная нарезка оставляет его
+    пустым, а Bambu Studio, Handy и принтер по нему сверяют, для какого принтера нарезан файл."""
+    import zipfile
+    try:
+        model = json.loads(Path(machine_flat).read_text(encoding="utf-8")).get("printer_model", "")
+        model_file = machine_src.parent / f"{model}.json"
+        model_id = json.loads(model_file.read_text(encoding="utf-8")).get("model_id", "") if model else ""
+        if not model_id:
+            return
+        with zipfile.ZipFile(gcode_3mf) as z:
+            info = z.read("Metadata/slice_info.config").decode("utf-8")
+            if f'key="printer_model_id" value="{model_id}"' in info or 'key="printer_model_id" value=""' not in info:
+                return
+            files = [(i, z.read(i.filename)) for i in z.infolist()]
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        return
+    info = info.replace('key="printer_model_id" value=""', f'key="printer_model_id" value="{model_id}"')
+    tmp = gcode_3mf.with_suffix(".tmp")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        for i, data in files:
+            z.writestr(i, info.encode("utf-8") if i.filename == "Metadata/slice_info.config" else data)
+    tmp.replace(gcode_3mf)
 
 
 # ---------------------------------------------------------------- смола

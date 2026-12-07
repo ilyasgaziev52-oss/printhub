@@ -133,6 +133,11 @@ class GcodeAnalysis:
 _KV_RE = re.compile(r"^;\s*([A-Za-z0-9_ \[\]\^()/\-.#]+?)\s*[=:]\s*(.*)$")
 
 
+_PLATE_TEMP = {"Cool Plate": "cool_plate_temp", "Engineering Plate": "eng_plate_temp", "High Temp Plate": "hot_plate_temp",
+               "Textured PEI Plate": "textured_plate_temp", "Textured Cool Plate": "textured_cool_plate_temp",
+               "Supertack Plate": "supertack_plate_temp"}
+
+
 def parse_slicer_comment(line: str, info: SlicerInfo) -> None:
     """Разбирает одну строку-комментарий и пополняет SlicerInfo."""
     s = line.strip()
@@ -262,10 +267,16 @@ def parse_slicer_comment(line: str, info: SlicerInfo) -> None:
         vals = _floats(val)
         if vals:
             info.nozzle_temp = vals[0]
-    elif key in ("bed_temperature", "hot_plate_temp", "textured_plate_temp", "cool_plate_temp"):
-        vals = _floats(val)
-        if vals and info.bed_temp is None:
+    elif key == "bed_temperature" or key in _PLATE_TEMP.values() or key == "curr_bed_type":
+        # Bambu Studio / Orca пишут температуры всех типов стола; верная — для выбранного (curr_bed_type)
+        plate_key = _PLATE_TEMP.get(info.raw.get("curr_bed_type", "").strip().strip('"'))
+        vals = _floats(info.raw[plate_key]) if plate_key and plate_key in info.raw else []
+        if vals:
             info.bed_temp = vals[0]
+        elif key != "curr_bed_type" and info.bed_temp is None:
+            vals = _floats(val)
+            if vals:
+                info.bed_temp = vals[0]
     elif key in ("max_z_height", "max_layer_z"):
         vals = _floats(val)
         if vals:

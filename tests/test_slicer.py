@@ -3,6 +3,7 @@ import os
 import stat
 import sys
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -55,6 +56,46 @@ with zipfile.ZipFile(os.path.join(out, name), 'w') as z:
     assert "--min-save" not in args
     with zipfile.ZipFile(out) as z:
         assert "Metadata/plate_1.gcode" in z.namelist()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="скрипт-заглушка для POSIX")
+async def test_slice_profiles_for_bambu_cli(tmp_path):
+    """Bambu Studio 2.x не режет с плоскими профилями «User» (код -17); код принтера дописывается в файл."""
+    fake = tmp_path / "bambu-studio"
+    fake.write_text(f"""#!{sys.executable}
+import sys, json, zipfile, os
+a = sys.argv[1:]
+open(os.path.join(os.path.dirname(__file__), 'args.json'), 'w').write(json.dumps(a))
+out = a[a.index('--outputdir') + 1]; name = a[a.index('--export-3mf') + 1]
+with zipfile.ZipFile(os.path.join(out, name), 'w') as z:
+    z.writestr('Metadata/plate_1.gcode', 'G1 X1 E1\\n')
+    z.writestr('Metadata/slice_info.config', '<config><plate><metadata key="printer_model_id" value=""/></plate></config>')
+""")
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    mdir = tmp_path / "BBL" / "machine"
+    pdir = tmp_path / "BBL" / "process"
+    mdir.mkdir(parents=True)
+    pdir.mkdir(parents=True)
+    (mdir / "Bambu Lab A1.json").write_text(json.dumps({"name": "Bambu Lab A1", "model_id": "N2S", "type": "machine_model"}))
+    mach = mdir / "Bambu Lab A1 0.4 nozzle.json"
+    mach.write_text(json.dumps({"name": "Bambu Lab A1 0.4 nozzle", "printer_model": "Bambu Lab A1", "type": "machine",
+                                "from": "system"}))
+    proc = pdir / "p.json"
+    proc.write_text(json.dumps({"name": "p", "type": "process", "compatible_printers": ["Bambu Lab P1S 0.4 nozzle"],
+                                "compatible_printers_condition": "printer_model==\"P1S\""}))
+    model = tmp_path / "m.stl"
+    model.write_text("solid x\nendsolid x\n")
+    out, _ = await slicer.slice_with_orca(str(fake), str(model), machine=str(mach), process=str(proc), filaments=[],
+                                          work_dir=str(tmp_path / "work"))
+    args = json.loads((tmp_path / "args.json").read_text())
+    m_json, p_json = args[args.index("--load-settings") + 1].split(";")
+    for f in (m_json, p_json):
+        assert json.loads(Path(f).read_text())["from"] == "system"
+    p = json.loads(Path(p_json).read_text())
+    assert "Bambu Lab A1 0.4 nozzle" in p["compatible_printers"] and p["compatible_printers_condition"] == ""
+    with zipfile.ZipFile(out) as z:
+        assert 'key="printer_model_id" value="N2S"' in z.read("Metadata/slice_info.config").decode()
+        assert z.read("Metadata/plate_1.gcode") == b"G1 X1 E1\n"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="скрипт-заглушка для POSIX")
