@@ -87,6 +87,10 @@ def finalize(exported: Path, dst: Path, spec: dict[str, Any]) -> None:
         new_body = re.sub(r'<metadata key="extruder" value="\d+"/>', f'<metadata key="extruder" value="{o["parts"][0]["filament"]}"/>', new_body, count=1)
         if o.get("name"):
             new_body = re.sub(r'<metadata key="name" value="[^"]*"/>', f'<metadata key="name" value="{o["name"]}"/>', new_body, count=1)
+        # настройки печати только этого объекта (кайма, стенки…), как их хранит Bambu Studio
+        for k, v in o.get("settings", {}).items():
+            new_body = re.sub(rf'\s*<metadata key="{k}" value="[^"]*"/>', "", new_body)
+            new_body = re.sub(r'(<metadata key="extruder" value="\d+"/>)', rf'\g<1>\n    <metadata key="{k}" value="{v}"/>', new_body, count=1)
         new_ms = new_ms.replace(f'<object id="{oid}">{body}</object>', f'<object id="{oid}">{new_body}</object>')
         o["_oid"] = oid
     plates = ""
@@ -124,6 +128,7 @@ def finalize(exported: Path, dst: Path, spec: dict[str, Any]) -> None:
     if spec.get("print_sequence"):
         ps["print_sequence"] = spec["print_sequence"]   # «by object»: детали пластины печатаются по очереди
     ps["flush_into_infill"] = "1"   # промывка при смене цвета уходит в заполнение, а не в отходы
+    ps.update(spec.get("process_overrides", {}))   # правки профиля печати для всего проекта
     files["Metadata/project_settings.config"] = json.dumps(ps, ensure_ascii=False, indent=4).encode()
 
     with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
