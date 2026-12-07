@@ -9,7 +9,8 @@
 Из STL берётся основное замкнутое тело; плоские «наклейки» без толщины слайсер всё равно не печатает.
 
 Запуск:  python models/koktobe_tower.py <гора.stl> <башня.stl> <антенна.stl> [папка]
-С переменной BAMBU_CLI собирается проект Bambu Studio с проверкой нарезкой.
+С переменной BAMBU_CLI собираются проект Bambu Studio и готовый к печати Koktobe_x2_A1.gcode.3mf
+(нарезан под Bambu PLA Basic и текстурный стол; на A1 — с флешки или через Bambu Handy/Studio).
 """
 from __future__ import annotations
 
@@ -52,13 +53,14 @@ def main() -> None:
         sys.exit(__doc__)
     out = Path(sys.argv[4] if len(sys.argv) > 4 else "dist/koktobe")
     (out / "work").mkdir(parents=True, exist_ok=True)
-    assemblies, objects = [], []
+    assemblies, objects, placed = [], [], []
     for (key, cfg), src in zip(PARTS.items(), sys.argv[1:4]):
         t = load_body(Path(src))
         print(f"{key}: {np.round(t.extents, 1)} мм, {t.volume / 1000:.1f} см³")
         for i, (x, y) in enumerate(cfg["place"], 1):
             name = f"Коктобе - {key} ({i})"
             assemblies.append((name, [(name, t)], (x, y)))
+            placed.append((t, x, y))
             objects.append({"name": name, "plate": 1, "offset": [x - 128.0, y - 128.0], "height": float(t.extents[2]),
                             "parts": [{"name": name, "filament": 1}], "settings": cfg["settings"]})
     generic = out / "work" / "Koktobe_parts.3mf"
@@ -68,9 +70,13 @@ def main() -> None:
     (out / "work" / "Koktobe_spec.json").write_text(json.dumps(spec, ensure_ascii=False, indent=1))
     cli = os.environ.get("BAMBU_CLI")
     if cli:
-        from bambu_project import build
+        from bambu_project import build, plate_thumbnail
+        thumb = plate_thumbnail(placed)
+        thumb.save(out / "Koktobe_x2_A1_plate.png")
+        # проект для Bambu Studio и готовый к печати файл (с кодом принтера A1 и картинкой стола)
         rep = build(generic, out / "Koktobe_x2_A1.3mf", spec, cli.split(), "Bambu Lab A1 0.4 nozzle",
-                    "0.20mm Strength @BBL A1", "Bambu PLA Basic @BBL A1")
+                    "0.20mm Strength @BBL A1", "Bambu PLA Basic @BBL A1",
+                    sliced_dst=out / "Koktobe_x2_A1.gcode.3mf", thumbs={1: thumb})
         for p in rep:
             print(f"пластина {p['plate']}: {p['time_s'] // 3600} ч {p['time_s'] % 3600 // 60} мин, {p['weight_g']} г, "
                   f"высота {p['max_z']} мм")

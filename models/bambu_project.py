@@ -163,7 +163,75 @@ def slice_report(cli: list[str], project: Path, workdir: Path) -> list[dict[str,
     return plates
 
 
-def build(generic_3mf: Path, dst: Path, spec: dict[str, Any], cli: list[str], printer: str, process: str, filament: str) -> list[dict[str, Any]]:
+def plate_thumbnail(items: list[tuple[Any, float, float]], bed: tuple[float, float] = (256, 256), size: int = 512,
+                    az: float = -35.0, el: float = 35.0, faces: int = 20000):
+    """Картинка стола для экрана принтера и Bambu Handy (консольная нарезка её не рисует: нет OpenGL).
+    items: [(trimesh-сетка, x, y)] — деталь в координатах стола. Изометрия, грани рисуются от дальних к ближним."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+    a, e = math.radians(az), math.radians(el)
+    d = np.array([math.sin(a) * math.cos(e), -math.cos(a) * math.cos(e), math.sin(e)])   # на камеру
+    r = np.cross([0.0, 0.0, 1.0], d)
+    r /= np.linalg.norm(r)
+    u = np.cross(d, r)
+    light = d + np.array([0.3, 0.0, 0.6])
+    light /= np.linalg.norm(light)
+    tris, shade = [], []
+    bed_quad = np.array([[[0, 0, 0], [bed[0], 0, 0], [bed[0], bed[1], 0]], [[0, 0, 0], [bed[0], bed[1], 0], [0, bed[1], 0]]], float)
+    for t, x, y in items:
+        m = t.simplify_quadric_decimation(face_count=faces) if len(t.faces) > faces else t
+        v = m.triangles + np.array([x, y, 0.0])
+        n = m.face_normals
+        vis = n @ d > 0
+        tris.append(v[vis])
+        shade.append(0.35 + 0.65 * np.clip(n[vis] @ light, 0, 1))
+    tris, shade = np.concatenate(tris), np.concatenate(shade)
+    allp = np.concatenate([tris.reshape(-1, 3), bed_quad.reshape(-1, 3)])
+    sx, sy = allp @ r, allp @ u
+    lo, span = np.array([sx.min(), sy.min()]), max(np.ptp(sx), np.ptp(sy)) * 1.06
+    pad = (np.array([span - np.ptp(sx), span - np.ptp(sy)]) / 2)
+
+    def px(p: np.ndarray) -> list[tuple[float, float]]:
+        q = ((np.stack([p @ r, p @ u], -1) - lo + pad) / span * size)
+        return [(float(a), float(size - b)) for a, b in q]
+
+    img = Image.new("RGB", (size, size), (238, 238, 240))
+    dr = ImageDraw.Draw(img)
+    for q in bed_quad:
+        dr.polygon(px(q), fill=(196, 198, 202))
+    order = np.argsort((tris.mean(axis=1) @ d))          # дальние первыми
+    for i in order:
+        c = int(70 + 170 * shade[i])
+        dr.polygon(px(tris[i]), fill=(c, c, min(255, c + 6)))
+    return img
+
+
+def make_printable(sliced: Path, dst: Path, thumbs: dict[int, Any] | None = None) -> None:
+    """Нарезанный консолью .gcode.3mf → файл для печати: код модели принтера в паспорте файла
+    (консоль оставляет его пустым) и картинки пластин для экрана принтера. G-код не трогаем (его md5 остаётся верным)."""
+    import io
+    zin = zipfile.ZipFile(sliced)
+    files = {i.filename: zin.read(i.filename) for i in zin.infolist()}
+    ps = json.loads(files["Metadata/project_settings.config"])
+    prof = PROFILES / "machine" / f"{ps.get('printer_model', '')}.json"
+    model_id = json.loads(prof.read_text()).get("model_id", "") if prof.exists() else ""
+    assert model_id, f"не найден код принтера для «{ps.get('printer_model')}»"
+    s = files["Metadata/slice_info.config"].decode()
+    files["Metadata/slice_info.config"] = re.sub(r'(<metadata key="printer_model_id" value=")[^"]*"',
+                                                 rf'\g<1>{model_id}"', s).encode()
+    for plate, img in (thumbs or {}).items():
+        for name, sz in ((f"Metadata/plate_{plate}.png", 512), (f"Metadata/plate_{plate}_small.png", 128)):
+            buf = io.BytesIO()
+            img.resize((sz, sz)).save(buf, "PNG")
+            files[name] = buf.getvalue()
+    with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+
+
+def build(generic_3mf: Path, dst: Path, spec: dict[str, Any], cli: list[str], printer: str, process: str, filament: str,
+          sliced_dst: Path | None = None, thumbs: dict[int, Any] | None = None) -> list[dict[str, Any]]:
+    """dst — проект Bambu Studio; sliced_dst (если задан) — готовый к печати .gcode.3mf с картинками thumbs."""
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
         m, p, f = flatten_profiles(printer, process, filament, tdp)
@@ -180,6 +248,8 @@ def build(generic_3mf: Path, dst: Path, spec: dict[str, Any], cli: list[str], pr
             hs = [o["height"] for o in spec["objects"] if o["plate"] == p["plate"] and "height" in o]
             if hs and p["max_z"] is not None:
                 assert abs(p["max_z"] - max(hs)) < 0.35, f"пластина {p['plate']}: нарезано до {p['max_z']} мм, а деталь {max(hs):.1f} мм"
+        if sliced_dst:
+            make_printable(tdp / "slice_out" / "sliced.gcode.3mf", sliced_dst, thumbs)
         return rep
 
 
