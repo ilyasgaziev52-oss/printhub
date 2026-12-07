@@ -14,6 +14,7 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote
 
 from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -614,6 +615,93 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         if repaired:
             out["warnings"] = [f"Модель сначала исправлена: {'; '.join(repaired)[:300]}"] + out["warnings"]
         return out
+
+    # предпросмотр формы: собирается за секунду-две, показывается в 3D, в каталог — только по кнопке
+    mold_previews: dict[str, dict[str, Any]] = {}
+    repaired_cache: dict[str, tuple[float, Any, list[str]]] = {}   # модель после ремонта: не чинить при каждой пересборке
+
+    def _watertight(m: Any, key: str = "") -> tuple[Any, list[str]]:
+        if m.is_watertight:
+            return m, []
+        if key in repaired_cache:
+            return repaired_cache[key][1].copy(), repaired_cache[key][2]
+        m, rr = meshmod.repair_mesh(m)
+        if not m.is_watertight:
+            m, rr = meshmod.repair_mesh(m, aggressive=True)
+        if key:
+            repaired_cache[key] = (time.time(), m.copy(), list(rr.steps))
+            for k in sorted(repaired_cache, key=lambda k: repaired_cache[k][0])[:-4]:
+                repaired_cache.pop(k, None)
+        return m, list(rr.steps)
+
+    def _preview(pid: str) -> dict[str, Any]:
+        pv = mold_previews.get(pid)
+        if not pv:
+            raise HTTPException(404, "Предпросмотр устарел — соберите форму заново")
+        return pv
+
+    @app.post("/api/library/{lid}/mold/preview")
+    async def mold_preview(lid: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        it, m = await asyncio.to_thread(load_item_mesh, lid)
+        kind = body.get("kind") or "two_part"
+        options = body.get("options") or {}
+        try:
+            key = f"{lid}:{it.get('size')}:{it.get('uploaded_at')}"
+            m, repaired = await asyncio.to_thread(_watertight, m, key)
+            res = await asyncio.to_thread(moldmod.make_mold, m, kind, options)
+            view_ = await asyncio.to_thread(moldmod.preview_view, res)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        except Exception as e:  # noqa: BLE001
+            raise err(e) from e
+        pid = uuid.uuid4().hex[:12]
+        mold_previews[pid] = {"it": it, "kind": kind, "res": res, "view": view_, "t": time.time()}
+        for old_pid in sorted(mold_previews, key=lambda k: mold_previews[k]["t"])[:-4]:   # держим последние 4
+            mold_previews.pop(old_pid, None)
+        out = {"preview_id": pid, **res.to_dict(),
+               "view": [{"name": v["name"], "role": v["role"], "pull": v["pull"], "url": f"/api/mold/preview/{pid}/{n}.stl"}
+                        for n, v in enumerate(view_)],
+               "cast_color": moldmod.CAST_COLORS.get(options.get("material") or "", "#efe4c8")}
+        if repaired:
+            out["warnings"] = [f"Модель сначала исправлена: {'; '.join(repaired)[:300]}"] + out["warnings"]
+        return out
+
+    @app.get("/api/mold/preview/{pid}/{n}.stl")
+    async def mold_preview_part(pid: str, n: int) -> Response:
+        pv = _preview(pid)
+        if not 0 <= n < len(pv["view"]):
+            raise HTTPException(404, "Нет такой детали")
+        data_ = await asyncio.to_thread(pv["view"][n]["mesh"].export, file_type="stl")
+        return Response(data_, media_type="model/stl", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/mold/preview/{pid}/parts.zip")
+    async def mold_preview_zip(pid: str) -> Response:
+        pv = _preview(pid)
+        stem = Path(pv["it"]["filename"]).stem
+        data_ = await asyncio.to_thread(moldmod.parts_zip, pv["res"], stem)
+        suffix = "_opalubka" if pv["kind"] == "silicone_box" else "_forma"
+        return Response(data_, media_type="application/zip",
+                        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(stem + suffix)}_stl.zip"})
+
+    @app.post("/api/mold/preview/{pid}/save")
+    async def mold_preview_save(pid: str) -> dict[str, Any]:
+        pv = _preview(pid)
+        if pv.get("item_id") and db.get_library_item(pv["item_id"]):
+            return {"item_id": pv["item_id"], "filename": pv["filename"]}
+        it, res = pv["it"], pv["res"]
+        parts = [moldmod.MoldPart(p.name, p.mesh.copy(), p.size_mm) for p in res.parts]   # раскладка не трогает просмотр
+        data_ = await asyncio.to_thread(moldmod.to_3mf, parts, Path(it["filename"]).stem)
+        suffix = "_opalubka" if pv["kind"] == "silicone_box" else "_forma"
+        fd, tmp = tempfile.mkstemp(dir=data)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data_)
+        new = store_upload(tmp, f"{Path(it['filename']).stem}{suffix}.3mf", mgr.library_dir)
+        analysis, thumb = await asyncio.to_thread(analyze_path, new["stored_path"], new["filename"])
+        new.update(kind=analysis.get("kind", "mesh"), technology="fdm", analysis=analysis, thumbnail=thumb)
+        db.add_library_item(new)
+        await mgr.broadcast({"type": "library_changed"})
+        pv.update(item_id=new["id"], filename=new["filename"])
+        return {"item_id": new["id"], "filename": new["filename"]}
 
     @app.post("/api/library/{lid}/prepare")
     async def prepare_item(lid: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:

@@ -12,7 +12,7 @@ const TEMP_RU = { nozzle: 'Сопло', nozzle1: 'Сопло 2', bed: 'Стол'
 
 const S = {
   tab: localStorageGet('tab') || 'printers',
-  sub: 'list',            // вкладка «Модели»: list | prepare | calc
+  sub: 'list',            // вкладка «Модели»: list | prepare | calc | mold
   addOpen: false,         // панель «Найти / добавить» на вкладке «Принтеры»
   found: null,            // результат последнего поиска в сети
   discSubnet: '',
@@ -168,6 +168,7 @@ function onTransfer(t) {
 // Четыре вкладки: Принтеры, Модели, Печать, Настройки. Старые разделы — части этих страниц
 // (их имена оставлены псевдонимами: работают внутренние переходы и сохранённая вкладка).
 const TAB_ALIAS = { discover: ['printers'], library: ['models', 'list'], prepare: ['models', 'prepare'], calc: ['models', 'calc'],
+  mold: ['models', 'mold'],
   queue: ['jobs'], history: ['jobs'], materials: ['settings'] };
 function setTab(tab, sub) {
   if (tab === 'discover') S.addOpen = true;
@@ -175,6 +176,7 @@ function setTab(tab, sub) {
   if (!['printers', 'models', 'jobs', 'settings'].includes(tab)) tab = 'printers';
   if (tab === 'models') S.sub = sub || 'list';
   if (S.prepare.viewer && !(tab === 'models' && S.sub === 'prepare')) { S.prepare.viewer.dispose(); S.prepare.viewer = null; }
+  if (S.mold && S.mold.viewer && !(tab === 'models' && S.sub === 'mold')) { S.mold.viewer.dispose(); S.mold.viewer = null; }
   S.tab = tab;
   localStorageSet('tab', tab);
   $$('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
@@ -185,7 +187,7 @@ function view(id) { return $('#' + id) || document.createElement('div'); }
 
 function renderModels() {
   $('#main').innerHTML = '<div id="models-body"></div>';
-  ({ list: renderLibrary, prepare: renderPrepare, calc: renderCalc })[S.sub]();
+  ({ list: renderLibrary, prepare: renderPrepare, calc: renderCalc, mold: renderMold })[S.sub]();
 }
 /** Заголовок страниц вкладки «Модели»: «← Все модели» слева от заголовка, «Калькулятор» — справа в той же строке. */
 function modelsTitle(title, right = '') {
@@ -578,7 +580,7 @@ const CATS = [
 const CAT_EMPTY = {
   all: 'Каталог пуст — нажмите «＋ Новая модель» или перетащите файлы в окно',
   models: 'Моделей пока нет — нажмите «＋ Новая модель» (STL, OBJ, 3MF)',
-  molds: 'Опалубок пока нет — откройте модель и нажмите «🧱 Опалубка»',
+  molds: 'Форм пока нет — откройте модель и нажмите «🫖 Форма»',
   print: 'Файлов для печати пока нет — нарежьте модель («🛠 Подготовка») или загрузите G-code / 3MF / файл смолы',
 };
 
@@ -630,7 +632,7 @@ function catalogCard(it) {
   const thumb = it.has_thumb ? `<img loading="lazy" src="/api/library/${it.id}/thumbnail" alt="">`
     : `<div class="cthumb-ph">${it.kind === 'mesh' ? '⏳' : it.kind === 'resin' ? '🧪' : '🧾'}</div>`;
   const main = it.kind === 'mesh'
-    ? `<button class="btn small primary" data-prep="${it.id}">🛠 Подготовка</button>${isMold(it) ? '' : `<button class="btn small" data-mold="${it.id}" title="Опалубка под силикон или разъёмная форма для литья">🧱 Опалубка</button>`}`
+    ? `<button class="btn small primary" data-prep="${it.id}">🛠 Подготовка</button>${isMold(it) ? '' : `<button class="btn small" data-mold="${it.id}" title="Пластиковая форма для литья или опалубка под силикон">🫖 Форма</button>`}`
     : it.kind !== 'other' ? `<button class="btn small primary" data-send="${it.id}">▶ На печать</button>` : '';
   return `<div class="panel citem" data-id="${it.id}">
     <div class="cthumb" data-thumb="${it.id}">${thumb}</div>
@@ -651,7 +653,7 @@ function bindCatalog(box) {
   $$('[data-send]', box).forEach((b) => { b.onclick = () => sendDialog(b.dataset.send); });
   $$('[data-prep]', box).forEach((b) => { b.onclick = () => { S.prepare.id = b.dataset.prep; localStorageSet('prepare_id', S.prepare.id); setTab('models', 'prepare'); }; });
   $$('[data-info]', box).forEach((b) => { b.onclick = () => itemInfo(b.dataset.info); });
-  $$('[data-mold]', box).forEach((b) => { b.onclick = () => moldDialog(b.dataset.mold); });
+  $$('[data-mold]', box).forEach((b) => { b.onclick = () => { moldState().id = b.dataset.mold; localStorageSet('mold_id', b.dataset.mold); setTab('models', 'mold'); }; });
   $$('[data-cost]', box).forEach((b) => { b.onclick = () => { S.calcItem = b.dataset.cost; setTab('models', 'calc'); }; });
   $$('[data-del]', box).forEach((b) => {
     b.onclick = async () => { if (confirmBox('Удалить файл из каталога?')) { await guard(() => api(`/library/${b.dataset.del}`, { method: 'DELETE' })); renderLibrary(); } };
@@ -701,94 +703,276 @@ function uploadFiles(files) {
   }))).then(() => { if (S.tab === 'models' && S.sub === 'list') renderLibrary(); });
 }
 
-// ------------------------------------------------------------------ опалубка / форма для литья
-async function moldDialog(id) {
-  const it = await api(`/library/${id}`);
+// ------------------------------------------------------------------ формы для литья и опалубки
+// Страница «Формы»: выбор, что отливаем; 3D — отливка и форма на своих местах, шов, воронки;
+// параметры по группам, пересборка на лету; в каталог — по кнопке, детали STL — архивом.
+const MOLD_KINDS = [
+  ['two_part', '🫖', 'Пластиковая форма — сразу отливка',
+    'Печатаете две половины и льёте прямо в них воск, мыло, гипс, бетон или смолу. Замки, шов, воронка и воздушники уже на месте.'],
+  ['silicone_box', '🧱', 'Опалубка под силикон',
+    'Печатаете стенки вокруг модели и заливаете силикон: получается мягкая многоразовая форма для сложных моделей с зацепами.'],
+];
+const MOLD_DEFAULTS = {
+  two_part: { material: 'wax', axis: 'auto', offset: null, lock: 'tongue', pry: true, wall: 4, bands: true, chamfer: 1,
+    funnel_d: 18, sprue_d: 6, flare: 2, vent_d: 2.5, wick: false, wick_d: 2, clearance: 0.3, shrinkage: null, sprue_points: null },
+  silicone_box: { shape: 'contour', gap: 7, over: null, wall: 2.4, fastening: 'printed', with_base: false },
+};
+
+function moldState() {
+  if (!S.mold) {
+    let saved = {};
+    try { saved = JSON.parse(localStorageGet('mold_opts') || '{}'); } catch { saved = {}; }
+    S.mold = { id: localStorageGet('mold_id') || '', kind: localStorageGet('mold_kind') || 'two_part', rotate: [0, 0, 0],
+      opts: { two_part: { ...MOLD_DEFAULTS.two_part, ...(saved.two_part || {}), offset: null, sprue_points: null },
+        silicone_box: { ...MOLD_DEFAULTS.silicone_box, ...(saved.silicone_box || {}) } },
+      viewer: null, preview: null, explode: false, pick: false, seq: 0, timer: null };
+  }
+  return S.mold;
+}
+
+function saveMoldOpts() {
+  const M = moldState();
+  const keep = (o) => Object.fromEntries(Object.entries(o).filter(([k]) => !['offset', 'sprue_points'].includes(k)));
+  localStorageSet('mold_opts', JSON.stringify({ two_part: keep(M.opts.two_part), silicone_box: M.opts.silicone_box }));
+}
+
+function moldParamsHtml(kind, mats) {
+  const o = moldState().opts[kind];
+  const num = (k, label, step, min, max, title = '') => `<label class="field" ${title ? `title="${esc(title)}"` : ''}>${label}
+    <input data-mo="${k}" type="number" step="${step}" min="${min}" max="${max}" value="${o[k] ?? ''}"></label>`;
+  const chk = (k, label, title = '') => `<label class="row small" ${title ? `title="${esc(title)}"` : ''}><input type="checkbox" data-mo="${k}" ${o[k] ? 'checked' : ''}> ${label}</label>`;
+  const sel = (k, label, opts, title = '') => `<label class="field" ${title ? `title="${esc(title)}"` : ''}>${label}<select data-mo="${k}">${opts.map(([v, t]) =>
+    `<option value="${v}" ${String(o[k]) === String(v) ? 'selected' : ''}>${t}</option>`).join('')}</select></label>`;
+  if (kind === 'silicone_box') {
+    return `<div class="mgroup"><h4>Опалубка</h4><div class="form form-2">
+      ${sel('shape', 'Форма стенок', [['contour', 'по контуру модели'], ['box', 'прямоугольный короб']], 'По контуру — силикона уходит в 2–3 раза меньше')}
+      ${num('gap', 'Отступ от модели, мм', 0.5, 3, 30, 'Толщина силиконовой формы по бокам')}
+      ${num('over', 'Силикон над моделью, мм', 0.5, 3, 30, 'Пусто — по высоте модели: 4–8 мм')}
+      ${num('wall', 'Стенки опалубки, мм', 0.2, 1.2, 6)}
+      ${sel('fastening', 'Крепление стенок', [['printed', 'печатные скобы'], ['clips', 'прищепки / зажимы'], ['bolts', 'болты M3'], ['none', 'без креплений']])}
+      </div><div class="checks">${chk('with_base', 'печатать дно', 'Обычно не нужно — стенки ставятся на ровный стол вокруг модели')}</div></div>`;
+  }
+  const castMats = mats.filter((m) => m.id !== 'silicone');
+  return `
+    <div class="mgroup"><h4>Что льёте</h4><div class="form form-2">
+      ${sel('material', 'Материал', castMats.map((m) => [m.id, m.name]), 'По материалу — поправка на усадку и вес заливки')}
+      ${num('shrinkage', 'Усадка, %', 0.1, 0, 20, 'Пусто — по материалу: воск 1 %, бетон 0,5 %, смола 0,2 %')}
+    </div></div>
+    <div class="mgroup"><h4>Шов и замки</h4><div class="form form-2">
+      ${sel('axis', 'Шов', [['auto', 'авто — без зацепов'], ['y', 'вертикальный, вдоль X'], ['x', 'вертикальный, вдоль Y'], ['z', 'горизонтальный']],
+    'Плоскость, по которой форма раскрывается на половины. Авто перебирает варианты и берёт тот, где отливка выходит легче')}
+      ${sel('lock', 'Как держатся половины', [['tongue', 'выступ и паз'], ['pins', 'штырьки'], ['both', 'оба замка'], ['none', 'без замков']],
+    'Выступ и паз идёт рамкой вокруг полости и не даёт материалу протечь по шву; штырьки держат от сдвига')}
+      <label class="field mo-span" title="Двигайте плоскость шва, чтобы он не прошёл по лицу модели">Положение шва, мм
+        <span class="row"><input type="range" data-mo="offset" step="0.5" style="flex:1"><span class="small" id="mo-offset-val">авто</span>
+        <button class="btn small" id="mo-offset-auto" title="Вернуть автоматический выбор">авто</button></span></label>
+    </div><div class="checks">${chk('pry', 'выемки для разъёма', 'Лунки на шве по бокам — за них форму разжимают')}</div></div>
+    <div class="mgroup"><h4>Корпус</h4><div class="form form-2">
+      ${num('wall', 'Стенка, мм', 0.5, 1.5, 10, '2,5–4 мм хватает почти всегда; под бетон — от 4 мм')}
+      ${num('chamfer', 'Фаска по краям, мм', 0.5, 0, 3)}
+    </div><div class="checks">${chk('bands', 'канавки под резинки', 'Резинки стягивают половины, пока материал застывает')}</div></div>
+    <div class="mgroup"><h4>Воронка и воздух</h4><div class="form form-2">
+      ${num('funnel_d', 'Ширина воронки, мм', 1, 6, 40, 'Сюда льёте: шире — легче попасть струёй, но в воронке застывает больше')}
+      ${num('sprue_d', 'Отверстие в полость, мм', 0.5, 3, 20, 'Меньше — аккуратнее след на отливке, больше — свободнее идёт густой материал')}
+      ${num('flare', 'Крутизна воронки', 0.5, 1, 4, '1 — прямой конус; больше — канал узкий почти до верха')}
+      ${num('vent_d', 'Воздушники, мм', 0.5, 0, 6, 'Тонкие каналы из «куполов» полости, где иначе останется пузырь. 0 — без них')}
+    </div>
+    <div class="row small" style="margin-top:6px;gap:6px;flex-wrap:wrap">
+      <button class="btn small" id="mo-pick" title="Скрыть форму и кликнуть по модели — туда встанет воронка (до 4 точек)">📍 Указать, куда лить</button>
+      <button class="btn small" id="mo-pick-reset">↺ на макушку (авто)</button>
+      <span class="muted" id="mo-points"></span></div></div>
+    <div class="mgroup"><h4>Свеча</h4><div class="form form-2">
+      ${num('wick_d', 'Толщина фитиля, мм', 0.5, 0.5, 8)}</div>
+      <div class="checks">${chk('wick', 'держатель фитиля и отверстие в дне', 'Шайба с прорезью на воронку держит фитиль по оси, пока воск застывает')}</div></div>
+    <details class="mgroup"><summary><b>Дополнительно</b></summary><div class="form form-2" style="margin-top:8px">
+      ${num('clearance', 'Зазор в замках, мм', 0.05, 0.05, 1, 'Если половины не сходятся — 0,4 мм')}</div></details>`;
+}
+
+async function renderMold() {
+  const M = moldState();
+  const items = (await api('/library')).filter((i) => i.kind === 'mesh' && !isMold(i));
+  if (!items.length) {
+    view('models-body').innerHTML = `${modelsTitle('Формы для литья')}<div class="panel empty"><h3>Нет 3D-моделей</h3>
+      <p>Загрузите STL, OBJ или 3MF в каталог — по любой модели можно сделать форму.</p></div>`;
+    return;
+  }
+  if (!items.find((i) => i.id === M.id)) M.id = items[0].id;
   const mats = await api('/mold/materials');
-  const m = modal(`Опалубка — ${it.filename}`, `
-    <div class="row" style="gap:8px;margin-bottom:12px">
-      <label class="row"><input type="radio" name="mk" value="silicone_box" checked> <b>Опалубка под силикон</b></label>
-      <label class="row"><input type="radio" name="mk" value="two_part"> <b>Разъёмная форма для литья</b></label>
+  view('models-body').innerHTML = `
+  <div class="row" style="margin-bottom:12px;gap:12px;align-items:flex-end">
+    <button class="btn small" data-mnav="list" style="align-self:center">← Все модели</button>
+    <h2 style="margin:0;align-self:center">Формы для литья</h2><span class="spacer"></span>
+    <label class="field">Модель<select id="mo-item">${items.map((i) => `<option value="${i.id}" ${i.id === M.id ? 'selected' : ''}>${esc(i.filename)}</option>`).join('')}</select></label>
+    <button class="btn small" data-mnav="calc" style="align-self:center">₸ Калькулятор</button>
+  </div>
+  <div class="mk-cards">${MOLD_KINDS.map(([k, ic, t, d]) => `<button class="mk-card ${k === M.kind ? 'active' : ''}" data-mk="${k}">
+    <span class="mk-ic">${ic}</span><span><b>${t}</b><span class="small muted">${d}</span></span></button>`).join('')}</div>
+  <div class="cols">
+    <div class="panel">
+      <div id="mold-viewer"><div class="mv-status" id="mv-status">Собираю форму…</div></div>
+      <div class="row small mv-bar">
+        <button class="btn small ${M.kind === 'two_part' ? '' : 'hidden'}" id="mv-explode">↔ Раздвинуть</button>
+        <label class="row ${M.kind === 'two_part' ? '' : 'hidden'}"><input type="checkbox" id="mv-mold" checked> форма</label>
+        <label class="row ${M.kind === 'two_part' ? '' : 'hidden'}"><input type="checkbox" id="mv-seam" checked> шов</label>
+        <span class="spacer"></span>
+        <span class="muted">повернуть модель:</span>
+        <button class="btn small" data-rot="0" title="На 90° вокруг X">X ↻</button>
+        <button class="btn small" data-rot="1" title="На 90° вокруг Y">Y ↻</button>
+        <button class="btn small" data-rot="2" title="На 90° вокруг Z">Z ↻</button>
+      </div>
+      <p class="small muted" id="mv-hint" style="margin:6px 0 0">${M.kind === 'two_part' ? 'Отливка — цветом материала. ' : 'Детали — как они лягут на стол. '}Мышь: вращение, колесо: масштаб, правая кнопка: сдвиг.</p>
     </div>
-    <p class="small muted" id="mk-help"></p>
-    <div data-k="silicone_box">
-      <div class="form form-3">
-        <label class="field">Форма стенок<select name="shape">
-          <option value="contour" selected>по контуру модели</option><option value="box">прямоугольный короб</option></select></label>
-        <label class="field" title="Расстояние от модели до стенки — это толщина силиконовой формы по бокам">Отступ от модели, мм<input name="gap" type="number" value="7" step="0.5" min="3"></label>
-        <label class="field" title="Пусто — по высоте модели: 4–8 мм">Силикон над моделью, мм<input name="over" type="number" placeholder="авто" step="0.5" min="3"></label>
-        <label class="field">Стенки опалубки, мм<input name="wall" type="number" value="2.4" step="0.2" min="1.2"></label>
-        <label class="field">Крепление стенок<select name="fastening">
-          <option value="printed" selected>печатные скобы</option><option value="clips">прищепки / зажимы</option><option value="bolts">болты M3</option><option value="none">без креплений</option></select></label>
-      </div>
-      <div class="checks">
-        <label title="Обычно не нужно — стенки ставятся на ровный стол вокруг модели"><input type="checkbox" name="with_base"> печатать дно</label>
-      </div>
+    <div>
+      <div class="panel" id="mo-params">${moldParamsHtml(M.kind, mats)}</div>
+      <div class="panel" id="mo-result"><span class="muted">Собираю…</span></div>
     </div>
-    <div class="hidden" data-k="two_part">
-      <div class="form form-2">
-        <label class="field">Что заливать<select name="material">${mats.filter((x) => x.id !== 'silicone').map((x) => `<option value="${x.id}">${esc(x.name)} — ${x.density} г/см³</option>`).join('')}</select></label>
-        <label class="field">Толщина формы, мм<input name="wall2" type="number" value="10" step="1" min="6"></label>
-        <label class="field" title="Программа пробует горизонтальный и вертикальные разъёмы и берёт тот, где отливка выходит легче всего">Направление разъёма<select name="axis">
-          <option value="auto" selected>авто — где меньше поднутрений</option><option value="z">горизонтально</option><option value="vertical">вертикально (вдоль высоты)</option></select></label>
-        <label class="field" title="Только для горизонтального разъёма. Пусто — по самому широкому месту модели">Высота разъёма, мм<input name="split" type="number" step="0.5" placeholder="авто"></label>
-        <label class="field">Диаметр литника, мм<input name="sprue_d" type="number" value="6" step="0.5" min="3"></label>
-      </div>
-      <div class="checks">
-        <label><input type="checkbox" name="vents" checked> воздушники</label>
-        <label><input type="checkbox" name="keys" checked> замки-полусферы</label>
-        <label title="Обычно хватает резинок, струбцин или прищепок"><input type="checkbox" name="bolts2"> отверстия под болты</label>
-      </div>
-    </div>
-    <div id="mold-res" style="margin-top:12px"></div>
-    <div class="row" style="margin-top:14px"><span class="spacer"></span><button class="btn primary" id="mold-go">Создать</button></div>`);
-  const f = m.el;
-  const HELP = {
-    silicone_box: 'Стенки вокруг мастер-модели из двух половин: «по контуру» они идут на заданном отступе от модели и меняются по высоте — силикона уходит в 2–3 раза меньше, чем в прямоугольном коробе. Ставите на ровный стол вокруг модели, стягиваете прищепками за ушки, заливаете силикон.',
-    two_part: 'Готовая форма из двух половин: литник с воронкой, воздушники, замки, пазы для разъёма. Сразу лейте гипс, бетон, смолу или воск.',
+  </div>`;
+  const { MoldViewer } = await import('./moldview.js');
+  if (M.viewer) M.viewer.dispose();
+  M.viewer = new MoldViewer($('#mold-viewer'));
+  M.viewer.onPick = (p) => {
+    if (!M.pick || M.kind !== 'two_part') return;
+    const o = M.opts.two_part;
+    const pts = (o.sprue_points || []).slice(0, 3);
+    pts.push([Math.round(p.x * 10) / 10, Math.round(p.y * 10) / 10]);
+    o.sprue_points = pts;
+    showPoints();
+    rebuildMold(true);
   };
-  const kind = () => f.querySelector('[name=mk]:checked').value;
-  const upd = () => {
-    f.querySelectorAll('[data-k]').forEach((el) => el.classList.toggle('hidden', el.dataset.k !== kind()));
-    $('#mk-help', f).textContent = HELP[kind()];
+  const showPoints = () => {
+    const el = $('#mo-points');
+    if (!el) return;
+    const o = M.opts.two_part;
+    el.textContent = o.sprue_points ? `точек: ${o.sprue_points.length} из 4` : 'на макушке, по шву';
   };
-  f.querySelectorAll('[name=mk]').forEach((r) => { r.onchange = upd; });
-  upd();
-  const g = (n) => f.querySelector(`[name="${n}"]`);
-  $('#mold-go', f).onclick = async () => {
-    const k = kind();
-    const options = k === 'silicone_box'
-      ? { shape: g('shape').value, gap: +g('gap').value, over: g('over').value === '' ? null : +g('over').value, wall: +g('wall').value, fastening: g('fastening').value, with_base: g('with_base').checked }
-      : { material: g('material').value, wall: +g('wall2').value, axis: g('axis').value, split: g('split').value === '' || g('axis').value === 'vertical' ? 'auto' : +g('split').value,
-          sprue_d: +g('sprue_d').value, vents: g('vents').checked, keys: g('keys').checked, bolts: g('bolts2').checked };
-    const btn = $('#mold-go', f); btn.disabled = true; btn.textContent = 'Строю…';
-    const r = await guard(() => api(`/library/${id}/mold`, { method: 'POST', json: { kind: k, options } }));
-    btn.disabled = false; btn.textContent = 'Создать заново';
-    if (!r) return;
-    const i = r.info;
-    const amount = k === 'silicone_box'
-      ? `<li>Силикона: <b>${fmtNum(i.silicone_g, 0)} г</b> (${fmtNum(i.silicone_cm3, 0)} см³), с запасом 10% — <b>${fmtNum(i.silicone_g_with_reserve, 0)} г</b></li>
-         ${i.box_silicone_g ? `<li>Экономия: <b>${i.saved_pct}%</b> — прямоугольному коробу понадобилось бы ${fmtNum(i.box_silicone_g, 0)} г</li>` : ''}
-         <li>Уровень заливки: ${fmtNum(i.fill_height_mm, 0)} мм от дна, ${i.shape === 'contour' ? 'по низу' : 'внутри'} ${i.inner_mm.slice(0, 2).join(' × ')} мм</li>
-         ${i.tiers > 1 ? `<li>Стенки высокие — разделены на <b>${i.tiers} ${i.tiers < 5 ? 'яруса' : 'ярусов'}</b> по ~${fmtNum(i.inner_mm[2] / i.tiers, 0)} мм: на стыках шип нижнего яруса входит в паз верхнего по всему кругу, через стык — печатная скоба. Высокие тонкие стенки на принтере с ездящим столом (A1) раскачиваются и трескаются к концу печати, низкие ярусы печатаются надёжно</li>` : ''}
-         ${i.plug_gap_mm ? `<li>У модели полость сверху — добавлена <b>заглушка</b> с зазором ${fmtNum(i.plug_gap_mm, 0)} мм до модели со всех сторон и до дна: туда затечёт силикон</li>` : ''}`
-      : `<li>Разъём: <b>${esc(i.split_desc || `на высоте ${fmtNum(i.split_mm, 1)} мм`)}</b>${i.split_auto && i.split_axis === 'z' ? ' (по самому широкому месту)' : ''}</li>
-         ${i.undercut_by_axis && Object.keys(i.undercut_by_axis).length > 1 ? `<li class="muted">Поднутрения: ${Object.entries(i.undercut_by_axis).map(([a, v]) => `${a === 'z' ? 'горизонт.' : 'поперёк ' + a.toUpperCase()} — ${fmtNum(v, 1)} см²`).join(', ')}</li>` : ''}
-         <li>Материала на отливку: <b>${fmtNum(i.cast_g, 0)} г</b> (${fmtNum(i.cast_cm3, 1)} см³), с запасом — ${fmtNum(i.cast_g_with_reserve, 0)} г</li>
-         <li>Размер формы: ${i.mold_mm.join(' × ')} мм, воздушников: ${i.vents}</li>`;
-    $('#mold-res', f).innerHTML = `<div class="panel">
-      <p>✅ Готово: <b>${esc(r.filename)}</b> — добавлен в «Модели», детали уже разложены на столе.</p>
-      ${r.warnings.map((w) => `<div class="msg" style="color:var(--warn)">⚠ ${esc(w)}</div>`).join('')}
-      <ul class="small">${amount}${i.bolts ? `<li>Крепёж: ${esc(i.bolts)}</li>` : ''}
-        <li>Детали: ${r.parts.map((p) => `${esc(p.name)} (${p.size_mm.join('×')} мм)`).join(', ')}</li>
-        ${r.parts.every((p) => !p.needs_support)
-    ? '<li>🟢 <b>Поддержки не нужны</b> — все наклоны не круче 45°, программа проверила детали послойно, как слайсер. В слайсере поддержки можно выключить.</li>'
-    : r.parts.filter((p) => p.needs_support).map((p) => `<li>🟠 <b>${esc(p.name)}: нужны поддержки</b> — ${fmtNum(p.overhang_cm2, 1)} см² печатается в воздухе (высота ${p.overhang_z.map((z) => fmtNum(z, 0)).join(', ')} мм от стола). Включите в слайсере поддержки «только от стола» или выберите силиконовую форму.</li>`).join('')}</ul>
-      <details class="small"><summary>Как пользоваться</summary><ol>${i.steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol></details>
-      <div class="row" style="margin-top:10px"><a class="btn small" href="/api/library/${r.item_id}/download">⬇ Скачать 3MF</a>
-        <button class="btn small primary" id="mold-prep">✨ Подготовить к печати</button></div></div>`;
-    $('#mold-prep', f).onclick = () => { m.close(); S.prepare.id = r.item_id; localStorageSet('prepare_id', r.item_id); setTab('models', 'prepare'); };
+  $('#mo-item').onchange = (e) => { M.id = e.target.value; localStorageSet('mold_id', M.id); M.rotate = [0, 0, 0];
+    M.opts.two_part.sprue_points = null; M.opts.two_part.offset = null; renderMold(); };
+  $$('[data-mk]').forEach((b) => { b.onclick = () => { M.kind = b.dataset.mk; localStorageSet('mold_kind', M.kind); renderMold(); }; });
+  $$('[data-rot]').forEach((b) => { b.onclick = () => {
+    const i = +b.dataset.rot; M.rotate[i] = (M.rotate[i] + 90) % 360;
+    M.opts.two_part.sprue_points = null; M.opts.two_part.offset = null; showPoints(); rebuildMold(false);
+  }; });
+  $('#mv-explode').onclick = () => { M.explode = !M.explode; M.viewer.animateExplode(M.explode ? 1 : 0);
+    $('#mv-explode').textContent = M.explode ? '⇥ Собрать' : '↔ Раздвинуть'; };
+  $('#mv-mold').onchange = (e) => M.viewer.setMoldVisible(e.target.checked);
+  $('#mv-seam').onchange = (e) => M.viewer.setSeamVisible(e.target.checked);
+  // параметры: любое изменение — пересборка через полсекунды
+  $$('[data-mo]').forEach((el) => {
+    const k = el.dataset.mo;
+    const read = () => {
+      const o = M.opts[M.kind];
+      if (el.type === 'checkbox') o[k] = el.checked;
+      else if (k === 'offset') { o.offset = +el.value; if (o.axis === 'auto' && M.preview) o.axis = M.preview.info.split_axis; }
+      else if (el.type === 'number') o[k] = el.value === '' ? null : +el.value;
+      else o[k] = el.value;
+      if (k === 'axis') o.offset = null;
+      saveMoldOpts();
+      rebuildMold(true);
+    };
+    el.addEventListener(el.type === 'range' ? 'input' : 'change', read);
+  });
+  if (M.kind === 'two_part') {
+    $('#mo-pick').onclick = () => {
+      M.pick = !M.pick;
+      $('#mo-pick').classList.toggle('primary', M.pick);
+      $('#mo-pick').textContent = M.pick ? '✓ Готово' : '📍 Указать, куда лить';
+      $('#mv-mold').checked = !M.pick;
+      M.viewer.setMoldVisible(!M.pick);
+      $('#mv-hint').textContent = M.pick ? 'Кликните по модели там, куда лить (самая высокая точка — без пузырей). До 4 точек.'
+        : 'Отливка — цветом материала. Мышь: вращение, колесо: масштаб, правая кнопка: сдвиг.';
+    };
+    $('#mo-pick-reset').onclick = () => { M.opts.two_part.sprue_points = null; showPoints(); rebuildMold(true); };
+    $('#mo-offset-auto').onclick = () => { M.opts.two_part.offset = null; rebuildMold(true); };
+    showPoints();
+  }
+  rebuildMold(false);
+}
+
+function rebuildMold(debounce = false, keepCamera = false) {
+  const M = moldState();
+  clearTimeout(M.timer);
+  M.timer = setTimeout(() => buildMoldPreview(keepCamera || debounce), debounce ? 500 : 0);
+}
+
+async function buildMoldPreview(keepCamera) {
+  const M = moldState();
+  const seq = ++M.seq;
+  const st = $('#mv-status');
+  if (st) { st.textContent = 'Собираю форму…'; st.classList.remove('hidden'); }
+  const options = { ...M.opts[M.kind], rotate: M.rotate };
+  let r;
+  try {
+    r = await api(`/library/${M.id}/mold/preview`, { method: 'POST', json: { kind: M.kind, options } });
+  } catch (e) {
+    if (seq !== M.seq) return;
+    if (st) st.textContent = '⚠ ' + e.message;
+    $('#mo-result').innerHTML = `<div class="msg" style="color:var(--err)">⚠ ${esc(e.message)}</div>`;
+    return;
+  }
+  if (seq !== M.seq || !M.viewer) return;
+  M.preview = r;
+  const i = r.info;
+  const seam = M.kind === 'two_part' ? { axis: i.split_axis, at: i.split_mm } : null;
+  const vents = M.kind === 'two_part' ? (i.air_traps || []).slice(0, i.vents) : [];
+  try {
+    await M.viewer.show(r.view, { castColor: r.cast_color, seam, sprues: i.sprues || [], vents, keepCamera });
+  } catch (e) { toast('Не удалось показать форму: ' + e.message, 'error'); }
+  if (seq !== M.seq) return;
+  if (st) st.classList.add('hidden');
+  M.viewer.setMoldVisible(!M.pick && $('#mv-mold').checked);
+  M.viewer.setSeamVisible($('#mv-seam') ? $('#mv-seam').checked : true);
+  // ползунок шва — в пределах модели по оси шва
+  const rng = $('[data-mo="offset"]');
+  if (rng && M.kind === 'two_part' && M.viewer.cast) {
+    const b = M.viewer.castBounds();
+    const ax = i.split_axis;
+    const [lo, hi] = [b.min[ax], b.max[ax]];
+    const mid = ax === 'z' ? 0 : (lo + hi) / 2;
+    rng.min = (lo - mid).toFixed(1); rng.max = (hi - mid).toFixed(1);
+    rng.value = (i.split_mm - mid).toFixed(1);
+    $('#mo-offset-val').textContent = (M.opts.two_part.offset == null ? 'авто: ' : '') + fmtNum(i.split_mm - mid, 1);
+  }
+  $('#mo-result').innerHTML = moldResultHtml(r, M.kind);
+  $('#mo-save').onclick = async () => {
+    const s = await guard(() => api(`/mold/preview/${r.preview_id}/save`, { method: 'POST' }), 'Форма сохранена в каталог');
+    if (s) { $('#mo-save').textContent = `✓ ${s.filename}`; $('#mo-prep').classList.remove('hidden');
+      $('#mo-prep').onclick = () => { S.prepare.id = s.item_id; localStorageSet('prepare_id', s.item_id); setTab('models', 'prepare'); }; }
   };
+}
+
+function moldResultHtml(r, kind) {
+  const i = r.info;
+  const parts = r.parts.length;
+  const sup = r.parts.filter((p) => p.needs_support);
+  let head, list;
+  if (kind === 'two_part') {
+    const mat = (r.view.length && i.pour_g) ? `<b>${fmtNum(i.pour_g, 0)} г</b> на заливку` : '';
+    head = `Форма ${i.mold_mm.map((v) => fmtNum(v, 0)).join(' × ')} мм · ${parts} ${parts < 5 ? 'детали' : 'деталей'} · ${mat}`;
+    list = `
+      <li>Шов: <b>${esc(i.split_desc)}</b>${i.split_auto ? ' (выбран автоматически)' : ''}${i.undercut_cm2 >= 0.5 ? `, зацепы ${fmtNum(i.undercut_cm2, 1)} см²` : ', зацепов нет'}</li>
+      <li>Замки: ${esc(i.lock)}; стенка ${fmtNum(i.wall_mm, 1)} мм</li>
+      <li>Отливка: ${fmtNum(i.cast_cm3, 1)} см³ ≈ ${fmtNum(i.cast_g, 0)} г; с запасом на воронку — ${fmtNum(i.cast_g_with_reserve, 0)} г${i.shrinkage_pct ? `; полость больше на усадку ${fmtNum(i.shrinkage_pct, 1)} %` : ''}</li>
+      <li>Воронок: ${i.sprues.length}, воздушников: ${i.vents}</li>
+      ${i.bands ? `<li>Стяжка: ${esc(i.bands)}</li>` : ''}
+      <li>${i.petg ? '🔥 Печатайте из <b>PETG</b>: PLA размягчается около 60 °C' : 'Пластик формы: PLA подойдёт'}</li>`;
+  } else {
+    head = `Силикона ≈ <b>${fmtNum(i.silicone_g, 0)} г</b> (с запасом ${fmtNum(i.silicone_g_with_reserve, 0)} г) · ${parts} ${parts < 5 ? 'детали' : 'деталей'}`;
+    list = `${i.box_silicone_g ? `<li>Экономия: <b>${i.saved_pct}%</b> против прямоугольного короба (${fmtNum(i.box_silicone_g, 0)} г)</li>` : ''}
+      <li>Уровень заливки: ${fmtNum(i.fill_height_mm, 0)} мм от дна</li>
+      ${i.tiers > 1 ? `<li>Высокие стенки разделены на ${i.tiers} ${i.tiers < 5 ? 'яруса' : 'ярусов'} — печатаются надёжнее</li>` : ''}
+      ${i.plug_gap_mm ? `<li>Полость сверху у модели — добавлена заглушка с зазором ${fmtNum(i.plug_gap_mm, 0)} мм</li>` : ''}`;
+  }
+  return `<p style="margin:0 0 8px">${head}</p>
+    ${r.warnings.map((w) => `<div class="msg" style="color:var(--warn)">⚠ ${esc(w)}</div>`).join('')}
+    <ul class="small">${list}
+      <li>${sup.length ? sup.map((p) => `🟠 ${esc(p.name)}: нужны поддержки (${fmtNum(p.overhang_cm2, 1)} см²)`).join('; ')
+    : '🟢 Детали уже лежат как надо — <b>поддержки не нужны</b>'}</li>
+      <li class="muted">Детали: ${r.parts.map((p) => `${esc(p.name)} ${p.size_mm.map((v) => fmtNum(v, 0)).join('×')} мм`).join(', ')}</li></ul>
+    <details class="small"><summary>Как пользоваться</summary><ol>${i.steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol></details>
+    <div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap">
+      <button class="btn primary" id="mo-save">💾 В каталог (3MF)</button>
+      <a class="btn" href="/api/mold/preview/${r.preview_id}/parts.zip">⬇ STL по деталям</a>
+      <button class="btn hidden" id="mo-prep">✨ Подготовить к печати</button></div>`;
 }
 
 async function itemInfo(id) {

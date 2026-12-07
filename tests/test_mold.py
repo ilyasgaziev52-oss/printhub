@@ -41,28 +41,90 @@ def test_silicone_box():
     assert i["silicone_g"] == pytest.approx(expect * 1.1, abs=2)
 
 
-def test_two_part_auto_split_and_channels():
+def mushroom() -> trimesh.Trimesh:
+    return trimesh.boolean.union([trimesh.creation.cylinder(radius=5, height=30).apply_translation([0, 0, 15]),
+                                  trimesh.creation.cylinder(radius=20, height=6).apply_translation([0, 0, 33])],
+                                 engine="manifold")
+
+
+def assembled(r):
+    """Половины формы на своих местах в сборе (манифолды) и модель."""
+    return [mold.to_manifold(t) for _, t in r.assembly["parts"]], mold.to_manifold(r.assembly["model"])
+
+
+def test_two_part_auto_seam_and_channels():
     r = mold.make_mold(vase(), "two_part", {"material": "plaster"})
     i = r.info
-    assert i["split_auto"] and i["split_mm"] == pytest.approx(40, abs=1.5)   # по экватору шара
+    assert i["split_auto"] and i["split_axis"] in ("x", "y") and i["split_mm"] == pytest.approx(0, abs=1)  # по оси
     assert not r.warnings and i["undercut_cm2"] < 0.5
     assert i["cast_g"] == pytest.approx(i["cast_cm3"] * 1.2, abs=1)
-    lo, up = r.parts
-    for p in (lo, up):
-        assert p.mesh.is_watertight and len(p.mesh.split(only_watertight=False)) == 1
-    # объём полости в двух половинах = объём модели + литник (форма — блок минус модель)
-    block = i["mold_mm"][0] * i["mold_mm"][1] * i["mold_mm"][2]
-    assert lo.mesh.volume + up.mesh.volume < block - vase().volume * 0.95
+    assert i["sprues"] == [[0.0, 0.0]] and i["shrinkage_pct"] == 0 and not i["petg"]   # воронка на макушке, по шву
+    assert i["mold_mm"][:2] == [44.0, 44.0]                                         # габарит 36 + стенки по 4 мм
+    a, b = r.parts
+    for p in (a, b):
+        assert p.mesh.is_watertight and len(p.mesh.split(only_watertight=False)) == 1, p.name
+        assert p.overhang_cm2 < mold.SUPPORT_MIN_CM2, p.name                        # стыком вверх — без поддержек
+    # заливка = модель + воронка; половины не пересекаются ни друг с другом, ни с моделью
+    assert vase().volume / 1000 < i["pour_cm3"] < vase().volume / 1000 * 1.15
+    (ma, mb), model = assembled(r)
+    assert (ma ^ mb).volume() < 0.01 and (ma ^ model).volume() < 0.01 and (mb ^ model).volume() < 0.01
 
 
 def test_two_part_warns_about_undercuts():
-    # «гриб» с разъёмом посередине ножки: шляпка снизу нависает над нижней половиной — застрянет
-    mush = trimesh.boolean.union([trimesh.creation.cylinder(radius=5, height=30).apply_translation([0, 0, 15]),
-                                  trimesh.creation.cylinder(radius=20, height=6).apply_translation([0, 0, 33])],
-                                 engine="manifold")
-    r = mold.make_mold(mush, "two_part", {"split": 10})
-    assert r.warnings and "Поднутрения" in r.warnings[0]
-    assert mold.make_mold(mush, "two_part", {}).info["split_mm"] > 30            # авто — по шляпке, без поднутрений
+    # горизонтальный шов посередине ножки «гриба»: шляпка нависает над нижней половиной — застрянет
+    r = mold.make_mold(mushroom(), "two_part", {"split": 10})
+    assert r.info["split_axis"] == "z" and r.warnings and "Зацепы" in r.warnings[0]
+    auto = mold.make_mold(mushroom(), "two_part", {})
+    assert auto.info["split_axis"] in ("x", "y") and auto.info["undercut_cm2"] < 0.5 and not auto.warnings
+    assert auto.info["sprues"] == [[0.0, 0.0]]                       # плоская шляпка — воронка в середине, не у края
+
+
+def test_two_part_locks_fit_together():
+    plain = mold.make_mold(vase(), "two_part", {"lock": "none"})
+    for lock in ("tongue", "pins", "both"):
+        r = mold.make_mold(vase(), "two_part", {"lock": lock})
+        (ma, mb), _ = assembled(r)
+        assert (ma ^ mb).volume() < 0.01, lock                        # выступ входит в паз с зазором
+        va, vb = r.parts[0].mesh.volume, r.parts[1].mesh.volume
+        assert va > plain.parts[0].mesh.volume + 5 and vb < plain.parts[1].mesh.volume - 5, lock
+        assert all(p.overhang_cm2 < mold.SUPPORT_MIN_CM2 for p in r.parts), lock
+    assert "выступ" in mold.make_mold(vase(), "two_part", {}).info["lock"]
+
+
+def test_two_part_shrinkage_and_material():
+    wax = mold.make_mold(vase(), "two_part", {"material": "wax"})
+    plaster = mold.make_mold(vase(), "two_part", {"material": "plaster"})
+    assert wax.info["shrinkage_pct"] == 1.0 and wax.info["petg"] and not plaster.info["petg"]
+    assert wax.info["cast_cm3"] == plaster.info["cast_cm3"]                  # отливка — по размеру модели
+    assert wax.info["pour_cm3"] > plaster.info["pour_cm3"] * 1.02             # полость больше на усадку (~3 % объёма)
+    assert any("PETG" in s for s in wax.info["steps"])
+
+
+def test_two_part_vents_air_traps():
+    # брусок с двумя «башенками»: воронка встанет на высокую, под низкой останется воздух
+    m = trimesh.boolean.union([trimesh.creation.box((60, 20, 10)).apply_translation([0, 0, 5]),
+                               trimesh.creation.cylinder(radius=5, height=20).apply_translation([-20, 0, 20]),
+                               trimesh.creation.cylinder(radius=5, height=12).apply_translation([20, 0, 16])],
+                              engine="manifold")
+    r = mold.make_mold(m, "two_part", {})
+    assert r.info["sprues"][0][0] == pytest.approx(-20, abs=2) and r.info["vents"] == 1 and not r.warnings
+    assert r.info["air_traps"][0][0] == pytest.approx(20, abs=2)
+    r0 = mold.make_mold(m, "two_part", {"vent_d": 0})
+    assert r0.info["vents"] == 0 and any("воздух" in w for w in r0.warnings)
+    r2 = mold.make_mold(m, "two_part", {"sprue_points": [[-20, 0], [20, 0]]})   # лить в обе — воздуха нет
+    assert r2.info["vents"] == 0 and not r2.warnings and len(r2.info["sprues"]) == 2
+    bad = mold.make_mold(m, "two_part", {"sprue_points": [[0, 40]]})
+    assert any("не над моделью" in w for w in bad.warnings)
+
+
+def test_two_part_wick_holder_for_candles():
+    r = mold.make_mold(vase(), "two_part", {"material": "wax", "wick": True})
+    assert [p.name for p in r.parts][-1] == "Держатель фитиля" and r.info["parts_count"] == 3
+    assert all(p.mesh.is_watertight for p in r.parts)
+    (ma, mb, _holder), model = assembled(r)
+    # отверстие под фитиль в дне: снизу формы есть проход в полость
+    bottom = mold.box(-1.5, 1.5, -1.5, 1.5, -5, -0.5)
+    assert (bottom ^ (ma + mb)).volume() < bottom.volume() * 0.9
 
 
 def test_open_mesh_is_rejected():
@@ -128,7 +190,7 @@ def test_contour_mold_saves_silicone():
 
 
 def test_two_part_picks_vertical_split_for_column():
-    # колонна с дисками: при горизонтальном разъёме диски — поднутрения, при вертикальном их нет
+    # колонна с дисками: при горизонтальном шве диски — зацепы, при вертикальном их нет
     parts = [trimesh.creation.cylinder(radius=5, height=80).apply_translation([0, 0, 40])]
     parts += [trimesh.creation.cylinder(radius=12, height=4).apply_translation([0, 0, z]) for z in (20, 40, 60)]
     col = trimesh.boolean.union(parts, engine="manifold")
@@ -139,7 +201,7 @@ def test_two_part_picks_vertical_split_for_column():
     assert max(i["mold_mm"]) == pytest.approx(80 + 20, abs=0.5)                     # форма вдоль всей высоты модели
     for p in r.parts:                                                                # замки срослись с половинами
         assert p.mesh.is_watertight and len(p.mesh.split(only_watertight=False)) == 1, p.name
-    # можно заставить резать горизонтально
+    # можно заставить резать горизонтально — тогда предупредит о зацепах
     rz = mold.make_mold(col, "two_part", {"axis": "z"})
     assert rz.info["split_axis"] == "z" and rz.warnings
 
@@ -342,3 +404,31 @@ def test_formwork_height_scales_with_model():
     assert mold.auto_over(150) == 8.0 and mold.auto_over(20) == 4.0
     r2 = mold.make_mold(small, "silicone_box", {"shape": "contour", "over": 10})
     assert r2.info["fill_height_mm"] == pytest.approx(54, abs=0.05)
+
+
+async def test_mold_preview_endpoints(tmp_path):
+    import io
+    import zipfile
+    app = create_app(str(tmp_path / "data"))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t", timeout=120) as c:
+        item = (await c.post("/api/library", files={"file": ("vase.stl", vase().export(file_type="stl"), "model/stl")})).json()
+        n0 = len((await c.get("/api/library")).json())
+        r = (await c.post(f"/api/library/{item['id']}/mold/preview",
+                          json={"kind": "two_part", "options": {"material": "wax", "wick": True, "rotate": [0, 0, 90]}})).json()
+        assert [v["role"] for v in r["view"]] == ["cast", "part", "part", "part"] and r["info"]["petg"]
+        assert r["view"][1]["pull"] != [0.0, 0.0, 0.0] and r["cast_color"]
+        assert len((await c.get("/api/library")).json()) == n0                   # предпросмотр не попадает в каталог
+        for v in r["view"]:
+            stl = await c.get(v["url"])
+            assert stl.status_code == 200 and trimesh.load(io.BytesIO(stl.content), file_type="stl").volume > 0
+        z = zipfile.ZipFile(io.BytesIO((await c.get(f"/api/mold/preview/{r['preview_id']}/parts.zip")).content))
+        names = z.namelist()
+        assert len([n for n in names if n.endswith(".stl")]) == 3 and "print-settings.txt" in names
+        assert "PETG" in z.read("print-settings.txt").decode()
+        s1 = (await c.post(f"/api/mold/preview/{r['preview_id']}/save")).json()
+        s2 = (await c.post(f"/api/mold/preview/{r['preview_id']}/save")).json()      # повторно — тот же файл
+        assert s1 == s2 and s1["filename"] == "vase_forma.3mf"
+        assert len((await c.get("/api/library")).json()) == n0 + 1
+        sil = (await c.post(f"/api/library/{item['id']}/mold/preview", json={"kind": "silicone_box"})).json()
+        assert all(v["role"] == "part" for v in sil["view"]) and sil["info"]["silicone_g"] > 0
+        assert (await c.get("/api/mold/preview/nope/0.stl")).status_code == 404

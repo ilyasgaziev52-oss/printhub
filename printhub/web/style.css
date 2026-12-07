@@ -209,3 +209,19 @@ main.drag-over { outline: 2px dashed var(--accent); outline-offset: -8px; }
 @media (max-width: 640px) { .form-2, .form-3 { grid-template-columns: minmax(0, 1fr); } }
 .checks { display: flex; flex-wrap: wrap; gap: 10px 24px; margin-top: 14px; }
 .checks label { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; cursor: pointer; }
+
+/* формы для литья */
+#mold-viewer { width: 100%; aspect-ratio: 4 / 3; border-radius: 8px; overflow: hidden; background: var(--panel-2); position: relative; }
+#mold-viewer canvas { display: block; width: 100% !important; height: 100% !important; }
+.mv-status { position: absolute; left: 0; right: 0; bottom: 0; padding: 6px 10px; font-size: 12px; background: color-mix(in srgb, var(--panel) 85%, transparent); }
+.mv-bar { margin-top: 8px; gap: 6px; flex-wrap: wrap; }
+.mk-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-bottom: 14px; }
+.mk-card { display: flex; gap: 12px; align-items: flex-start; text-align: left; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer; font: inherit; }
+.mk-card:hover { border-color: var(--accent); }
+.mk-card.active { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent); }
+.mk-card b { display: block; margin-bottom: 2px; }
+.mk-card .small { display: block; }
+.mk-ic { font-size: 28px; line-height: 1; }
+.mgroup + .mgroup { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.mgroup h4 { margin: 0 0 8px; font-size: 13px; }
+.mo-span { grid-column: 1 / -1; }

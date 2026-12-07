@@ -3,19 +3,20 @@
 Два режима:
   * ``silicone_box`` — опалубка под силикон вокруг мастер-модели: дно с отметкой, куда ставить модель,
     и две половины стенок, которые стягиваются болтами M3. Считает объём и массу силикона.
-  * ``two_part`` — готовая разъёмная форма-негатив из двух половин: плоскость разъёма по самому широкому
-    сечению (или заданная), замки-полусферы, литник с воронкой, воздушники, отверстия под болты,
-    пазы для разъёма. Предупреждает о поднутрениях, из-за которых отливка застрянет в жёсткой форме.
+  * ``two_part`` — пластиковая форма для литья из двух половин: в неё сразу льют воск, мыло, гипс, бетон, смолу.
+    Блок — габарит модели плюс стенка; шов там, где отливка выходит без зацепов (или заданный); по шву рамка
+    «выступ — паз» и/или штырьки; воронка на макушке (или в заданных точках), воздушники в «куполах» полости,
+    выемки для разъёма, канавки под резинки, поправка на усадку материала, по желанию — держатель фитиля.
 
 Результат — 3MF, где каждая деталь отдельным объектом уже разложена на столе для печати
-(обе половины формы полостью вверх, без поддержек внутри полости).
+(обе половины формы стыком и полостью вверх, без поддержек).
 """
 from __future__ import annotations
 
 import io
 import math
 import zipfile
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Optional
 from xml.sax.saxutils import quoteattr
 
@@ -1022,231 +1023,497 @@ def contour_box(model_tm: trimesh.Trimesh, o: "SiliconeBoxOptions") -> MoldResul
     return res
 
 
-# ------------------------------------------------------------------ разъёмная форма
+# ------------------------------------------------------------------ пластиковая форма для литья
+# Жёсткая печатная форма из двух половин: заливают воск, мыло, гипс, бетон, смолу прямо в неё.
+# Блок = габарит модели + стенка; шов — вертикальная (или горизонтальная) плоскость через модель там, где отливка
+# выходит без зацепов; по шву рамка «выступ — паз» (не даёт материалу протечь) и/или штырьки; сверху воронка
+# заливки, в «куполах» полости — воздушники; по бокам выемки для разъёма, снаружи канавки под резинки.
+# Половины печатаются стыком вверх: полость открыта кверху, поддержки не нужны.
+
+SHRINKAGE = {"wax": 1.0, "concrete": 0.5, "epoxy": 0.2, "polyurethane": 0.3}   # усадка при застывании, %
+HOT_MATERIALS = {"wax", "soap", "epoxy", "polyurethane"}   # греются выше 60 °C — форму печатать из PETG
+AXIS_INDEX = {"x": 0, "y": 1, "z": 2}
+SEAM_RIDGE_W, SEAM_RIDGE_H, SEAM_RIDGE_GAP = 1.6, 1.5, 1.0     # выступ рамки: ширина, высота, отступ от края полости, мм
+SEAM_PIN_R, SEAM_PIN_H = 2.0, 3.5                          # штырьки
+GROOVE_D = 1.6                                   # глубина канавки под резинку (V 90°: ширина — вдвое больше)
+
+
 @dataclass
 class TwoPartOptions:
-    wall: float = 10.0               # толщина формы вокруг модели
-    split: Optional[float] = None    # высота разъёма от низа модели, мм (горизонтальный разъём); None — авто
-    axis: str = "auto"               # направление разъёма: auto — с наименьшими поднутрениями; z — горизонтальный;
-                                     # vertical — вертикальный (x или y, что лучше)
-    sprue_d: float = 6.0             # диаметр литника
-    vents: bool = True               # воздушники от верхних точек модели
-    keys: bool = True                # замки-полусферы
-    bolts: bool = False              # отверстия под болты M4 (обычно хватает резинок или струбцин)
-    clearance: float = 0.25          # зазор в замках
+    wall: float = 4.0                # стенка: от модели до наружной грани, мм (под бетон — от 4)
+    axis: str = "auto"               # шов: auto; x / y — вертикальный, поперёк оси; z — горизонтальный; vertical — x или y
+    offset: Optional[float] = None   # плоскость шва вдоль её оси, мм от центра модели (для z — от низа); None — авто
+    split: Optional[float] = None    # старое имя: высота горизонтального разъёма от низа модели
+    sprue_points: Optional[list] = None   # [[x, y], …] куда лить, мм от центра модели; None — авто, на макушке
+    funnel_d: float = 18.0           # ширина воронки снаружи формы
+    sprue_d: float = 6.0             # отверстие воронки в полость
+    flare: float = 2.0               # как раскрывается воронка: 1 — прямой конус, больше — узкая почти до верха
+    vent_d: float = 2.5              # воздушники в «куполах» полости, где иначе останется пузырь; 0 — без них
+    vents: bool = True               # старое: False — без воздушников
+    lock: str = "tongue"             # tongue — выступ и паз по рамке; pins — штырьки; both — оба; none
+    keys: bool = True                # старое: False — без замков
+    bolts: bool = False              # старое, не используется: половины стягивают резинками
+    clearance: float = 0.3           # зазор в замках, мм
+    pry: bool = True                 # выемки для разъёма по бокам шва
+    bands: bool = True               # канавки под резинки снаружи
+    chamfer: float = 1.0             # фаска по наружным кромкам
+    shrinkage: Optional[float] = None   # усадка материала, %; None — по материалу
+    material: str = ""               # чем заливают (ключ CAST_MATERIALS): усадка, вес, советы
     density: float = 1.20            # плотность заливки, г/см³
+    wick: bool = False               # свеча: отверстие под фитиль в дне и держатель фитиля на воронке
+    wick_d: float = 2.0              # толщина фитиля, мм
 
 
-def widest_split(model: Manifold, h: float) -> float:
-    """Высота с наибольшей площадью горизонтального сечения — по ней разъём даёт меньше всего поднутрений."""
-    best_z, best_a = h / 2, -1.0
-    for z in np.linspace(h * 0.06, h * 0.94, 45):
-        a = model.slice(float(z)).area()
-        if a > best_a + 1e-6:
-            best_z, best_a = float(z), a
-    return best_z
+def chamfered_box(x0: float, x1: float, y0: float, y1: float, z0: float, z1: float, c: float) -> Manifold:
+    if c <= 0:
+        return box(x0, x1, y0, y1, z0, z1)
+    return Manifold.batch_hull([box(x0 + c, x1 - c, y0 + c, y1 - c, z0, z1), box(x0, x1, y0 + c, y1 - c, z0 + c, z1 - c),
+                                box(x0 + c, x1 - c, y0, y1, z0 + c, z1 - c)])
 
 
-def undercut_area(tm: trimesh.Trimesh, split: float) -> float:
-    """Площадь поверхности, «прячущейся» за жёсткой формой: снизу от разъёма — грани, смотрящие вверх,
-    сверху — смотрящие вниз (на изделии). Такие места не дадут вынуть отливку. Возвращает см²."""
-    c = tm.triangles_center[:, 2]
-    nz = tm.face_normals[:, 2]
+# повороты: ось шва → z (чтобы взять сечение по шву) и обратно
+_TO_Z = {"x": (0, -90, 0), "y": (90, 0, 0), "z": (0, 0, 0)}
+_FROM_Z = {"x": (0, 90, 0), "y": (-90, 0, 0), "z": (0, 0, 0)}
+# укладка половин стыком вверх: «+» — половина по положительную сторону шва, «−» — по отрицательную
+_PRINT_ROT = {("x", 1): (0, 90, 0), ("x", -1): (0, -90, 0), ("y", 1): (-90, 0, 0), ("y", -1): (90, 0, 0),
+              ("z", 1): (180, 0, 0), ("z", -1): (0, 0, 0)}
+
+
+def _rot(m: Manifold, r: tuple[float, float, float]) -> Manifold:
+    return m if not any(r) else m.rotate(r)
+
+
+def undercut_by_offset(tm: trimesh.Trimesh, axis: str, offsets: np.ndarray, tol_deg: float = 1.0) -> np.ndarray:
+    """Площадь зацепов (см²) для каждого положения шва: грань по одну сторону от шва, повёрнутая к нему,
+    прячется за своей половиной формы — половина не снимется. Грани у самого шва не считаются."""
+    i = AXIS_INDEX[axis]
+    p = tm.triangles_center[:, i]
+    nz = tm.face_normals[:, i]
     a = tm.area_faces
-    bad = ((c < split - 0.3) & (nz > 0.15)) | ((c > split + 0.3) & (nz < -0.15))
-    return float(a[bad].sum()) / 100.0
-
-
-def _peaks(tm: trimesh.Trimesh, split: float, cells: int = 4) -> list[np.ndarray]:
-    """Локальные вершины модели (кандидаты для литника и воздушников), сверху вниз."""
-    v = tm.vertices
-    lo, hi = v[:, :2].min(0), v[:, :2].max(0)
-    span = np.maximum(hi - lo, 1e-6)
-    ij = np.minimum(((v[:, :2] - lo) / span * cells).astype(int), cells - 1)
-    best: dict[tuple[int, int], np.ndarray] = {}
-    for k, (i, j) in enumerate(map(tuple, ij)):
-        if (i, j) not in best or v[k, 2] > best[(i, j)][2]:
-            best[(i, j)] = v[k]
+    s = math.sin(math.radians(tol_deg))
     out = []
-    for (i, j), p in best.items():
-        nb = [best.get((i + di, j + dj)) for di in (-1, 0, 1) for dj in (-1, 0, 1) if (di or dj)]
-        if p[2] > split + 2 and all(q is None or q[2] <= p[2] + 1e-6 for q in nb):
-            out.append(p)
-    return sorted(out, key=lambda p: -p[2])
+    for c in offsets:
+        bad = ((p > c + 0.5) & (nz < -s)) | ((p < c - 0.5) & (nz > s))
+        out.append(a[bad].sum() / 100.0)
+    return np.array(out)
 
 
-# направления разъёма: поворот модели, после которого плоскость разъёма горизонтальна (ось → z),
-# матрица этого поворота и куда после него смотрит «верх» модели (для литника)
-SPLIT_AXES = {
-    "z": ((0, 0, 0), np.eye(3), np.array([0.0, 0.0, 1.0]), "horizontal"),
-    "x": ((0, 90, 0), np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0]], float), np.array([1.0, 0.0, 0.0]), "vertical"),
-    "y": ((-90, 0, 0), np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]], float), np.array([0.0, 1.0, 0.0]), "vertical"),
-}
-
-
-def _oriented(model: Manifold, axis: str) -> tuple[Manifold, np.ndarray, np.ndarray]:
-    """Модель в системе, где разъём горизонтален; возвращает (модель, матрица, сдвиг) для пересчёта точек."""
-    rot, R, _, _ = SPLIT_AXES[axis]
-    m = model.rotate(rot) if axis != "z" else model
-    bb = m.bounding_box()
-    shift = np.array([-(bb[0] + bb[3]) / 2, -(bb[1] + bb[4]) / 2, -bb[2]])
-    return m.translate(tuple(shift)), R, shift
-
-
-def _choose_axis(model: Manifold, o: "TwoPartOptions") -> tuple[str, float, float, dict[str, float]]:
-    """Перебор направлений: для каждого — разъём по самому широкому сечению и площадь поднутрений.
-    Горизонтальный предпочитаем при почти равных поднутрениях (его проще заливать)."""
-    want = o.axis if o.axis in SPLIT_AXES else "auto"
-    cands = ["z"] if (want == "z" or o.split is not None) else (["x", "y"] if want == "vertical"
-                                                                 else [want] if want in ("x", "y") else ["z", "x", "y"])
-    scores: dict[str, float] = {}
+def choose_seam(tm: trimesh.Trimesh, o: TwoPartOptions) -> tuple[str, float, float, dict[str, float]]:
+    """Ось и положение шва. Авто: перебор вертикальных швов (поперёк X и Y) и горизонтального, у каждого —
+    положение с наименьшими зацепами (при равных — ближе к середине модели). Горизонтальный берём, только
+    если он заметно лучше: в вертикальную форму проще заливать. Возвращает (ось, координата, зацепы, по осям)."""
+    want = o.axis if o.axis in ("x", "y", "z", "vertical") else "auto"
+    if o.split is not None and want in ("auto", "z"):
+        want = "z"
+    cands = {"auto": ["y", "x", "z"], "vertical": ["y", "x"]}.get(want, [want])
+    lo, hi = tm.bounds
+    ext = hi - lo
+    if ext[0] < ext[1] and cands[:2] == ["y", "x"]:          # шов вдоль длинной стороны — первым кандидатом
+        cands[:2] = ["x", "y"]
     best: Optional[tuple[str, float, float]] = None
+    scores: dict[str, float] = {}
     for ax in cands:
-        m, _, _ = _oriented(model, ax)
-        h = m.bounding_box()[5]
-        sp = float(o.split) if (o.split is not None and ax == "z") else widest_split(m, h)
-        sp = min(max(sp, 1.0), h - 1.0)
-        und = undercut_area(to_trimesh(m), sp)
+        i = AXIS_INDEX[ax]
+        mid = (lo[i] + hi[i]) / 2
+        fixed = o.split if (ax == "z" and o.split is not None) else o.offset
+        if fixed is not None:
+            c = float(fixed) if ax == "z" else mid + float(fixed)
+            c = min(max(c, lo[i] + 0.5), hi[i] - 0.5)
+            und = float(undercut_by_offset(tm, ax, np.array([c]))[0])
+        else:
+            cs = np.linspace(lo[i] + ext[i] * 0.06, hi[i] - ext[i] * 0.06, 41)
+            u = undercut_by_offset(tm, ax, cs)
+            ok = u <= u.min() + max(0.05, u.min() * 0.05)
+            c = float(cs[ok][np.argmin(np.abs(cs[ok] - mid))])
+            und = float(u[ok].min())
         scores[ax] = round(und, 2)
-        if best is None or und < best[2] - max(0.3, best[2] * 0.15):
-            best = (ax, sp, und)
+        if best is None:
+            best = (ax, c, und)
+        else:
+            margin = max(0.3, best[2] * 0.15) * (3 if ax == "z" and want == "auto" else 1)
+            if und < best[2] - margin:
+                best = (ax, c, und)
     assert best is not None
     return best[0], best[1], best[2], scores
 
 
+def heightmap(tm: trimesh.Trimesh, cell: float) -> tuple[np.ndarray, np.ndarray, float]:
+    """Верх модели сверху вниз: наибольшая высота в каждой клетке сетки (−inf, где модели нет)."""
+    v, f = trimesh.remesh.subdivide_to_size(tm.vertices, tm.faces, max_edge=cell * 0.7, max_iter=8)
+    lo = tm.bounds[0][:2]
+    n = np.ceil((tm.bounds[1][:2] - lo) / cell).astype(int) + 1
+    ij = np.minimum(((v[:, :2] - lo) / cell).astype(int), n - 1)
+    H = np.full((n[1], n[0]), -np.inf)
+    np.maximum.at(H, (ij[:, 1], ij[:, 0]), v[:, 2])
+    return H, lo, cell
+
+
+def top_at(H: np.ndarray, lo: np.ndarray, cell: float, x: float, y: float, r: float = 0.0) -> Optional[float]:
+    """Высота верха модели в точке (x, y) — наибольшая в круге радиуса r."""
+    i0, i1 = int((y - r - lo[1]) // cell), int((y + r - lo[1]) // cell)
+    j0, j1 = int((x - r - lo[0]) // cell), int((x + r - lo[0]) // cell)
+    sub = H[max(0, i0):max(0, i1 + 1), max(0, j0):max(0, j1 + 1)]
+    if sub.size == 0 or not np.isfinite(sub).any():
+        return None
+    return float(sub[np.isfinite(sub)].max())
+
+
+def air_traps(H: np.ndarray, lo: np.ndarray, cell: float, height: float) -> list[tuple[float, float, float]]:
+    """«Купола» полости — местные вершины верха модели, заметно (на 5 % высоты) выше окрестности:
+    под ними остаётся воздух, если там нет воронки или воздушника. Сверху вниз: [(x, y, z)]."""
+    from scipy import ndimage
+    fin = np.isfinite(H)
+    Hf = np.where(fin, H, -1e9)
+    peak = fin & (Hf >= ndimage.maximum_filter(Hf, size=3, mode="constant", cval=-1e9) - 1e-6)
+    lab, n = ndimage.label(peak, structure=np.ones((3, 3)))
+    out = []
+    for k in range(1, n + 1):
+        reg = lab == k
+        top = Hf[reg].max()
+        ring = ndimage.binary_dilation(reg, iterations=3) & ~reg & fin
+        if not ring.any() or top - Hf[ring].min() < 0.05 * height:
+            continue
+        yy, xx = np.nonzero(reg)
+        out.append((float(lo[0] + (xx.mean() + 0.5) * cell), float(lo[1] + (yy.mean() + 0.5) * cell), float(top)))
+    return sorted(out, key=lambda p: -p[2])
+
+
+def _channel(x: float, y: float, z0: float, z1: float, r0: float, r1: float, flare: float,
+             axis: str, c: float) -> Manifold:
+    """Вертикальный канал от полости (z0, радиус r0) к верху формы (z1, радиус r1) с раскрытием t^flare.
+    Если канал не на шве — сечение «капля» острым краем к шву: в половине, лежащей стыком вверх,
+    канал горизонтален и свод 45° печатается без поддержек."""
+    zs = np.linspace(z0, z1, 12 if r1 > r0 + 0.5 else 2)
+    rs = r0 + (r1 - r0) * ((zs - z0) / max(z1 - z0, 1e-6)) ** max(flare, 1.0)
+    prof = [(0.0, z0)] + [(float(r), float(z)) for r, z in zip(rs, zs)] + [(0.0, z1)]
+    ch = Manifold.revolve(CrossSection([prof]), 48).translate((x, y, 0))
+    if axis == "z":
+        return ch
+    i = AXIS_INDEX[axis]
+    side = (x, y)[i] - c
+    if abs(side) < r0 * 0.3:
+        return ch
+    tip = np.zeros(3)
+    tip[i] = -math.copysign(1.0, side)                     # к шву
+    segs = []
+    for (za, ra), (zb, rb) in zip(zip(zs[:-1], rs[:-1]), zip(zs[1:], rs[1:])):
+        pts = []
+        for z, r in ((za, ra), (zb, rb)):
+            for t in np.linspace(0, 2 * math.pi, 16, endpoint=False):
+                pts.append((x + r * math.cos(t), y + r * math.sin(t), z))
+            pts.append(tuple(np.array([x, y, z]) + tip * r * math.sqrt(2)))
+        segs.append(Manifold.hull_points(pts))
+    drop = Manifold.batch_boolean(segs, OpType.Add)
+    big = 1e4
+    lim = [(-big, big)] * 3
+    lim[i] = (c, big) if side > 0 else (-big, c)             # «капля» не переходит шов
+    own = box(lim[0][0], lim[0][1], lim[1][0], lim[1][1], lim[2][0], lim[2][1])
+    return ch + (drop ^ own)
+
+
+def _seam_ring(model: Manifold, axis: str, c: float, a_in: float, width: float, clip: CrossSection) -> CrossSection:
+    """Рамка вокруг сечения модели плоскостью шва (в координатах «шов → z»)."""
+    sec = _rot(model, _TO_Z[axis]).slice(c)
+    outer = sec.offset(a_in + width, JoinType.Round, 2.0, 32)
+    inner = sec.offset(a_in, JoinType.Round, 2.0, 32)
+    return (outer - inner) ^ clip
+
+
+def _plane_rect(axis: str, bounds: tuple[float, float, float, float, float, float], inset: float) -> CrossSection:
+    """Прямоугольник грани шва в координатах «шов → z», с отступом от краёв."""
+    x0, y0, z0, x1, y1, z1 = bounds
+    b = _rot(box(x0 + inset, x1 - inset, y0 + inset, y1 - inset, z0 + inset, z1 - inset), _TO_Z[axis]).bounding_box()
+    return CrossSection.square((b[3] - b[0], b[4] - b[1])).translate((b[0], b[1]))
+
+
+def _plane_slab(cs: CrossSection, axis: str, z0: float, z1: float) -> Manifold:
+    """2D-фигура в плоскости шва, выдавленная вдоль оси шва от z0 до z1, — в координатах формы."""
+    return _rot(Manifold.extrude(cs, z1 - z0).translate((0, 0, z0)), _FROM_Z[axis])
+
+
+def _v_groove(ax: int, at: float, bounds: tuple[float, float, float, float, float, float], d: float) -> Manifold:
+    """Кольцевая V-канавка под резинку вокруг блока поперёк оси ax на координате at. Стенки под 45°:
+    на любой грани (и на той, что лежит на столе) печатается без мостов и поддержек."""
+    lo, hi = bounds[:3], bounds[3:]
+
+    def slab(a0: float, a1: float, inset: float, pad: float = 0.0) -> Manifold:
+        l = [a0 if i == ax else v + inset - pad for i, v in enumerate(lo)]
+        h = [a1 if i == ax else v - inset + pad for i, v in enumerate(hi)]
+        return box(l[0], h[0], l[1], h[1], l[2], h[2])
+    zone = slab(at - d - 0.01, at + d + 0.01, 0.0, pad=5.0)
+    core = Manifold.batch_hull([slab(at - 0.01, at + 0.01, d), slab(at - d - 0.02, at - d, 0.0),
+                                slab(at + d, at + d + 0.02, 0.0)])
+    return zone - core
+
+
+def band_length_hint(perimeter: float) -> str:
+    rest = int(round(perimeter * 0.6 / 5) * 5)
+    return f"резинки длиной около {rest} мм в покое (обхват формы по канавке — {perimeter:.0f} мм)"
+
+
+def wick_holder(r_out: float, wick_d: float) -> Manifold:
+    """Держатель фитиля: шайба с перекладиной поверх воронки. Фитиль продевают в ушко у края
+    и сдвигают по прорези к центру — там он зажат и стоит по оси отливки."""
+    t = 2.0
+    disc = Manifold.cylinder(t, r_out + 4, r_out + 4, 64)
+    hole = Manifold.cylinder(t + 2, r_out, r_out, 64).translate((0, 0, -1))
+    bar = box(-r_out - 1, r_out + 1, -3.0, 3.0, 0, t)
+    holder = (disc - hole) + bar
+    slot_w = max(0.4, wick_d * 0.7)
+    holder -= box(-r_out * 0.6, 0, -slot_w / 2, slot_w / 2, -1, t + 1)
+    holder -= Manifold.cylinder(t + 2, wick_d * 0.45, wick_d * 0.45, 32).translate((0, 0, -1))
+    holder -= Manifold.cylinder(t + 2, wick_d / 2 + 0.8, wick_d / 2 + 0.8, 32).translate((-r_out * 0.6, 0, -1))
+    return holder
+
+
 def two_part(model_tm: trimesh.Trimesh, o: TwoPartOptions | None = None) -> MoldResult:
     o = o or TwoPartOptions()
-    model0 = centered(to_manifold(model_tm))
-    tm0 = to_trimesh(model0)
-    h0 = model0.bounding_box()[5]
-    axis, split, und, scores = _choose_axis(model0, o)
-    model, R, shift = _oriented(model0, axis)
-    up = SPLIT_AXES[axis][2]                           # «верх» модели в системе формы
-    k_up = int(np.argmax(np.abs(up)))
-    to_mold = lambda pt: R @ np.asarray(pt, float) + shift   # noqa: E731
-    x0, y0, _, x1, y1, h = model.bounding_box()
-    W, D = (x1 - x0) + 2 * o.wall, (y1 - y0) + 2 * o.wall
-    z_lo, z_hi = -o.wall, h + o.wall
-    block = Manifold.extrude(rrect(W, D, 3.0), z_hi - z_lo).translate((0, 0, z_lo))
-    cav = block - model
-    lim_hi = np.array([W / 2, D / 2, z_hi])
-
-    # литник с воронкой — от самой высокой точки модели (как её будут заливать), воздушники — от других вершин
-    peaks = _peaks(tm0, split if axis == "z" else h0 * 0.45)
-    top0 = peaks[0] if peaks else tm0.vertices[np.argmax(tm0.vertices[:, 2])]
-    sr = o.sprue_d / 2
-    names = "xyz"
-
-    vmold = tm0.vertices @ R.T + shift
-
-    def entry(p0: np.ndarray) -> np.ndarray:
-        """Точка входа канала в системе формы. При вертикальном разъёме канал кладём прямо на линию разъёма
-        (половина канала в каждой половине формы — легко вынуть и почистить), если верх модели её пересекает."""
-        pt = to_mold(p0)
-        if k_up == 2:
-            return pt
-        near = vmold[(np.abs(vmold[:, k_up] - pt[k_up]) < 1.5) & (np.linalg.norm(vmold[:, :2] - pt[:2], axis=1) < 25)]
-        if len(near) and near[:, 2].min() <= split <= near[:, 2].max():
-            on = near[np.argmin(np.abs(near[:, 2] - split))]
-            pt = np.array([on[0], on[1], split])
-        return pt
-
-    def channel(pt: np.ndarray, r: float) -> Manifold:
-        a0, a1 = pt[k_up] - 1.0, lim_hi[k_up] + 1.0
-        q = [pt[t] for t in range(3) if t != k_up]
-        return rod(names[k_up], r, float(a0), float(a1), float(q[0]), float(q[1]))
-
-    tp = entry(top0)
-    channels = channel(tp, sr)
-    cone = Manifold.cylinder(6.0, sr, sr * 2.2, 48)
-    if k_up == 0:
-        funnel = cone.rotate((0, 90, 0)).translate((lim_hi[0] - 5.99, float(tp[1]), float(tp[2])))
-    elif k_up == 1:
-        funnel = cone.rotate((-90, 0, 0)).translate((float(tp[0]), lim_hi[1] - 5.99, float(tp[2])))
+    shrink = float(o.shrinkage) if o.shrinkage is not None else SHRINKAGE.get(o.material, 0.0)
+    model = centered(to_manifold(model_tm))
+    cast_cm3 = model.volume() / 1000.0
+    if shrink:
+        k = 1 + shrink / 100.0
+        model = model.scale((k, k, k))
     else:
-        funnel = cone.translate((float(tp[0]), float(tp[1]), z_hi - 5.99))
-    channels += funnel
+        k = 1.0
+    tm = to_trimesh(model)
+    x0, y0, _, x1, y1, h = model.bounding_box()
+    if k != 1.0:                       # точки и сдвиг заданы по модели без усадки — в координаты увеличенной полости
+        o = replace(o, offset=None if o.offset is None else o.offset * k, split=None if o.split is None else o.split * k,
+                    sprue_points=None if not o.sprue_points else [[float(a) * k, float(b) * k] for a, b, *_ in o.sprue_points])
+    axis, c, und, scores = choose_seam(tm, o)
+    ia = AXIS_INDEX[axis]
+    W = max(1.5, float(o.wall))
+    lock = o.lock if o.keys else "none"
+    warnings: list[str] = []
+
+    cell = max(0.8, max(x1 - x0, y1 - y0) / 80)
+    H, hlo, _ = heightmap(tm, cell)
+    rh, ro = o.sprue_d / 2, max(o.funnel_d, o.sprue_d) / 2
+    top = h + max(W, min(ro, 12.0))                         # над макушкой место под воронку
+    bot = -W
+    bx0, bx1, by0, by1 = x0 - W, x1 + W, y0 - W, y1 + W
+    block = chamfered_box(bx0, bx1, by0, by1, bot, top, min(o.chamfer, W * 0.6))
+
+    # куда лить: заданные точки или макушка — лучше на шве (канал делится между половинами, легко чистить)
+    pts: list[tuple[float, float, float]] = []
+    if o.sprue_points:
+        for p in list(o.sprue_points)[:4]:
+            x, y = float(p[0]), float(p[1])
+            z = top_at(H, hlo, cell, x, y, rh)
+            if z is None:
+                warnings.append(f"Точка заливки ({x:.0f}; {y:.0f}) мм не над моделью — перенесите её на модель")
+                continue
+            pts.append((x, y, z))
+    if not pts:
+        v = tm.vertices
+        on = v[np.abs(v[:, ia] - c) < max(rh * 0.5, 1.0)] if axis != "z" else v
+        cand = on if len(on) and on[:, 2].max() >= h * 0.85 else v
+        crown = cand[cand[:, 2] >= cand[:, 2].max() - 0.5]          # плоская макушка — в её середину, не на край
+        p = crown[np.argmin(np.linalg.norm(crown[:, :2] - crown[:, :2].mean(0), axis=1))]
+        x, y = float(p[0]), float(p[1])
+        if axis != "z" and len(on) and on[:, 2].max() >= h * 0.85:
+            x, y = (c, y) if axis == "x" else (x, c)
+        pts.append((float(x), float(y), top_at(H, hlo, cell, x, y, rh) or float(p[2])))
+    channels = []
+    for x, y, z in pts:
+        room = min(x - bx0, bx1 - x, y - by0, by1 - y) - 1.0
+        r_top = max(rh, min(ro, room))
+        if r_top < ro - 0.5:
+            warnings.append("Воронка не помещается у края формы — она сужена; сдвиньте точку заливки к центру")
+        channels.append(_channel(x, y, z - 0.6, top + 0.5, rh, r_top, o.flare, axis, c))
+    if len(pts) > 1 and any(math.hypot(a[0] - b[0], a[1] - b[1]) < 2 * ro for a, b in
+                            ((pts[i], pts[j]) for i in range(len(pts)) for j in range(i + 1, len(pts)))):
+        warnings.append("Воронки стоят слишком близко и сливаются — разнесите точки заливки")
+    # воздушники в «куполах», которые не накрыты воронкой
+    traps = [t for t in air_traps(H, hlo, cell, h)
+             if all(math.hypot(t[0] - p[0], t[1] - p[1]) > rh + 1.0 for p in pts)]
+    vent_d = o.vent_d if o.vents else 0.0
     vents = []
-    if o.vents:
-        for pk in peaks[1:]:
-            if np.linalg.norm(pk[:2] - top0[:2]) > 8 and len(vents) < 4:
-                vents.append(pk)
-                channels += channel(entry(pk), 1.0)
-    cav -= channels
+    if vent_d > 0:
+        for t in traps[:4]:
+            vents.append(t)
+            channels.append(_channel(t[0], t[1], t[2] - 0.6, top + 0.5, vent_d / 2, vent_d / 2, 1.0, axis, c))
+    elif traps:
+        where = "«куполом» полости" if len(traps) == 1 else f"{len(traps)} «куполами» полости"
+        warnings.append(f"Под {where} останется воздух: включите воздушники или поставьте туда точку заливки")
+    if o.wick:
+        wx, wy, _ = pts[0]
+        channels.append(_channel(wx, wy, bot - 1.0, 0.6, o.wick_d / 2 + 0.3, o.wick_d / 2 + 0.3, 1.0, axis, c))
 
-    big = 10 * (W + D + h)
-    bottom = cav ^ box(-big, big, -big, big, -big, split)
-    upper = cav ^ box(-big, big, -big, big, split, big)
+    chan = Manifold.batch_boolean(channels, OpType.Add)
+    cav = block - model - chan
+    pour_cm3 = (block.volume() - cav.volume()) / 1000.0
+    big = 10 * (bx1 - bx0 + by1 - by0 + top - bot)
+    lim_pos = [(-big, big)] * 3
+    lim_neg = [(-big, big)] * 3
+    lim_pos[ia], lim_neg[ia] = (c, big), (-big, c)
+    half_pos = cav ^ box(*lim_pos[0], *lim_pos[1], *lim_pos[2])
+    half_neg = cav ^ box(*lim_neg[0], *lim_neg[1], *lim_neg[2])
 
-    # замки по углам: полусферы на нижней половине, гнёзда в верхней
-    kx, ky = W / 2 - o.wall / 2, D / 2 - o.wall / 2
-    if o.keys and o.wall >= 7:
-        kr = min(4.0, o.wall / 2 - 1.0)
-        for sx in (-1, 1):
-            for sy in (-1, 1):
-                sph = Manifold.sphere(kr, 32).translate((sx * kx, sy * ky, split))
-                bottom += sph ^ box(-big, big, -big, big, split - 0.3, big)       # чуть утоплена — срастается с формой
-                upper -= Manifold.sphere(kr + o.clearance, 32).translate((sx * kx, sy * ky, split))
-    # болты M4 насквозь: посередине длинных сторон
-    bolt_txt = ""
-    if o.bolts and o.wall >= 8:
-        n = 0
-        for sx in ((-0.25, 0.25) if W > 60 else (0.0,)):
-            for sy in (-1, 1):
-                hole = rod("z", 2.2, z_lo - 1, z_hi + 1, sx * W, sy * ky)
-                bottom -= hole
-                upper -= hole
-                n += 1
-        L = int(math.ceil((z_hi - z_lo + 8) / 5) * 5)
-        bolt_txt = (f"{n} болта M4×{L} с гайками" if L <= 60 else f"{n} шпильки M4 длиной {L} мм с гайками") + \
-            " — или просто струбцины / резинки"
-    # пазы для разъёма отвёрткой — на двух торцах по линии разъёма (не там, где выходит литник)
-    for sgn in (-1, 1):
-        if k_up == 0:
-            notch = box(-5, 5, sgn * D / 2 - 3, sgn * D / 2 + 3, split - 1.0, split + 1.0)
+    # замки: рамка «выступ — паз» вокруг полости и/или штырьки по углам; выступ — на «+», паз — в «−»
+    bounds = (bx0, by0, bot, bx1, by1, top)
+    lock_txt = []
+    if lock in ("tongue", "both"):
+        clip = _plane_rect(axis, bounds, 1.0)
+        a_in = min(SEAM_RIDGE_GAP, max(0.6, W * 0.3))
+        ring = _seam_ring(model, axis, c, a_in, SEAM_RIDGE_W, clip)
+        if ring.area() > 1.0:
+            ridge = _plane_slab(ring, axis, c - SEAM_RIDGE_H, c + 0.4) - model
+            groove = _plane_slab(ring.offset(o.clearance, JoinType.Round, 2.0, 16), axis,
+                                 c - SEAM_RIDGE_H - o.clearance, c + 0.01) - model
+            if axis == "z":                                  # для горизонтального шва выступ — снизу вверх
+                ridge = _plane_slab(ring, axis, c - 0.4, c + SEAM_RIDGE_H) - model
+                groove = _plane_slab(ring.offset(o.clearance, JoinType.Round, 2.0, 16), axis,
+                                     c - 0.01, c + SEAM_RIDGE_H + o.clearance) - model
+                half_neg += ridge
+                half_pos -= groove
+            else:
+                half_pos += ridge
+                half_neg -= groove
+            lock_txt.append("рамка «выступ — паз» по шву")
+    if lock in ("pins", "both"):
+        rect = _plane_rect(axis, bounds, 0.0).bounds()
+        keep_out = _rot(model, _TO_Z[axis]).slice(c).offset(SEAM_PIN_R + 1.2, JoinType.Round, 2.0, 16)
+        n_pins = 0
+        for px in (rect[0] + SEAM_PIN_R + 2.2, rect[2] - SEAM_PIN_R - 2.2):
+            for py in (rect[1] + SEAM_PIN_R + 2.2, rect[3] - SEAM_PIN_R - 2.2):
+                if (keep_out ^ CrossSection.circle(SEAM_PIN_R, 24).translate((px, py))).area() > 0.01:
+                    continue
+                pin2d = CrossSection.circle(SEAM_PIN_R, 32).translate((px, py))
+                hole2d = CrossSection.circle(SEAM_PIN_R + o.clearance, 32).translate((px, py))
+                if axis == "z":
+                    half_neg += _plane_slab(pin2d, axis, c - 0.4, c + SEAM_PIN_H)
+                    half_pos -= _plane_slab(hole2d, axis, c - 0.01, c + SEAM_PIN_H + o.clearance)
+                else:
+                    half_pos += _plane_slab(pin2d, axis, c - SEAM_PIN_H, c + 0.4)
+                    half_neg -= _plane_slab(hole2d, axis, c - SEAM_PIN_H - o.clearance, c + 0.01)
+                n_pins += 1
+        if n_pins:
+            lock_txt.append(f"{n_pins} штырька" if n_pins < 5 else f"{n_pins} штырьков")
+
+    # канавки под резинки: вокруг формы по горизонтали (для горизонтального шва — через верх и низ)
+    grooves_z: list[float] = []
+    band_hint = ""
+    gd = min(GROOVE_D, W * 0.4)
+    if o.bands:
+        Hm = top - bot
+        if axis == "z":
+            span = bx1 - bx0
+            for gx in (bx0 + span * 0.25, bx1 - span * 0.25):
+                g = _v_groove(0, gx, (bx0, by0, bot, bx1, by1, top), gd)
+                half_pos -= g
+                half_neg -= g
+            per = 2 * ((by1 - by0 - 2 * gd) + (Hm - 2 * gd))
         else:
-            notch = box(sgn * W / 2 - 3, sgn * W / 2 + 3, -5, 5, split - 1.0, split + 1.0)
-        bottom -= notch
-        upper -= notch
-    # верхняя половина печатается разъёмом вверх — полость открыта, поддержки внутри не нужны
-    upper = upper.rotate((180, 0, 0))
+            n = max(2, int(round(Hm / 45)))
+            grooves_z = [bot + Hm * (i + 0.5) / n for i in range(n)]
+            for gz in grooves_z:
+                g = _v_groove(2, gz, (bx0, by0, bot, bx1, by1, top), gd)
+                half_pos -= g
+                half_neg -= g
+            per = 2 * ((bx1 - bx0 - 2 * gd) + (by1 - by0 - 2 * gd))
+        band_hint = band_length_hint(per)
+    # выемки для разъёма: по шву на двух боковых гранях, между канавками
+    if o.pry:
+        dep = min(2.5, W * 0.6)
+        side_ax = 0 if axis in ("y", "z") else 1
+        zn = c
+        if axis != "z":
+            v = tm.vertices
+            near = v[np.abs(v[:, ia] - c) < 4.0]
+            lo_s, hi_s = (bx0, bx1) if side_ax == 0 else (by0, by1)
+            best_m = -1e9
+            for z in np.linspace(bot + 8, top - 8, 25):
+                if any(abs(z - gz) < 6 + GROOVE_D + 1 for gz in grooves_z):
+                    continue
+                sl = near[np.abs(near[:, 2] - z) < 6.5][:, side_ax]
+                m_ = min(sl.min() - lo_s, hi_s - sl.max()) if len(sl) else W * 10
+                if m_ > best_m + 0.2:
+                    best_m, zn = m_, float(z)
+        for sgn in (-1, 1):
+            lo_, hi_ = [-big] * 3, [big] * 3
+            if side_ax == 0:
+                edge = bx0 if sgn < 0 else bx1
+                lo_[0], hi_[0] = (edge - 1, edge + dep) if sgn < 0 else (edge - dep, edge + 1)
+            else:
+                edge = by0 if sgn < 0 else by1
+                lo_[1], hi_[1] = (edge - 1, edge + dep) if sgn < 0 else (edge - dep, edge + 1)
+            lo_[ia], hi_[ia] = c - 3.0, c + 3.0
+            lo_[2], hi_[2] = (zn - 6.0, zn + 6.0) if axis != "z" else (c - 3.0, c + 3.0)
+            if axis == "z":
+                lo_[1], hi_[1] = -6.0, 6.0
+            notch = box(lo_[0], hi_[0], lo_[1], hi_[1], lo_[2], hi_[2])
+            half_pos -= notch
+            half_neg -= notch
 
-    total = float(tm0.area) / 100.0
-    warnings = []
+    half_pos -= chan
+    half_neg -= chan
+
+    # отливка не выйдет, если полость прячется за половиной формы
+    total = float(tm.area) / 100.0
     if und > max(0.5, total * 0.02):
-        warnings.append(f"Поднутрения {und:.1f} см² ({und / total * 100:.0f}% поверхности) при лучшем направлении разъёма: "
-                        "отливка может застрять в жёсткой форме. Для такой модели лучше силиконовая форма.")
-    vertical = SPLIT_AXES[axis][3] == "vertical"
-    desc = (f"вертикальный, поперёк оси {axis.upper()} — модель режется вдоль высоты" if vertical
-            else f"горизонтальный, на высоте {split:.1f} мм")
-    vol_cm3 = model.volume() / 1000.0
+        warnings.append(f"Зацепы {und:.1f} см² ({und / total * 100:.0f}% поверхности): отливка может застрять "
+                        "в жёсткой форме. Поверните модель, сдвиньте шов или возьмите силиконовую форму.")
+    hot = o.material in HOT_MATERIALS
+    pos_rot, neg_rot = _PRINT_ROT[(axis, 1)], _PRINT_ROT[(axis, -1)]
+    if axis == "z":
+        names = ("Форма — верх", "Форма — низ")
+    else:
+        names = ("Форма — половина А", "Форма — половина Б")
+    parts = [_part(names[0], _rot(half_pos, pos_rot)), _part(names[1], _rot(half_neg, neg_rot))]
+    assembly = {"model": tm, "parts": [(names[0], to_trimesh(half_pos)), (names[1], to_trimesh(half_neg))],
+                "pull": [list(np.eye(3)[ia]), list(-np.eye(3)[ia])]}
+    if o.wick:
+        holder = wick_holder(max(ro, rh + 2), o.wick_d)
+        parts.append(_part("Держатель фитиля", holder))
+        assembly["parts"].append(("Держатель фитиля", to_trimesh(holder.translate((pts[0][0], pts[0][1], top)))))
+        assembly["pull"].append([0.0, 0.0, 1.0])
+    vertical = axis != "z"
+    desc = (f"вертикальный, поперёк оси {axis.upper()}" if vertical else f"горизонтальный, на высоте {c:.1f} мм")
+    steps = [
+        "Напечатайте половины" + (" из PETG: PLA размягчается около 60 °C" if hot else " (PLA подойдёт)") +
+        " — они уже лежат стыком вверх, полостью кверху: поддержки не нужны. Полость — слоем 0.1 мм и тоньше: "
+        "отливка повторит каждый слой",
+        "Обработайте полость разделителем (вазелин, воск, спрей-разделитель)" +
+        ("" if o.material != "wax" else "; для свечи — силиконовый спрей или мыльный раствор"),
+        "Сложите половины по замку и наденьте резинки в канавки снаружи" if o.bands
+        else "Сложите половины по замку и стяните резинками или струбцинами",
+    ]
+    if o.wick:
+        steps.append("Протяните фитиль снизу через отверстие в дне и сверху через держатель на воронке; "
+                     "сдвиньте его по прорези к центру — он встанет натянутым по оси")
+    steps.append("Поставьте форму воронкой вверх и лейте тонкой струёй до края воронки" +
+                 (f"; воздушники ({len(vents)} шт.) должны заполниться" if vents else ""))
+    steps.append("Когда застынет: снимите резинки, разведите половины за выемки по бокам и срежьте литник")
     info = {
-        "split_mm": round(split, 1),
-        "split_auto": o.split is None,
+        "split_mm": round(c, 1),
+        "split_auto": o.offset is None and o.split is None,
         "split_axis": axis,
         "split_desc": desc,
         "undercut_by_axis": scores,
-        "mold_mm": [round(W, 1), round(D, 1), round(z_hi - z_lo, 1)],
-        "cast_cm3": round(vol_cm3, 1),
-        "cast_g": round(vol_cm3 * o.density, 0),
-        "cast_g_with_reserve": round(vol_cm3 * o.density * 1.15, 0),
-        "undercut_cm2": round(und, 1),
+        "undercut_cm2": round(und, 2),
+        "mold_mm": [round(bx1 - bx0, 1), round(by1 - by0, 1), round(top - bot, 1)],
+        "cast_cm3": round(cast_cm3, 1),
+        "cast_g": round(cast_cm3 * o.density, 0),
+        "pour_cm3": round(pour_cm3, 1),
+        "pour_g": round(pour_cm3 * o.density, 0),
+        "cast_g_with_reserve": round(pour_cm3 * o.density * 1.1, 0),
+        "shrinkage_pct": shrink,
+        "wall_mm": W,
+        "lock": ", ".join(lock_txt) or "без замков",
+        "sprues": [[round(p[0], 1), round(p[1], 1)] for p in pts],
         "vents": len(vents),
-        "bolts": bolt_txt,
-        "steps": [
-            "Напечатайте обе половины (они уже лежат полостью вверх)",
-            "Обработайте полость разделителем (вазелин, воск или спрей-разделитель)",
-            "Сложите половины по замкам и стяните " + ("болтами, резинками или струбцинами" if bolt_txt
-                                                       else "резинками, струбцинами или прищепками"),
-            ("Поставьте форму воронкой вверх (модель стоит вертикально) и заливайте" if vertical else "Заливайте") +
-            (f" через воронку литника до появления материала в воздушниках ({len(vents)} шт.)" if vents
-             else " через воронку литника медленно, постукивая по форме, чтобы вышел воздух"),
-            "После застывания разнимите форму отвёрткой через пазы по линии разъёма и срежьте литник",
-        ],
+        "air_traps": [[round(t[0], 1), round(t[1], 1), round(t[2], 1)] for t in traps],
+        "bands": band_hint,
+        "petg": hot,
+        "bolts": "",
+        "parts_count": len(parts),
+        "steps": steps,
     }
-    parts = [_part("Форма — половина 1" if vertical else "Форма — низ", bottom),
-             _part("Форма — половина 2" if vertical else "Форма — верх", upper)]
-    return MoldResult("two_part", parts, info, warnings)
+    res = MoldResult("two_part", parts, info, warnings)
+    res.assembly = assembly
+    return res
 
 
 def size_warnings(model_tm: trimesh.Trimesh) -> list[str]:
@@ -1267,22 +1534,94 @@ def make_mold(model_tm: trimesh.Trimesh, kind: str, options: dict[str, Any] | No
     return res
 
 
+def rotated(model_tm: trimesh.Trimesh, rot: Any) -> trimesh.Trimesh:
+    """Модель, повёрнутая на углы (°) вокруг X, потом Y, потом Z — так её поворачивает и 3D-просмотр."""
+    rx, ry, rz = (float(v) for v in (list(rot) + [0, 0, 0])[:3])
+    if not (rx or ry or rz):
+        return model_tm
+    R = trimesh.transformations.euler_matrix(math.radians(rx), math.radians(ry), math.radians(rz), "sxyz")
+    return model_tm.copy().apply_transform(R)
+
+
 def _make_mold(model_tm: trimesh.Trimesh, kind: str, options: dict[str, Any] | None = None) -> MoldResult:
     options = dict(options or {})
+    rot = options.pop("rotate", None)
+    if rot:
+        model_tm = rotated(model_tm, rot)
     mat = options.pop("material", None)
     if mat in CAST_MATERIALS:
         options["density"] = CAST_MATERIALS[mat][1]
+        if kind == "two_part":
+            options["material"] = mat
     if kind == "silicone_box":
         fields_ = SiliconeBoxOptions.__dataclass_fields__
         return silicone_box(model_tm, SiliconeBoxOptions(**{k: v for k, v in options.items() if k in fields_}))
     if kind == "two_part":
         fields_ = TwoPartOptions.__dataclass_fields__
         o = {k: v for k, v in options.items() if k in fields_}
-        if o.get("split") in ("", "auto"):
-            o["split"] = None
+        for k in ("split", "offset", "shrinkage"):
+            if o.get(k) in ("", "auto"):
+                o[k] = None
         return two_part(model_tm, TwoPartOptions(**o))
     raise ValueError(f"Неизвестный тип опалубки: {kind}")
 
 
-__all__ = ["CAST_MATERIALS", "SiliconeBoxOptions", "TwoPartOptions", "MoldResult", "make_mold",
-           "silicone_box", "two_part", "to_3mf", "asdict"]
+CAST_COLORS = {"wax": "#efe4c8", "soap": "#f2b8c6", "plaster": "#f3f2ec", "concrete": "#9d9d98",
+               "epoxy": "#e0a33c", "polyurethane": "#e9e3d3", "silicone": "#5bbfbd"}
+
+
+def preview_view(res: MoldResult) -> list[dict[str, Any]]:
+    """Что показать в 3D: отливку и детали формы на своих местах в сборе (с направлением, куда деталь снимается),
+    а если сборки нет (опалубка под силикон) — детали, как они лягут на стол."""
+    out: list[dict[str, Any]] = []
+    a = res.assembly
+    if a.get("parts"):
+        out.append({"name": "Отливка", "role": "cast", "pull": [0.0, 0.0, 0.0], "mesh": a["model"]})
+        for (name, t), pull in zip(a["parts"], a["pull"]):
+            out.append({"name": name, "role": "part", "pull": [float(v) for v in pull], "mesh": t})
+        return out
+    parts = [MoldPart(p.name, p.mesh.copy(), p.size_mm) for p in res.parts]
+    layout(parts)
+    for p in parts:
+        out.append({"name": p.name, "role": "part", "pull": [0.0, 0.0, 0.0], "mesh": p.mesh})
+    return out
+
+
+def print_settings_text(res: MoldResult) -> str:
+    """Памятка к файлам формы: что печатать и как, сколько лить."""
+    i = res.info
+    lines = [f"Форма: {' × '.join(f'{v:g}' for v in i.get('mold_mm', []))} мм, деталей: {len(res.parts)}"]
+    if "pour_g" in i:
+        lines.append(f"Заливка: около {i['pour_g']:g} г ({i['pour_cm3']:g} см³), с запасом {i['cast_g_with_reserve']:g} г")
+    elif "silicone_g" in i:
+        lines.append(f"Силикон: около {i['silicone_g']:g} г, с запасом {i['silicone_g_with_reserve']:g} г")
+    if i.get("bands"):
+        lines.append(f"Стяжка: {i['bands']}")
+    lines += ["", "Печать (Bambu Studio / Orca Slicer):",
+              "  детали уже лежат как надо — стыком и полостью вверх, поддержки не нужны;",
+              "  полость формы: слой 0.08–0.12 мм (отливка повторит слои), 3 периметра, заполнение 10–15 %;",
+              "  зазор в замках рассчитан на 0.3 мм: если половины не сходятся — напечатайте с зазором 0.4;",
+              "  " + ("PETG: воск, мыло и смола греют форму выше 60 °C, PLA поплывёт" if i.get("petg")
+                     else "PLA подойдёт (гипс, бетон, силикон — без нагрева)"), "", "Как пользоваться:"]
+    lines += [f"  {n}. {t}" for n, t in enumerate(i.get("steps", []), 1)]
+    if res.warnings:
+        lines += ["", "Внимание:"] + [f"  — {w}" for w in res.warnings]
+    return "\n".join(lines) + "\n"
+
+
+def parts_zip(res: MoldResult, title: str) -> bytes:
+    """STL каждой детали (как она ляжет на стол) и памятка print-settings.txt — одним архивом."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, p in enumerate(res.parts, 1):
+            t = p.mesh.copy()
+            lo, hi = t.bounds
+            t.apply_translation((-(lo[0] + hi[0]) / 2, -(lo[1] + hi[1]) / 2, -lo[2]))
+            safe = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in p.name).strip().replace("  ", " ")
+            z.writestr(f"{title}_{n}_{safe}.stl", t.export(file_type="stl"))
+        z.writestr("print-settings.txt", print_settings_text(res).encode("utf-8"))
+    return buf.getvalue()
+
+
+__all__ = ["CAST_MATERIALS", "CAST_COLORS", "SiliconeBoxOptions", "TwoPartOptions", "MoldResult", "make_mold",
+           "silicone_box", "two_part", "to_3mf", "preview_view", "parts_zip", "print_settings_text", "asdict"]
