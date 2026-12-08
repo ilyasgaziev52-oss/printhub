@@ -689,7 +689,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         if pv.get("item_id") and db.get_library_item(pv["item_id"]):
             return {"item_id": pv["item_id"], "filename": pv["filename"]}
         it, res = pv["it"], pv["res"]
-        parts = [moldmod.MoldPart(p.name, p.mesh.copy(), p.size_mm) for p in res.parts]   # раскладка не трогает просмотр
+        parts = [p.copy() for p in res.parts]            # раскладка не трогает просмотр
         data_ = await asyncio.to_thread(moldmod.to_3mf, parts, Path(it["filename"]).stem)
         suffix = "_opalubka" if pv["kind"] == "silicone_box" else "_forma"
         fd, tmp = tempfile.mkstemp(dir=data)

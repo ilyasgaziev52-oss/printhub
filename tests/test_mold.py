@@ -450,3 +450,28 @@ def test_two_part_contour_saves_plastic():
     b = mold.make_mold(m, "two_part", {"shape": "box"})
     assert b.info["shape"] == "box" and b.info["ears"] == 0 and "резинки" in b.info["bands"]
     assert b.info["plastic_cm3"] == pytest.approx(b.info["block_plastic_cm3"], rel=0.1)
+
+
+def test_upper_tiers_print_upside_down_with_support():
+    """Фигурка на постаменте: верхний ярус печатается вверх ногами (паз стыка сверху), а раз он высокий
+    и узкий — с опорой: пластина во всю ширину и рёбра под 45°, чтобы деталь не качалась на столе A1."""
+    m = trimesh.boolean.union([trimesh.creation.cylinder(radius=40, height=30).apply_translation([0, 0, 15]),
+                               trimesh.creation.cylinder(radius=12, height=170).apply_translation([0, 0, 115])],
+                              engine="manifold")
+    r = mold.make_mold(m, "silicone_box", {})
+    assert r.info["tiers"] == 2
+    ups = [p for p in r.parts if p.name.startswith("Ярус 2")]
+    assert len(ups) == 2 and all("с опорой, печать вверх ногами" in p.name for p in ups)
+    for p in ups:
+        pm = p.printable
+        assert p.print_mesh is not None and pm.is_watertight and len(pm.split(only_watertight=False)) == 1, p.name
+        assert pm.bounds[0][2] == pytest.approx(0, abs=1e-3) and p.overhang_cm2 < mold.SUPPORT_MIN_CM2, p.name
+        foot = mold.to_manifold(pm).slice(0.5).area()
+        assert foot > 4 * mold.to_manifold(p.mesh).slice(p.mesh.bounds[1][2] - 0.5).area(), p.name   # стоит на пластине
+    lows = [p for p in r.parts if p.name.startswith("Ярус 1")]
+    assert all(p.print_mesh is None for p in lows)                       # нижний ярус — как стоит
+    assert any("Срежьте опору" in s for s in r.info["steps"])
+    data = mold.to_3mf([p.copy() for p in r.parts], "t")                # в файл идут детали для печати
+    import io, zipfile
+    model = zipfile.ZipFile(io.BytesIO(data)).read("3D/3dmodel.model").decode()
+    assert "с опорой, печать вверх ногами" in model

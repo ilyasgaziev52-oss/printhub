@@ -95,6 +95,16 @@ class MoldPart:
     size_mm: list[float] = field(default_factory=list)
     overhang_cm2: float = 0.0          # сколько печатается «в воздухе» (нужны поддержки), см²
     overhang_z: list[float] = field(default_factory=list)   # на каких высотах, мм от стола
+    print_mesh: Optional[trimesh.Trimesh] = None   # как ставить на стол, если не так, как в сборе (вверх ногами, с опорой)
+
+    @property
+    def printable(self) -> trimesh.Trimesh:
+        """Сетка для печати: перевёрнутая и с опорой, если так задано, иначе — как в сборе."""
+        return self.print_mesh if self.print_mesh is not None else self.mesh
+
+    def copy(self) -> "MoldPart":
+        return MoldPart(self.name, self.mesh.copy(), list(self.size_mm), self.overhang_cm2, list(self.overhang_z),
+                        None if self.print_mesh is None else self.print_mesh.copy())
 
 
 @dataclass
@@ -112,13 +122,15 @@ class MoldResult:
                           for p in self.parts]}
 
 
-def _part(name: str, m: Manifold) -> MoldPart:
+def _part(name: str, m: Manifold, print_m: Optional[Manifold] = None) -> MoldPart:
     # убрать вырожденные (нулевой площади) треугольники, которые оставляют булевы операции:
     # иначе после записи в файл они схлопываются и слайсер/проверка видят «незамкнутую» деталь
     m = m.simplify(1e-3)
     t = to_trimesh(m)
-    ov, zs = print_overhang(m)
-    return MoldPart(name, t, [round(float(v), 1) for v in t.extents], ov, zs)
+    pm = print_m.simplify(1e-3) if print_m is not None else None
+    ov, zs = print_overhang(pm if pm is not None else m)
+    pt = to_trimesh(pm) if pm is not None else None
+    return MoldPart(name, t, [round(float(v), 1) for v in (pt if pt is not None else t).extents], ov, zs, pt)
 
 
 SUPPORT_MIN_CM2 = 0.5     # меньше — отдельные пятнышки, принтер их перекидывает мостиком без поддержек
@@ -153,13 +165,13 @@ def layout(parts: list[MoldPart], gap: float = 8.0, bed: tuple[float, float] = (
     """Раскладка деталей на столе рядами (низ каждой — на z=0), всё вместе — по центру в начале координат.
     Длинные детали ставятся вдоль Y; ряд переносится, когда не помещается по ширине стола (bed, мм)."""
     for p in parts:
-        ext = p.mesh.extents
+        ext = p.printable.extents
         if ext[0] > ext[1] + 1 and ext[0] > bed[0] * 0.5:        # длинной стороной вдоль Y — так больше влезает в ряд
-            p.mesh.apply_transform(trimesh.transformations.rotation_matrix(math.pi / 2, (0, 0, 1)))
-    order = sorted(parts, key=lambda p: -p.mesh.extents[1])
+            p.printable.apply_transform(trimesh.transformations.rotation_matrix(math.pi / 2, (0, 0, 1)))
+    order = sorted(parts, key=lambda p: -p.printable.extents[1])
     rows, row, w = [], [], 0.0
     for p in order:
-        pw = p.mesh.extents[0]
+        pw = p.printable.extents[0]
         if row and w + gap + pw > bed[0]:
             rows.append(row)
             row, w = [], 0.0
@@ -168,15 +180,15 @@ def layout(parts: list[MoldPart], gap: float = 8.0, bed: tuple[float, float] = (
     if row:
         rows.append(row)
     placed, y = {}, 0.0
-    total_d = sum(max(p.mesh.extents[1] for p in r) for r in rows) + gap * (len(rows) - 1)
+    total_d = sum(max(p.printable.extents[1] for p in r) for r in rows) + gap * (len(rows) - 1)
     for r in rows:
-        d = max(p.mesh.extents[1] for p in r)
-        rw = sum(p.mesh.extents[0] for p in r) + gap * (len(r) - 1)
+        d = max(p.printable.extents[1] for p in r)
+        rw = sum(p.printable.extents[0] for p in r) + gap * (len(r) - 1)
         x = -rw / 2
         for p in r:
-            lo, hi = p.mesh.bounds
+            lo, hi = p.printable.bounds
             cy = total_d / 2 - y - d / 2
-            p.mesh.apply_translation((x - lo[0], cy - (lo[1] + hi[1]) / 2, -lo[2]))
+            p.printable.apply_translation((x - lo[0], cy - (lo[1] + hi[1]) / 2, -lo[2]))
             placed[id(p)] = (x + (hi[0] - lo[0]) / 2, cy)
             x += (hi[0] - lo[0]) + gap
         y += d + gap
@@ -188,8 +200,8 @@ def to_3mf(parts: list[MoldPart], title: str, bed_center: tuple[float, float] = 
     layout(parts)
     objs, items = [], []
     for i, p in enumerate(parts, start=1):
-        v = "".join(f'<vertex x="{a:.5f}" y="{b:.5f}" z="{c:.5f}"/>' for a, b, c in p.mesh.vertices)
-        t = "".join(f'<triangle v1="{a}" v2="{b}" v3="{c}"/>' for a, b, c in p.mesh.faces)
+        v = "".join(f'<vertex x="{a:.5f}" y="{b:.5f}" z="{c:.5f}"/>' for a, b, c in p.printable.vertices)
+        t = "".join(f'<triangle v1="{a}" v2="{b}" v3="{c}"/>' for a, b, c in p.printable.faces)
         objs.append(f'<object id="{i}" type="model" name={quoteattr(p.name)}><mesh><vertices>{v}</vertices>'
                     f'<triangles>{t}</triangles></mesh></object>')
         items.append(f'<item objectid="{i}" transform="1 0 0 0 1 0 0 0 1 {bed_center[0]:.3f} {bed_center[1]:.3f} 0"/>')
@@ -395,7 +407,7 @@ def silicone_box(model_tm: trimesh.Trimesh, o: SiliconeBoxOptions | None = None)
                                                        lambda sy, z: sy * (od / 2 + ear_l),
                                                        FORK_D + 1.0 if plug else 0.0)
         clips = (grid, n_clips, at)
-    parts = [_part(nm, m) for nm, m in named]
+    parts, n_sup = _print_poses(named, Manifold.extrude(inner, H + groove_d + 1.0).translate((0, 0, -groove_d)))
     if clips:
         parts.append(_part(f"Скобы — {clips[1]} шт.", clips[0]))
     extra = {"tiers": n_tiers, "plug_gap_mm": o.plug_gap if plug else 0, "clips": clips[1] if clips else 0}
@@ -468,7 +480,10 @@ def _silicone_result(o: "SiliconeBoxOptions", cavity_cm3: float, inner_mm: list[
             ("две половины стенок" if n_walls == 2 else f"{n_walls // 2} яруса стенок (по две половины)" if n_walls < 10
              else f"{n_walls // 2} ярусов стенок (по две половины)") + (" и заглушку" if has_plug else "") +
             (f", скобы ({n_clips} шт.)" if n_clips else "") +
-            ", мастер-модель — отдельно",
+            ", мастер-модель — отдельно" +
+            ("; верхние ярусы уже лежат вверх ногами — паз стыка сверху, выходит ровным" if n_walls > 2 else ""),
+            *(["Срежьте опору у деталей «с опорой» — пластину и два ребра: она нужна только затем, чтобы высокая "
+               "узкая деталь не качалась на столе во время печати"] if any("с опорой" in p.name for p in parts) else []),
             *steps_place,
             "Промажьте стенки и модель разделителем (вазелин или спрей-разделитель)",
             f"Залейте силикон до уровня {fill_h:.0f} мм от дна — модель будет покрыта на {o.over:.0f} мм",
@@ -725,7 +740,7 @@ def _ridge(ci: CrossSection, wall: float, z0: float, half_w: float, v: float) ->
 def _joint(ci: CrossSection, wall: float, zt: float) -> tuple[Manifold, Manifold, Manifold, Manifold]:
     """Стык ярусов на высоте zt для контура полости ci: (нижнему ярусу — утолщение и фланец, нижнему — шип,
     верхнему — фланец, из верхнего вырезать — паз). Нижний: стенка под 45° утолщается наружу до фланца TIER_F.
-    Верхний: фланец печатается на столе, паз снизу — с крышей 45°, тоже без поддержек."""
+    Верхний печатается вверх ногами: паз — сверху, над фланцем стенка утолщается под 45°, как у нижнего."""
     n = int(math.ceil(TIER_F / SUB))
     parts = []
     z0 = zt - TIER_K
@@ -736,9 +751,78 @@ def _joint(ci: CrossSection, wall: float, zt: float) -> tuple[Manifold, Manifold
     parts.append(Manifold.extrude(ring, TIER_T).translate((0, 0, zt - TIER_T)))
     lower = Manifold.batch_boolean(parts, OpType.Add)
     ridge = _ridge(ci, wall, zt - 0.01, RIDGE_W / 2, RIDGE_V + 0.01)
-    upper = Manifold.extrude(ring, TIER_TU).translate((0, 0, zt))
+    # верхний ярус печатается вверх ногами: над его фланцем стенка тоже сходит на нет под 45° — фланец не висит
+    up = [Manifold.extrude(ring, TIER_TU).translate((0, 0, zt))]
+    for k in range(n):
+        w = wall + TIER_F * (n - k) / n
+        up.append(Manifold.extrude(ci.offset(w, JoinType.Round, 2.0, 24) - ci, SUB + 0.01).translate((0, 0, zt + TIER_TU + k * SUB)))
+    upper = Manifold.batch_boolean(up, OpType.Add)
     groove = _ridge(ci, wall, zt - 0.5, RIDGE_W / 2 + RIDGE_CL, RIDGE_V + RIDGE_CL + 0.5)
     return lower, ridge, upper, groove
+
+
+PLATE_T, FIN_T = 2.0, 2.0          # опора верхнего яруса: толщина пластины и рёбер, мм
+
+
+def _flip_with_support(m: Manifold, cavity: Manifold) -> tuple[Manifold, bool]:
+    """Ярус выше первого — для печати вверх ногами: паз стыка ярусов оказывается сверху и выходит ровным.
+    Высокую узкую деталь (полутруба вокруг головы фигурки) на столе A1 раскачивает — ей опора: пластина
+    во всю ширину детали (кроме проёма внутри стенки) и два ребра под 45° от пластины к стенке.
+    cavity — полость опалубки в сборе (туда не должны заходить рёбра). Возвращает (деталь для печати, с опорой ли)."""
+    p, cav = m.rotate((180, 0, 0)), cavity.rotate((180, 0, 0))
+    z0 = p.bounding_box()[2]
+    p, cav = p.translate((0, 0, -z0)), cav.translate((0, 0, -z0))
+    x0, y0, _, x1, y1, H = p.bounding_box()
+    foot = p.slice(0.3)
+    if foot.is_empty():
+        return p, False
+    fb = foot.bounds()
+    if H <= 1.4 * min(fb[2] - fb[0], fb[3] - fb[1]) and foot.area() >= 0.15 * (x1 - x0) * (y1 - y0):
+        return p, False                                 # стоит устойчиво и так
+    a = -1.0 if (x0 + x1) / 2 < 0 else 1.0              # в какую сторону от шва (x = 0) лежит половина
+    ext = -x0 if a < 0 else x1
+    M = min(35.0, max(15.0, 0.24 * H))
+    far = a * (ext + M)
+    plate2d = rrect(abs(far), (y1 - y0) + 2 * M, 8.0).translate((far / 2, (y0 + y1) / 2))
+    plate2d = plate2d ^ CrossSection.square((abs(far), 1e4)).translate((min(0.0, far), -5e3))   # не за шов
+    inner = cav.slice(0.3)                              # проём внутри стенки — пластина его не закрывает
+    if not inner.is_empty():
+        plate2d = plate2d - inner
+    support = [Manifold.extrude(plate2d, PLATE_T)]
+    fpts = np.vstack([np.asarray(q, float) for q in foot.to_polygons()])
+    for sy in (-1.0, 1.0):
+        d = np.array([a, sy]) / math.sqrt(2)
+        p0 = fpts[np.argmax(fpts @ d)]
+        pc = np.array([far - a * 4.0, (y1 + M - 4.0) if sy > 0 else (y0 - M + 4.0)])
+        L = float(np.linalg.norm(pc - p0))
+        hf = min(L, 0.8 * H)
+        top = p.slice(hf)
+        pt = np.vstack([np.asarray(q, float) for q in top.to_polygons()]) if not top.is_empty() else None
+        p_top = pt[np.argmax(pt @ d)] if pt is not None else p0
+        t = (pc - p0) / max(L, 1e-6)
+        nrm = np.array([-t[1], t[0]]) * FIN_T / 2
+        pts = []
+        for q, z in ((p0, 0.0), (pc, 0.0), (pc, PLATE_T), (p_top, hf)):
+            pts += [(q[0] + nrm[0], q[1] + nrm[1], z), (q[0] - nrm[0], q[1] - nrm[1], z)]
+        support.append(Manifold.hull_points(pts))
+    sup = Manifold.batch_boolean(support, OpType.Add) - cav
+    return p + sup, True
+
+
+def _print_poses(named: list[tuple[str, Manifold]], cavity: Manifold) -> tuple[list[MoldPart], int]:
+    """Детали опалубки: в сборе (для проверок и 3D) и как их ставить на стол. Ярусы выше первого печатаются
+    вверх ногами, высокие узкие — с опорой. Возвращает (детали, сколько с опорой)."""
+    import re as _re
+    parts, n_sup = [], 0
+    for nm, m in named:
+        mt = _re.match(r"Ярус (\d+) из (\d+)", nm)
+        if mt and int(mt.group(1)) > 1:
+            pm, sup = _flip_with_support(m, cavity)
+            n_sup += sup
+            parts.append(_part(nm + (" (с опорой, печать вверх ногами)" if sup else " (печать вверх ногами)"), m, pm))
+        else:
+            parts.append(_part(nm, m))
+    return parts, n_sup
 
 
 def _tiered(walls: Manifold, cuts: list[tuple[float, CrossSection, Optional[CrossSection]]], wall: float,
@@ -978,7 +1062,9 @@ def contour_box(model_tm: trimesh.Trimesh, o: "SiliconeBoxOptions") -> MoldResul
                                                        lambda sy, z: edge[sy][seg_at(z)],
                                                        FORK_D + 1.0 if plug else 0.0)
         clips = (grid, n_clips, at)
-    parts = [_part(nm, m) for nm, m in named]
+    cavity = Manifold.batch_boolean([Manifold.extrude(sc, zt - zb + 0.01).translate((0, 0, zb))
+                                     for zb, zt, sc, _ou in allsegs], OpType.Add)
+    parts, n_sup = _print_poses(named, cavity)
     breaks = sorted({z for _, m in named for z in wall_breaks(m)})
 
     vol = sum(c.area() * max(0.0, min(dz, fill_h - za)) for za, c in zip(zs, C))
@@ -1728,10 +1814,10 @@ def preview_view(res: MoldResult) -> list[dict[str, Any]]:
         for (name, t), pull in zip(a["parts"], a["pull"]):
             out.append({"name": name, "role": "part", "pull": [float(v) for v in pull], "mesh": t})
         return out
-    parts = [MoldPart(p.name, p.mesh.copy(), p.size_mm) for p in res.parts]
+    parts = [p.copy() for p in res.parts]
     layout(parts)
     for p in parts:
-        out.append({"name": p.name, "role": "part", "pull": [0.0, 0.0, 0.0], "mesh": p.mesh})
+        out.append({"name": p.name, "role": "part", "pull": [0.0, 0.0, 0.0], "mesh": p.printable})
     return out
 
 
@@ -1762,7 +1848,7 @@ def parts_zip(res: MoldResult, title: str) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for n, p in enumerate(res.parts, 1):
-            t = p.mesh.copy()
+            t = p.printable.copy()
             lo, hi = t.bounds
             t.apply_translation((-(lo[0] + hi[0]) / 2, -(lo[1] + hi[1]) / 2, -lo[2]))
             safe = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in p.name).strip().replace("  ", " ")
