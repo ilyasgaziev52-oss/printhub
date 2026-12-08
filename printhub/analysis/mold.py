@@ -424,6 +424,7 @@ def silicone_box(model_tm: trimesh.Trimesh, o: SiliconeBoxOptions | None = None)
         res.warnings += plug[3] if plug else []
         if clips:
             res.assembly["clips"] = clips[2]
+        res.assembly.update(model=to_trimesh(model), fill_h=fill_h)
         return res
     # дно: плита с пазом под стенки и отметкой контура модели
     margin = 5.0 + (ear_l if o.fastening != "none" else 0.0)
@@ -451,6 +452,7 @@ def silicone_box(model_tm: trimesh.Trimesh, o: SiliconeBoxOptions | None = None)
     res.warnings += plug[3] if plug else []
     if clips:
         res.assembly["clips"] = clips[2]
+    res.assembly.update(model=to_trimesh(model), fill_h=fill_h)
     return res
 
 
@@ -635,7 +637,7 @@ def _with_plug(model: Manifold, o: "SiliconeBoxOptions", H: float, fill_h: float
         return None
     big = 1e4
     cm3 = (plug ^ box(-big, big, -big, big, -big, fill_h)).volume() / 1000.0
-    part = _part("Заглушка полости", plug.rotate((180, 0, 0)))          # печать планкой на столе, без поддержек
+    part = _part("Заглушка полости", plug, plug.rotate((180, 0, 0)))    # печать планкой на столе, без поддержек
     g = f"{o.plug_gap:g}"
     step = (f"Вставьте заглушку в полость модели: планку положите на верх стенок" +
             (", вилками на ушки" if ears else "") + f" — заглушка встанет по центру, с зазором {g} мм до модели "
@@ -1101,6 +1103,7 @@ def contour_box(model_tm: trimesh.Trimesh, o: "SiliconeBoxOptions") -> MoldResul
     res.info["wall_breaks_mm"] = breaks[:5]
     if clips:
         res.assembly["clips"] = clips[2]
+    res.assembly.update(model=to_trimesh(model), fill_h=fill_h)
     if plug:
         res.warnings += plug[3]
     if breaks:
@@ -1809,6 +1812,29 @@ def preview_view(res: MoldResult) -> list[dict[str, Any]]:
     а если сборки нет (опалубка под силикон) — детали, как они лягут на стол."""
     out: list[dict[str, Any]] = []
     a = res.assembly
+    if res.kind == "silicone_box" and a.get("model") is not None:
+        # опалубка в сборе: мастер-модель внутри, «Раздвинуть» — половины в стороны, ярусы выше, заглушка вверх
+        import re as _re
+        out.append({"name": "Мастер-модель", "role": "cast", "pull": [0.0, 0.0, 0.0], "mesh": a["model"]})
+        for p in res.parts:
+            if p.name.startswith("Скобы"):
+                continue
+            pull = [0.0, 0.0, 0.0]
+            if "половина 1" in p.name:
+                pull[0] = -1.0
+            elif "половина 2" in p.name:
+                pull[0] = 1.0
+            mt = _re.match(r"Ярус (\d+) из", p.name)
+            if mt:
+                pull[2] = 0.3 * (int(mt.group(1)) - 1)
+            if p.name.startswith("Заглушка"):
+                pull = [0.0, 0.0, 1.2]
+            elif p.name.startswith("Дно"):
+                pull = [0.0, 0.0, -0.5]
+            out.append({"name": p.name, "role": "part", "pull": pull, "mesh": p.mesh})
+        if a.get("clips") is not None:
+            out.append({"name": "Скобы", "role": "part", "pull": [0.0, 0.0, 0.0], "mesh": to_trimesh(a["clips"])})
+        return out
     if a.get("parts"):
         out.append({"name": "Отливка", "role": "cast", "pull": [0.0, 0.0, 0.0], "mesh": a["model"]})
         for (name, t), pull in zip(a["parts"], a["pull"]):

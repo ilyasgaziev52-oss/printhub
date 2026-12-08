@@ -202,7 +202,7 @@ export class MoldViewer {
 
   setMoldVisible(v) {
     this.moldVisible = v;
-    for (const p of this.parts) if (p.role === 'part' && p.pull.lengthSq() > 0) p.mesh.visible = v;
+    for (const p of this.parts) if (p.role === 'part') p.mesh.visible = v;
   }
 
   fit() {

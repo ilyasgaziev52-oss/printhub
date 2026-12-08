@@ -345,7 +345,8 @@ def test_cup_gets_plug_with_5mm_gap(shape):
     assert plug.mesh.is_watertight and len(plug.mesh.split(only_watertight=False)) == 1
     assert plug.overhang_cm2 < mold.SUPPORT_MIN_CM2
     assert "заглушк" in " ".join(r.info["steps"]) and "5 мм" in " ".join(r.info["steps"])
-    P = mold.to_manifold(plug.mesh).rotate((180, 0, 0))          # деталь лежит для печати — ставим как в сборке
+    P = mold.to_manifold(plug.mesh)                              # в сборе; для печати — перевёрнута (printable)
+    assert plug.print_mesh is not None and plug.printable.bounds[1][2] - plug.printable.bounds[0][2] > 0
     for w in walls_of(r):
         if w is not plug:
             assert (P ^ mold.to_manifold(w.mesh)).volume() < 0.01, w.name
@@ -430,7 +431,11 @@ async def test_mold_preview_endpoints(tmp_path):
         assert s1 == s2 and s1["filename"] == "vase_forma.3mf"
         assert len((await c.get("/api/library")).json()) == n0 + 1
         sil = (await c.post(f"/api/library/{item['id']}/mold/preview", json={"kind": "silicone_box"})).json()
-        assert all(v["role"] == "part" for v in sil["view"]) and sil["info"]["silicone_g"] > 0
+        # опалубка — в сборе вокруг мастер-модели: половины расходятся в стороны
+        assert sil["view"][0]["role"] == "cast" and sil["info"]["silicone_g"] > 0
+        pulls = {v["name"]: v["pull"] for v in sil["view"][1:]}
+        assert any(pl[0] < 0 for n, pl in pulls.items() if "половина 1" in n)
+        assert any(pl[0] > 0 for n, pl in pulls.items() if "половина 2" in n)
         assert (await c.get("/api/mold/preview/nope/0.stl")).status_code == 404
 
 

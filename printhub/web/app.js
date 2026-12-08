@@ -813,16 +813,17 @@ async function renderMold() {
     <div class="panel">
       <div id="mold-viewer"><div class="mv-status" id="mv-status">Собираю форму…</div></div>
       <div class="row small mv-bar">
-        <button class="btn small ${M.kind === 'two_part' ? '' : 'hidden'}" id="mv-explode">↔ Раздвинуть</button>
-        <label class="row ${M.kind === 'two_part' ? '' : 'hidden'}"><input type="checkbox" id="mv-mold" checked> форма</label>
-        <label class="row ${M.kind === 'two_part' ? '' : 'hidden'}"><input type="checkbox" id="mv-seam" checked> шов</label>
+        <button class="btn small" id="mv-explode">↔ Раздвинуть</button>
+        <label class="row"><input type="checkbox" id="mv-mold" checked> ${M.kind === 'two_part' ? 'форма' : 'опалубка'}</label>
+        <label class="row"><input type="checkbox" id="mv-seam" checked> ${M.kind === 'two_part' ? 'шов' : 'уровень заливки'}</label>
         <span class="spacer"></span>
         <span class="muted">повернуть модель:</span>
         <button class="btn small" data-rot="0" title="На 90° вокруг X">X ↻</button>
         <button class="btn small" data-rot="1" title="На 90° вокруг Y">Y ↻</button>
         <button class="btn small" data-rot="2" title="На 90° вокруг Z">Z ↻</button>
       </div>
-      <p class="small muted" id="mv-hint" style="margin:6px 0 0">${M.kind === 'two_part' ? 'Отливка — цветом материала. ' : 'Детали — как они лягут на стол. '}Мышь: вращение, колесо: масштаб, правая кнопка: сдвиг.</p>
+      <p class="small muted" id="mv-hint" style="margin:6px 0 0">${M.kind === 'two_part' ? 'Отливка — цветом материала. '
+    : 'Мастер-модель внутри опалубки, голубая плоскость — до какого уровня лить силикон. '}Мышь: вращение, колесо: масштаб, правая кнопка: сдвиг.</p>
     </div>
     <div>
       <div class="panel" id="mo-params">${moldParamsHtml(M.kind, mats)}</div>
@@ -915,7 +916,7 @@ async function buildMoldPreview(keepCamera) {
   if (seq !== M.seq || !M.viewer) return;
   M.preview = r;
   const i = r.info;
-  const seam = M.kind === 'two_part' ? { axis: i.split_axis, at: i.split_mm } : null;
+  const seam = M.kind === 'two_part' ? { axis: i.split_axis, at: i.split_mm } : { axis: 'z', at: i.fill_height_mm };
   const vents = M.kind === 'two_part' ? (i.air_traps || []).slice(0, i.vents) : [];
   try {
     await M.viewer.show(r.view, { castColor: r.cast_color, seam, sprues: i.sprues || [], vents, keepCamera });
