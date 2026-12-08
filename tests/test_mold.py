@@ -432,3 +432,21 @@ async def test_mold_preview_endpoints(tmp_path):
         sil = (await c.post(f"/api/library/{item['id']}/mold/preview", json={"kind": "silicone_box"})).json()
         assert all(v["role"] == "part" for v in sil["view"]) and sil["info"]["silicone_g"] > 0
         assert (await c.get("/api/mold/preview/nope/0.stl")).status_code == 404
+
+
+def test_two_part_contour_saves_plastic():
+    """Форма по форме модели: оболочка со стенкой по модели, фланец с ушками под стяжки — пластика заметно
+    меньше, чем у блока; печатается стыком вверх без поддержек. Блок остаётся вариантом (под резинки)."""
+    m = mushroom()
+    r = mold.make_mold(m, "two_part", {})
+    i = r.info
+    assert i["shape"] == "contour" and i["ears"] >= 3 and not i["bands"]
+    assert i["plastic_cm3"] < i["block_plastic_cm3"] * 0.6
+    assert all(p.overhang_cm2 < mold.SUPPORT_MIN_CM2 for p in r.parts)
+    assert all(p.mesh.is_watertight and len(p.mesh.split(only_watertight=False)) == 1 for p in r.parts)
+    assert any("стяжками" in s for s in i["steps"])
+    (ma, mb), model = assembled(r)
+    assert (ma ^ mb).volume() < 0.01 and (ma ^ model).volume() < 0.01
+    b = mold.make_mold(m, "two_part", {"shape": "box"})
+    assert b.info["shape"] == "box" and b.info["ears"] == 0 and "резинки" in b.info["bands"]
+    assert b.info["plastic_cm3"] == pytest.approx(b.info["block_plastic_cm3"], rel=0.1)

@@ -1041,6 +1041,7 @@ GROOVE_D = 1.6                                   # глубина канавки
 @dataclass
 class TwoPartOptions:
     wall: float = 4.0                # стенка: от модели до наружной грани, мм (под бетон — от 4)
+    shape: str = "contour"           # contour — по форме модели (меньше пластика, ушки под стяжки); box — блок под резинки
     axis: str = "auto"               # шов: auto; x / y — вертикальный, поперёк оси; z — горизонтальный; vertical — x или y
     offset: Optional[float] = None   # плоскость шва вдоль её оси, мм от центра модели (для z — от низа); None — авто
     split: Optional[float] = None    # старое имя: высота горизонтального разъёма от низа модели
@@ -1251,6 +1252,121 @@ def band_length_hint(perimeter: float) -> str:
     return f"резинки длиной около {rest} мм в покое (обхват формы по канавке — {perimeter:.0f} мм)"
 
 
+EAR_R, EAR_OUT, EAR_IN, EAR_HOLE, EAR_T = 5.0, 6.0, 12.0, 2.3, 3.0   # ушки: радиус, вылет, вглубь, отверстие, толщина
+
+
+def _assembled_z(axis: str, px: float, py: float) -> Optional[float]:
+    """Высота в сборе для точки плоскости шва (координаты «шов → z»)."""
+    return -py if axis == "y" else -px if axis == "x" else None
+
+
+def _ear_spots(seam: CrossSection, axis: str, zmin: float, zmax: float, n_hint: int = 0
+               ) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Где поставить ушки по краю фланца: равномерно по периметру, не у воронки сверху и не у дна
+    (форма стоит на дне ровно). Возвращает [(точка края, наружная нормаль)]."""
+    polys = [np.asarray(p, float) for p in seam.to_polygons()]
+    if not polys:
+        return []
+    poly = max(polys, key=lambda p: abs(0.5 * np.sum(p[:, 0] * np.roll(p[:, 1], -1) - np.roll(p[:, 0], -1) * p[:, 1])))
+    area = 0.5 * np.sum(poly[:, 0] * np.roll(poly[:, 1], -1) - np.roll(poly[:, 0], -1) * poly[:, 1])
+    seg = np.roll(poly, -1, axis=0) - poly
+    L = np.linalg.norm(seg, axis=1)
+    per = float(L.sum())
+    n = n_hint or int(min(8, max(4, round(per / 70))))
+    # точки через ~2 мм по периметру
+    pts, nrm, s_at = [], [], []
+    acc = 0.0
+    for p, d, l in zip(poly, seg, L):
+        if l < 1e-9:
+            continue
+        t = d / l
+        out = np.array([t[1], -t[0]]) if area > 0 else np.array([-t[1], t[0]])   # наружу для обхода против часовой
+        k = max(1, int(l // 2))
+        for j in range(k):
+            pts.append(p + d * j / k)
+            nrm.append(out)
+            s_at.append(acc + l * j / k)
+        acc += l
+    pts, nrm, s_at = np.array(pts), np.array(nrm), np.array(s_at)
+    ok = np.ones(len(pts), bool)
+    if axis != "z":
+        zz = np.array([_assembled_z(axis, p[0], p[1]) for p in pts])
+        ok = (zz > zmin + EAR_R + 4) & (zz < zmax - EAR_R - 4)
+    if not ok.any():
+        return []
+    idx = np.nonzero(ok)[0]
+    out = []
+    for i in range(n):                       # равномерно по длине среди разрешённых мест
+        target = (i + 0.5) / n * per
+        j = idx[np.argmin(np.abs(((s_at[idx] - target + per / 2) % per) - per / 2))]
+        if all(np.linalg.norm(pts[j] - q[0]) > 2.5 * EAR_R for q in out):
+            out.append((pts[j], nrm[j]))
+    return out
+
+
+def _contour_bodies(model: Manifold, bosses: Manifold, axis: str, c: float, W: float, zmin: float, zmax: float,
+                    dz: float = 1.0) -> tuple[Manifold, Manifold, CrossSection, list[tuple[float, float]]]:
+    """Половины формы «по форме модели»: каждая — слоями от шва вглубь, контур слоя = силуэт модели
+    в слое (± стенка по глубине) плюс стенка W, плюс утолщения вокруг воронок. По шву — общий фланец
+    с ушками под стяжки. Переходы между слоями не круче 45° от стола: половина печатается стыком вверх
+    без поддержек. Возвращает (половина «+», половина «−», контур грани шва, центры ушек)."""
+    rot = _TO_Z[axis]
+    m, b = _rot(model, rot), _rot(bosses, rot)
+    bbm, bbb = m.bounding_box(), (b.bounding_box() if not b.is_empty() else m.bounding_box())
+    big = 1e4
+    nW = max(1, int(round(W / dz)))
+    layers: dict[int, list[CrossSection]] = {}
+    for s in (1, -1):
+        depth = (max(bbm[5], bbb[5]) - c) if s > 0 else (c - min(bbm[2], bbb[2]))
+        K = max(2, int(math.ceil((depth + W) / dz)) + 1)
+        fm, fb = [], []
+        for k in range(K):
+            d0, d1 = k * dz, (k + 1) * dz
+            z0, z1 = (c + d0, c + d1) if s > 0 else (c - d1, c - d0)
+            sl = box(-big, big, -big, big, z0 - 1e-3, z1 + 1e-3)
+            a, q = m ^ sl, b ^ sl
+            fm.append(a.project() if not a.is_empty() else CrossSection())
+            fb.append(q.project() if not q.is_empty() else CrossSection())
+        O = []
+        for k in range(K):
+            near = [f for f in fm[max(0, k - nW): k + nW + 1] if not f.is_empty()]
+            u = CrossSection.batch_boolean(near, OpType.Add) if near else CrossSection()
+            o_k = u.offset(W, JoinType.Round, 2.0, 24) if not u.is_empty() else CrossSection()
+            O.append((o_k + fb[k]).simplify(0.05))
+        layers[s] = O
+    seam = _outer_only((layers[1][0] + layers[-1][0]).simplify(0.05))
+    spots = _ear_spots(seam, axis, zmin, zmax)
+    # ушки — в слоях фланца; внутрь корпуса уходят на EAR_IN, чтобы их подпорка под 37° (сужение слоёв
+    # вглубь) оставалась сцеплённой с корпусом и не повисала островком там, где корпус к глубине сужается
+    ears = [CrossSection.batch_hull([CrossSection.circle(EAR_R, 32).translate(tuple(p_ + nv * EAR_OUT)),
+                                     CrossSection.circle(EAR_R, 32).translate(tuple(p_ - nv * EAR_IN))])
+            for p_, nv in spots]
+    flange = CrossSection.batch_boolean([seam] + ears, OpType.Add) if ears else seam
+    step = dz * 0.75                                    # склон ~37° — с запасом к 45°, на ступеньках слоёв тоже
+    solids = {}
+    for s in (1, -1):
+        O = _limit_45([(o + flange if k * dz < EAR_T else o) for k, o in enumerate(layers[s])], step)
+        segs = []
+        for k in range(len(O)):
+            a = O[k]
+            nxt = O[k + 1] if k + 1 < len(O) else None
+            parts = [(0.0, 1.0, a)]
+            if nxt is not None and (a - nxt).area() + (nxt - a).area() > 0.5:
+                n = max(1, int(math.ceil(dz / SUB)))
+                parts = [(0.0, 1.0 / n, a)] + [(j / n, (j + 1) / n, _morph(a, nxt, j / n, step)) for j in range(1, n)]
+            for t0, t1, cs in parts:
+                if cs.is_empty():
+                    continue
+                d0, d1 = (k + t0) * dz, (k + t1) * dz + 0.01
+                z0, z1 = (c + d0, c + d1) if s > 0 else (c - d1, c - d0)
+                segs.append(Manifold.extrude(cs, z1 - z0).translate((0, 0, z0)))
+        body = Manifold.batch_boolean(segs, OpType.Add)
+        body = body ^ (box(-big, big, -big, big, c, big) if s > 0 else box(-big, big, -big, big, -big, c))
+        solids[s] = _rot(body, _FROM_Z[axis]) ^ box(-big, big, -big, big, zmin, zmax)
+    holes = [(float(p_[0] + nv[0] * EAR_OUT), float(p_[1] + nv[1] * EAR_OUT)) for p_, nv in spots]
+    return solids[1], solids[-1], flange, holes
+
+
 def wick_holder(r_out: float, wick_d: float) -> Manifold:
     """Держатель фитиля: шайба с перекладиной поверх воронки. Фитиль продевают в ушко у края
     и сдвигают по прорези к центру — там он зажат и стоит по оси отливки."""
@@ -1293,7 +1409,8 @@ def two_part(model_tm: trimesh.Trimesh, o: TwoPartOptions | None = None) -> Mold
     top = h + max(W, min(ro, 12.0))                         # над макушкой место под воронку
     bot = -W
     bx0, bx1, by0, by1 = x0 - W, x1 + W, y0 - W, y1 + W
-    block = chamfered_box(bx0, bx1, by0, by1, bot, top, min(o.chamfer, W * 0.6))
+    contour = o.shape != "box"
+    bosses: list[Manifold] = []                             # утолщения вокруг воронок и воздушников (форма по форме)
 
     # куда лить: заданные точки или макушка — лучше на шве (канал делится между половинами, легко чистить)
     pts: list[tuple[float, float, float]] = []
@@ -1322,6 +1439,7 @@ def two_part(model_tm: trimesh.Trimesh, o: TwoPartOptions | None = None) -> Mold
         if r_top < ro - 0.5:
             warnings.append("Воронка не помещается у края формы — она сужена; сдвиньте точку заливки к центру")
         channels.append(_channel(x, y, z - 0.6, top + 0.5, rh, r_top, o.flare, axis, c))
+        bosses.append(_channel(x, y, z - 1.0, top, rh + W, r_top + W, o.flare, "z", 0.0))
     if len(pts) > 1 and any(math.hypot(a[0] - b[0], a[1] - b[1]) < 2 * ro for a, b in
                             ((pts[i], pts[j]) for i in range(len(pts)) for j in range(i + 1, len(pts)))):
         warnings.append("Воронки стоят слишком близко и сливаются — разнесите точки заливки")
@@ -1334,6 +1452,7 @@ def two_part(model_tm: trimesh.Trimesh, o: TwoPartOptions | None = None) -> Mold
         for t in traps[:4]:
             vents.append(t)
             channels.append(_channel(t[0], t[1], t[2] - 0.6, top + 0.5, vent_d / 2, vent_d / 2, 1.0, axis, c))
+            bosses.append(_channel(t[0], t[1], t[2] - 1.0, top, vent_d / 2 + W * 0.75, vent_d / 2 + W * 0.75, 1.0, "z", 0.0))
     elif traps:
         where = "«куполом» полости" if len(traps) == 1 else f"{len(traps)} «куполами» полости"
         warnings.append(f"Под {where} останется воздух: включите воздушники или поставьте туда точку заливки")
@@ -1342,20 +1461,31 @@ def two_part(model_tm: trimesh.Trimesh, o: TwoPartOptions | None = None) -> Mold
         channels.append(_channel(wx, wy, bot - 1.0, 0.6, o.wick_d / 2 + 0.3, o.wick_d / 2 + 0.3, 1.0, axis, c))
 
     chan = Manifold.batch_boolean(channels, OpType.Add)
-    cav = block - model - chan
-    pour_cm3 = (block.volume() - cav.volume()) / 1000.0
     big = 10 * (bx1 - bx0 + by1 - by0 + top - bot)
-    lim_pos = [(-big, big)] * 3
-    lim_neg = [(-big, big)] * 3
-    lim_pos[ia], lim_neg[ia] = (c, big), (-big, c)
-    half_pos = cav ^ box(*lim_pos[0], *lim_pos[1], *lim_pos[2])
-    half_neg = cav ^ box(*lim_neg[0], *lim_neg[1], *lim_neg[2])
+    bounds = (bx0, by0, bot, bx1, by1, top)
+    block_cm3 = (bx1 - bx0) * (by1 - by0) * (top - bot) / 1000.0
+    ear_holes: list[tuple[float, float]] = []
+    if contour:
+        body_pos, body_neg, seam_face, ear_holes = _contour_bodies(
+            model, Manifold.batch_boolean(bosses, OpType.Add), axis, c, W, bot, top)
+        pour_cm3 = (model.volume() + (chan ^ (body_pos + body_neg)).volume()) / 1000.0
+        half_pos = body_pos - model - chan
+        half_neg = body_neg - model - chan
+    else:
+        block = chamfered_box(bx0, bx1, by0, by1, bot, top, min(o.chamfer, W * 0.6))
+        cav = block - model - chan
+        pour_cm3 = (block.volume() - cav.volume()) / 1000.0
+        lim_pos = [(-big, big)] * 3
+        lim_neg = [(-big, big)] * 3
+        lim_pos[ia], lim_neg[ia] = (c, big), (-big, c)
+        half_pos = cav ^ box(*lim_pos[0], *lim_pos[1], *lim_pos[2])
+        half_neg = cav ^ box(*lim_neg[0], *lim_neg[1], *lim_neg[2])
+        seam_face = _plane_rect(axis, bounds, 0.0)
 
     # замки: рамка «выступ — паз» вокруг полости и/или штырьки по углам; выступ — на «+», паз — в «−»
-    bounds = (bx0, by0, bot, bx1, by1, top)
     lock_txt = []
     if lock in ("tongue", "both"):
-        clip = _plane_rect(axis, bounds, 1.0)
+        clip = seam_face.offset(-1.0, JoinType.Round, 2.0, 16)
         a_in = min(SEAM_RIDGE_GAP, max(0.6, W * 0.3))
         ring = _seam_ring(model, axis, c, a_in, SEAM_RIDGE_W, clip)
         if ring.area() > 1.0:
@@ -1373,22 +1503,28 @@ def two_part(model_tm: trimesh.Trimesh, o: TwoPartOptions | None = None) -> Mold
                 half_neg -= groove
             lock_txt.append("рамка «выступ — паз» по шву")
     if lock in ("pins", "both"):
-        rect = _plane_rect(axis, bounds, 0.0).bounds()
         keep_out = _rot(model, _TO_Z[axis]).slice(c).offset(SEAM_PIN_R + 1.2, JoinType.Round, 2.0, 16)
+        cands = [np.asarray(q, float) for poly in seam_face.offset(-(SEAM_PIN_R + 2.2), JoinType.Miter, 2.0, 8).to_polygons()
+                 for q in poly]
+        cands = [q for q in cands if (keep_out ^ CrossSection.circle(SEAM_PIN_R, 24).translate(tuple(q))).area() < 0.01
+                 and all(math.hypot(q[0] - e[0], q[1] - e[1]) > SEAM_PIN_R + EAR_HOLE + 3 for e in ear_holes)]
+        chosen: list[np.ndarray] = []
+        while cands and len(chosen) < 4:               # каждый следующий — подальше от уже выбранных
+            q = max(cands, key=lambda q: min((np.linalg.norm(q - r) for r in chosen), default=np.linalg.norm(q)))
+            if chosen and min(np.linalg.norm(q - r) for r in chosen) < 15:
+                break
+            chosen.append(q)
         n_pins = 0
-        for px in (rect[0] + SEAM_PIN_R + 2.2, rect[2] - SEAM_PIN_R - 2.2):
-            for py in (rect[1] + SEAM_PIN_R + 2.2, rect[3] - SEAM_PIN_R - 2.2):
-                if (keep_out ^ CrossSection.circle(SEAM_PIN_R, 24).translate((px, py))).area() > 0.01:
-                    continue
-                pin2d = CrossSection.circle(SEAM_PIN_R, 32).translate((px, py))
-                hole2d = CrossSection.circle(SEAM_PIN_R + o.clearance, 32).translate((px, py))
-                if axis == "z":
-                    half_neg += _plane_slab(pin2d, axis, c - 0.4, c + SEAM_PIN_H)
-                    half_pos -= _plane_slab(hole2d, axis, c - 0.01, c + SEAM_PIN_H + o.clearance)
-                else:
-                    half_pos += _plane_slab(pin2d, axis, c - SEAM_PIN_H, c + 0.4)
-                    half_neg -= _plane_slab(hole2d, axis, c - SEAM_PIN_H - o.clearance, c + 0.01)
-                n_pins += 1
+        for px, py in chosen:
+            pin2d = CrossSection.circle(SEAM_PIN_R, 32).translate((px, py))
+            hole2d = CrossSection.circle(SEAM_PIN_R + o.clearance, 32).translate((px, py))
+            if axis == "z":
+                half_neg += _plane_slab(pin2d, axis, c - 0.4, c + SEAM_PIN_H)
+                half_pos -= _plane_slab(hole2d, axis, c - 0.01, c + SEAM_PIN_H + o.clearance)
+            else:
+                half_pos += _plane_slab(pin2d, axis, c - SEAM_PIN_H, c + 0.4)
+                half_neg -= _plane_slab(hole2d, axis, c - SEAM_PIN_H - o.clearance, c + 0.01)
+            n_pins += 1
         if n_pins:
             lock_txt.append(f"{n_pins} штырька" if n_pins < 5 else f"{n_pins} штырьков")
 
@@ -1396,7 +1532,7 @@ def two_part(model_tm: trimesh.Trimesh, o: TwoPartOptions | None = None) -> Mold
     grooves_z: list[float] = []
     band_hint = ""
     gd = min(GROOVE_D, W * 0.4)
-    if o.bands:
+    if o.bands and not contour:
         Hm = top - bot
         if axis == "z":
             span = bx1 - bx0
@@ -1414,8 +1550,12 @@ def two_part(model_tm: trimesh.Trimesh, o: TwoPartOptions | None = None) -> Mold
                 half_neg -= g
             per = 2 * ((bx1 - bx0 - 2 * gd) + (by1 - by0 - 2 * gd))
         band_hint = band_length_hint(per)
+    for ex, ey in ear_holes:                        # ушки: сквозные отверстия под стяжку или болт M4
+        hole = _plane_slab(CrossSection.circle(EAR_HOLE, 32).translate((ex, ey)), axis, c - 60, c + 60)
+        half_pos -= hole
+        half_neg -= hole
     # выемки для разъёма: по шву на двух боковых гранях, между канавками
-    if o.pry:
+    if o.pry and not contour:
         dep = min(2.5, W * 0.6)
         side_ax = 0 if axis in ("y", "z") else 1
         zn = c
@@ -1477,7 +1617,9 @@ def two_part(model_tm: trimesh.Trimesh, o: TwoPartOptions | None = None) -> Mold
         "отливка повторит каждый слой",
         "Обработайте полость разделителем (вазелин, воск, спрей-разделитель)" +
         ("" if o.material != "wax" else "; для свечи — силиконовый спрей или мыльный раствор"),
-        "Сложите половины по замку и наденьте резинки в канавки снаружи" if o.bands
+        (f"Сложите половины по замку и стяните через ушки ({len(ear_holes)} шт.) стяжками-хомутами или болтами M4"
+         if ear_holes else "Сложите половины по замку и стяните резинками или струбцинами") if contour
+        else "Сложите половины по замку и наденьте резинки в канавки снаружи" if o.bands
         else "Сложите половины по замку и стяните резинками или струбцинами",
     ]
     if o.wick:
@@ -1485,8 +1627,14 @@ def two_part(model_tm: trimesh.Trimesh, o: TwoPartOptions | None = None) -> Mold
                      "сдвиньте его по прорези к центру — он встанет натянутым по оси")
     steps.append("Поставьте форму воронкой вверх и лейте тонкой струёй до края воронки" +
                  (f"; воздушники ({len(vents)} шт.) должны заполниться" if vents else ""))
-    steps.append("Когда застынет: снимите резинки, разведите половины за выемки по бокам и срежьте литник")
+    steps.append("Когда застынет: " + ("снимите стяжки, разведите половины за ушки" if contour
+                                         else "снимите резинки, разведите половины за выемки по бокам") +
+                 " и срежьте литник")
     info = {
+        "shape": "contour" if contour else "box",
+        "plastic_cm3": round((half_pos.volume() + half_neg.volume()) / 1000.0, 1),
+        "block_plastic_cm3": round(block_cm3 - pour_cm3, 1),
+        "ears": len(ear_holes),
         "split_mm": round(c, 1),
         "split_auto": o.offset is None and o.split is None,
         "split_axis": axis,

@@ -707,13 +707,13 @@ function uploadFiles(files) {
 // Страница «Формы»: выбор, что отливаем; 3D — отливка и форма на своих местах, шов, воронки;
 // параметры по группам, пересборка на лету; в каталог — по кнопке, детали STL — архивом.
 const MOLD_KINDS = [
-  ['two_part', '🫖', 'Пластиковая форма — сразу отливка',
-    'Печатаете две половины и льёте прямо в них воск, мыло, гипс, бетон или смолу. Замки, шов, воронка и воздушники уже на месте.'],
   ['silicone_box', '🧱', 'Опалубка под силикон',
     'Печатаете стенки вокруг модели и заливаете силикон: получается мягкая многоразовая форма для сложных моделей с зацепами.'],
+  ['two_part', '🫖', 'Пластиковая форма — сразу отливка',
+    'Печатаете две половины по форме модели и льёте прямо в них воск, мыло, гипс, бетон или смолу. Замки, шов, воронка и воздушники уже на месте.'],
 ];
 const MOLD_DEFAULTS = {
-  two_part: { material: 'wax', axis: 'auto', offset: null, lock: 'tongue', pry: true, wall: 4, bands: true, chamfer: 1,
+  two_part: { material: 'wax', shape: 'contour', axis: 'auto', offset: null, lock: 'tongue', pry: true, wall: 4, bands: true, chamfer: 1,
     funnel_d: 18, sprue_d: 6, flare: 2, vent_d: 2.5, wick: false, wick_d: 2, clearance: 0.3, shrinkage: null, sprue_points: null },
   silicone_box: { shape: 'contour', gap: 7, over: null, wall: 2.4, fastening: 'printed', with_base: false },
 };
@@ -722,7 +722,7 @@ function moldState() {
   if (!S.mold) {
     let saved = {};
     try { saved = JSON.parse(localStorageGet('mold_opts') || '{}'); } catch { saved = {}; }
-    S.mold = { id: localStorageGet('mold_id') || '', kind: localStorageGet('mold_kind') || 'two_part', rotate: [0, 0, 0],
+    S.mold = { id: localStorageGet('mold_id') || '', kind: localStorageGet('mold_kind') || 'silicone_box', rotate: [0, 0, 0],
       opts: { two_part: { ...MOLD_DEFAULTS.two_part, ...(saved.two_part || {}), offset: null, sprue_points: null },
         silicone_box: { ...MOLD_DEFAULTS.silicone_box, ...(saved.silicone_box || {}) } },
       viewer: null, preview: null, explode: false, pick: false, seq: 0, timer: null };
@@ -766,11 +766,13 @@ function moldParamsHtml(kind, mats) {
       <label class="field mo-span" title="Двигайте плоскость шва, чтобы он не прошёл по лицу модели">Положение шва, мм
         <span class="row"><input type="range" data-mo="offset" step="0.5" style="flex:1"><span class="small" id="mo-offset-val">авто</span>
         <button class="btn small" id="mo-offset-auto" title="Вернуть автоматический выбор">авто</button></span></label>
-    </div><div class="checks">${chk('pry', 'выемки для разъёма', 'Лунки на шве по бокам — за них форму разжимают')}</div></div>
+    </div><div class="checks ${o.shape === 'box' ? '' : 'hidden'}">${chk('pry', 'выемки для разъёма', 'Лунки на шве по бокам — за них форму разжимают')}</div></div>
     <div class="mgroup"><h4>Корпус</h4><div class="form form-2">
+      ${sel('shape', 'Форма корпуса', [['contour', 'по форме модели'], ['box', 'блок']],
+    'По форме — оболочка вокруг модели со стенкой одной толщины: пластика в 2–3 раза меньше, стягивается стяжками через ушки. Блок — проще, стягивается резинками')}
       ${num('wall', 'Стенка, мм', 0.5, 1.5, 10, '2,5–4 мм хватает почти всегда; под бетон — от 4 мм')}
-      ${num('chamfer', 'Фаска по краям, мм', 0.5, 0, 3)}
-    </div><div class="checks">${chk('bands', 'канавки под резинки', 'Резинки стягивают половины, пока материал застывает')}</div></div>
+      <span class="${o.shape === 'box' ? '' : 'hidden'}">${num('chamfer', 'Фаска по краям, мм', 0.5, 0, 3)}</span>
+    </div><div class="checks ${o.shape === 'box' ? '' : 'hidden'}">${chk('bands', 'канавки под резинки', 'Резинки стягивают половины, пока материал застывает')}</div></div>
     <div class="mgroup"><h4>Воронка и воздух</h4><div class="form form-2">
       ${num('funnel_d', 'Ширина воронки, мм', 1, 6, 40, 'Сюда льёте: шире — легче попасть струёй, но в воронке застывает больше')}
       ${num('sprue_d', 'Отверстие в полость, мм', 0.5, 3, 20, 'Меньше — аккуратнее след на отливке, больше — свободнее идёт густой материал')}
@@ -867,6 +869,7 @@ async function renderMold() {
       else o[k] = el.value;
       if (k === 'axis') o.offset = null;
       saveMoldOpts();
+      if (k === 'shape') { renderMold(); return; }
       rebuildMold(true);
     };
     el.addEventListener(el.type === 'range' ? 'input' : 'change', read);
@@ -951,6 +954,9 @@ function moldResultHtml(r, kind) {
     list = `
       <li>Шов: <b>${esc(i.split_desc)}</b>${i.split_auto ? ' (выбран автоматически)' : ''}${i.undercut_cm2 >= 0.5 ? `, зацепы ${fmtNum(i.undercut_cm2, 1)} см²` : ', зацепов нет'}</li>
       <li>Замки: ${esc(i.lock)}; стенка ${fmtNum(i.wall_mm, 1)} мм</li>
+      <li>Корпус ${i.shape === 'contour' ? '<b>по форме модели</b>' : 'блоком'}: пластика ≈ ${fmtNum(i.plastic_cm3, 0)} см³${i.shape === 'contour'
+    ? ` — блоку понадобилось бы ${fmtNum(i.block_plastic_cm3, 0)} см³ (в ${fmtNum(i.block_plastic_cm3 / Math.max(i.plastic_cm3, 1), 1)} раза больше)` : ''}</li>
+      ${i.ears ? `<li>Стяжка: ${i.ears} ${i.ears < 5 ? 'ушка' : 'ушек'} с отверстиями Ø4,6 — стяжки-хомуты или болты M4</li>` : ''}
       <li>Отливка: ${fmtNum(i.cast_cm3, 1)} см³ ≈ ${fmtNum(i.cast_g, 0)} г; с запасом на воронку — ${fmtNum(i.cast_g_with_reserve, 0)} г${i.shrinkage_pct ? `; полость больше на усадку ${fmtNum(i.shrinkage_pct, 1)} %` : ''}</li>
       <li>Воронок: ${i.sprues.length}, воздушников: ${i.vents}</li>
       ${i.bands ? `<li>Стяжка: ${esc(i.bands)}</li>` : ''}
