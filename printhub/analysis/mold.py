@@ -21,7 +21,16 @@ from xml.sax.saxutils import quoteattr
 
 import numpy as np
 import trimesh
-from manifold3d import CrossSection, FillRule, JoinType, Manifold, Mesh, OpType
+from manifold3d import CrossSection, JoinType, Manifold, Mesh, OpType
+
+try:                                        # manifold3d < 4; в 4.x правило заливки убрали (всегда Positive)
+    from manifold3d import FillRule
+except ImportError:
+    FillRule = None
+try:                                        # manifold3d 4.x бросает её на незамкнутой сетке; 3.x — пустое тело
+    from manifold3d import ManifoldError
+except ImportError:
+    ManifoldError = ()                      # except () не ловит ничего
 
 # плотность заливочных материалов, г/см³ (для подсказки, сколько покупать)
 CAST_MATERIALS = {
@@ -40,7 +49,10 @@ def to_manifold(m: trimesh.Trimesh) -> Manifold:
     mesh = Mesh(vert_properties=np.asarray(m.vertices, dtype=np.float32),
                 tri_verts=np.asarray(m.faces, dtype=np.uint32))
     mesh.merge()
-    man = Manifold(mesh)
+    try:
+        man = Manifold(mesh)
+    except ManifoldError:
+        man = Manifold()
     comps = man.decompose()
     if len(comps) > 1:                      # несколько тел (башня, подиум, рёбра…) — сливаем в одно
         man = Manifold.batch_boolean(comps, OpType.Add)
@@ -643,7 +655,10 @@ def _outer_only(cs: CrossSection) -> CrossSection:
         x, y = p[:, 0], p[:, 1]
         if 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))) > 0:
             outer.append(p)
-    return CrossSection(outer, FillRule.NonZero) if outer else cs
+    if not outer:
+        return cs
+    # все контуры против часовой — NonZero (3.x) и Positive (4.x) заливают одинаково
+    return CrossSection(outer, FillRule.NonZero) if FillRule is not None else CrossSection(outer)
 
 
 def _bands(model: Manifold, h: float, H: float, dz: float, gap: float) -> tuple[list[float], list[CrossSection]]:

@@ -394,9 +394,12 @@ def union_bodies(mesh: trimesh.Trimesh) -> Optional[trimesh.Trimesh]:
     for p in parts:
         if not p.is_watertight:
             return None
-        mm = manifold3d.Manifold(manifold3d.Mesh(
-            vert_properties=np.asarray(p.vertices, dtype=np.float32),
-            tri_verts=np.asarray(p.faces, dtype=np.uint32)))
+        try:
+            mm = manifold3d.Manifold(manifold3d.Mesh(
+                vert_properties=np.asarray(p.vertices, dtype=np.float32),
+                tri_verts=np.asarray(p.faces, dtype=np.uint32)))
+        except getattr(manifold3d, "ManifoldError", ()):   # 4.x бросает вместо status()
+            return None
         if mm.status() != manifold3d.Error.NoError:
             return None
         mans.append(mm)

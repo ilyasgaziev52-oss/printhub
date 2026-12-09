@@ -10,5 +10,6 @@ scipy>=1.11
 networkx>=3.0
 lxml>=5.0
 trimesh>=4.4
-manifold3d>=2.4
+# 4.x убрал FillRule и бросает ManifoldError на незамкнутой сетке; проверено на 3.5.5
+manifold3d>=2.4,<4
 pymeshfix>=0.17
