@@ -13,7 +13,7 @@
 (без поднутрений, гипсовый лист не отломится).
 
 Запуск: python models/apple_box.py [папка]   (по умолчанию dist/apple)
-Пишет STL корпуса, крышки (поясок на столе), сборки и 3MF с обеими деталями.
+Пишет корпус и крышку (поясок на столе) — каждую деталь отдельным STL и 3MF.
 """
 from __future__ import annotations
 
@@ -273,17 +273,13 @@ def main(out_dir: str) -> None:
     print(f"В сборе: {asm.extents.round(1)} мм, гипс {vol:.1f} см³ ≈ {vol * PLASTER:.0f} г "
           f"(при {PLASTER} г/см³; изделие — {WEIGHT:.0f} г)")
 
-    t_c.export(out / "Яблоко_корпус.stl")
     lid_flat = t_l.copy()
     lid_flat.apply_translation((0, 0, -lid_flat.bounds[0][2]))         # поясок на столе
-    lid_flat.export(out / "Яблоко_крышка.stl")
-    closed = to_trimesh(corpus + lid)
-    closed.export(out / "Яблоко_в_сборе.stl")
-    write_3mf(out / "Яблоко_шкатулка.3mf", [
-        ("Яблоко - корпус", [("Корпус", t_c)], (75.0, 128.0)),
-        ("Яблоко - крышка", [("Крышка", lid_flat)], (180.0, 128.0)),
-    ], "Яблоко-шкатулка")
-
+    # каждая деталь — своим файлом: корпус отдельно, крышка (с хвостиком и листиком) отдельно
+    for name, t in (("корпус", t_c), ("крышка", lid_flat)):
+        t.export(out / f"Яблоко_{name}.stl")
+        write_3mf(out / f"Яблоко_{name}.3mf", [(f"Яблоко - {name}", [(name.capitalize(), t)], (128.0, 128.0))],
+                  f"Яблоко - {name}")
 
 if __name__ == "__main__":
     main(sys.argv[1] if len(sys.argv) > 1 else "dist/apple")
