@@ -367,8 +367,22 @@ async function showPrinterFiles(id) {
   m.el.innerHTML = `<div class="table-wrap"><table><thead><tr><th>Файл</th><th class="num">Размер</th><th>Дата</th><th></th></tr></thead><tbody>
     ${files.map((f, i) => `<tr><td style="overflow-wrap:anywhere">${esc(f.path)}</td><td class="num">${fmtSize(f.size)}</td><td>${fmtDate(f.modified)}</td>
       <td style="white-space:nowrap"><button class="btn small primary" data-print="${i}">▶ Печать</button>
+      ${p.capabilities.download ? `<a class="btn small" title="Скачать на компьютер" download="${esc(f.name)}"
+        href="/api/printers/${id}/files/download?path=${encodeURIComponent(f.path)}">⬇</a>
+        <button class="btn small" data-imp="${i}" title="Скопировать с принтера в каталог PrintHub">📥 В каталог</button>` : ''}
       ${p.capabilities.delete ? `<button class="btn small danger" data-del="${i}">🗑</button>` : ''}</td></tr>`).join('')}
-    </tbody></table></div>`;
+    </tbody></table></div>
+    ${p.capabilities.download ? '<p class="muted small" style="margin:8px 0 0">⬇ — скачать файл на компьютер, «В каталог» — забрать в «Модели»: оттуда его можно открыть, напечатать на другом принтере или скачать позже.</p>' : ''}`;
+  m.el.querySelectorAll('[data-imp]').forEach((b) => {
+    b.onclick = async () => {
+      const f = files[+b.dataset.imp];
+      b.disabled = true; b.textContent = '⏳ Копирую…';
+      const it = await guard(() => api(`/printers/${id}/files/import?path=${encodeURIComponent(f.path)}`, { method: 'POST' }),
+        `«${f.name}» — в каталоге`);
+      b.textContent = it ? '✓ В каталоге' : '📥 В каталог';
+      b.disabled = !!it;
+    };
+  });
   m.el.querySelectorAll('[data-print]').forEach((b) => {
     b.onclick = async () => {
       const f = files[+b.dataset.print];
@@ -545,6 +559,7 @@ function editPrinter(cfg, needs = []) {
       $('#test-res', f).innerHTML = r.ok ? `<span style="color:var(--ok)">✓ Связь есть</span> ${esc(r.model || r.version || r.state || '')}${r.warning ? `<br><span style="color:var(--warn)">⚠ ${esc(r.warning)}</span>` : ''}` : `<span style="color:var(--err)">✗ ${esc(r.error)}</span>`;
       if (r.ok && r.serial && !f.querySelector('[name=serial]').value) f.querySelector('[name=serial]').value = r.serial;
       if (r.ok && r.model && !f.querySelector('[name=model]').value) f.querySelector('[name=model]').value = r.model;
+      if (r.ok && r.moved_to) f.querySelector('[name=host]').value = r.moved_to;
     }
     else $('#test-res', f).textContent = '';
   };
@@ -553,7 +568,15 @@ function editPrinter(cfg, needs = []) {
     const r = await guard(() => api('/printers/diagnose', { method: 'POST', json: val() }));
     if (!r) { d.close(); return; }
     d.el.innerHTML = `<ul class="issues">${r.steps.map((s) => `<li class="${s.ok ? 'ok' : 'error'}">${s.ok ? '✓' : '✗'} <b>${esc(s.step)}</b>: ${esc(s.detail)}</li>`).join('')}</ul>
+      ${r.suggest_host ? `<p><button class="btn primary" id="diag-host">Подставить адрес ${esc(r.suggest_host)}</button></p>` : ''}
       <p class="small muted" style="margin-top:10px">${r.ok ? 'Всё в порядке.' : 'Пришлите скриншот этого окна, если не получается исправить самостоятельно.'}</p>`;
+    if (r.suggest_host) {
+      $('#diag-host', d.el).onclick = () => {
+        f.querySelector('[name=host]').value = r.suggest_host;
+        d.close();
+        $('#test-res', f).innerHTML = `<span style="color:var(--ok)">Адрес ${esc(r.suggest_host)} подставлен — нажмите «Сохранить»</span>`;
+      };
+    }
   };
   $('#save', f).onclick = async () => {
     const body = val();

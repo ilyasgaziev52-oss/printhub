@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import ftplib
+import ipaddress
 import os
 import re
 import socket
@@ -19,7 +20,7 @@ from typing import Any, AsyncIterator, Optional
 
 from ..models import (Capabilities, DiscoveredPrinter, FileEntry, MaterialSlot, PrinterState,
                       Temperature)
-from .base import DriverError, NotSupported, PrinterDriver, ProgressCallback, ffmpeg_jpeg_frames
+from .base import DriverError, NotSupported, PrinterDriver, ProgressCallback, ffmpeg_jpeg_frames, tcp_check
 from .mqtt_util import MqttBridge
 
 # DevModel (SSDP) → модель
@@ -62,6 +63,10 @@ MQTT_UNAVAILABLE_HELP = ("Принтер отклонил подключение
                          "компьютерах, отключите Home Assistant и т.п., затем перезагрузите принтер; "
                          "2) принтер в облачном режиме — включите на экране «LAN Only» и «Режим разработчика» "
                          "(Настройки → WLAN), после этого код доступа изменится — впишите новый.")
+
+
+ACCESS_CODE_HELP = ("Не введён код доступа. Он на экране принтера: Настройки → WLAN (сеть) → «Access Code», "
+                    "8 символов. Если включали «LAN Only», код мог измениться — впишите тот, что сейчас на экране.")
 
 
 def model_from(code: str = "", serial: str = "") -> str:
@@ -192,6 +197,20 @@ class _ImplicitFTP(ftplib.FTP_TLS):
         self.sock.settimeout(90)
         return self.voidresp()
 
+    def retr_no_unwrap(self, cmd: str, callback: Any, blocksize: int = 65536) -> str:
+        """RETR без unwrap() в конце: на Bambu закрытие TLS канала данных зависает, как и при STOR."""
+        self.voidcmd("TYPE I")
+        with self.transfercmd(cmd) as conn:
+            conn.settimeout(60)
+            while True:
+                buf = conn.recv(blocksize)
+                if not buf:
+                    break
+                callback(buf)
+            conn.close()
+        self.sock.settimeout(90)
+        return self.voidresp()
+
 
 _LIST_RE = re.compile(r"^([\-dl])[rwx\-]{9}\s+\d+\s+\S+\s+\S+\s+(\d+)\s+(\w{3})\s+(\d{1,2})\s+([\d:]{4,5})\s+(.+)$")
 
@@ -230,6 +249,8 @@ class BambuDriver(PrinterDriver):
     def __init__(self, *a: Any, **kw: Any):
         super().__init__(*a, **kw)
         self.mqtt: Optional[MqttBridge] = None
+        self._last_relocate = -1e9
+        self.suggest_host = ""          # диагностика нашла принтер по другому адресу
         self.report: dict[str, Any] = {}
         self.seq = 20000
         self.model = self.cfg.model.replace("Bambu Lab ", "") if self.cfg.model else ""
@@ -256,6 +277,8 @@ class BambuDriver(PrinterDriver):
             self.model = model_from(serial=self.serial)
 
     async def _connect(self) -> MqttBridge:
+        if not (self.cfg.access_code or "").strip():
+            raise DriverError(ACCESS_CODE_HELP)       # без кода принтер отвечает непонятным «Server unavailable»
         await self._ensure_serial()
         m = MqttBridge(self.cfg.host, self.port, username="bblp", password=self.cfg.access_code,
                        client_id=f"printhub-{os.getpid()}-{int(time.time()) % 100000}", ssl_context=_tls_ctx())
@@ -278,7 +301,13 @@ class BambuDriver(PrinterDriver):
         self.mqtt.publish(f"device/{self.serial}/request", body, qos)
 
     async def run(self) -> None:
-        self.mqtt = await self._connect()
+        try:
+            self.mqtt = await self._connect()
+        except (OSError, asyncio.TimeoutError) as e:
+            new = await self._relocate()
+            if not new:
+                raise DriverError(net_error_text(self.cfg.host, e)) from e
+            self.mqtt = await self._connect()
         try:
             self._publish("info", {"command": "get_version"})
             self._publish("pushing", {"command": "pushall", "version": 1, "push_target": 1})
@@ -307,6 +336,26 @@ class BambuDriver(PrinterDriver):
                     self.log.info("system: %s", msg["system"])
         finally:
             await self.close()
+
+    async def _relocate(self, force: bool = False) -> str:
+        """Принтер не отвечает по старому адресу — роутер мог выдать ему другой IP. Ищем по серийному номеру
+        (широковещательный ответ принтера, затем перебор соседних адресов). Нашли — меняем адрес в настройках.
+        Не чаще раза в 2 минуты. Возвращает новый адрес или ''."""
+        sn = (self.cfg.serial or "").upper()
+        if not sn or (not force and time.monotonic() - self._last_relocate < 120):
+            return ""
+        self._last_relocate = time.monotonic()
+        new = await find_by_serial(sn, self.cfg.host)
+        if not new or new == self.cfg.host:
+            return ""
+        old, self.cfg.host = self.cfg.host, new
+        msg = f"У принтера «{self.cfg.name or 'Bambu Lab'}» сменился IP: {old} → {new}. Адрес обновлён."
+        self.log.warning(msg)
+        if self.on_config_changed:
+            r = self.on_config_changed(self.cfg, msg)
+            if asyncio.iscoroutine(r):
+                await r
+        return new
 
     async def close(self) -> None:
         if self.mqtt:
@@ -455,7 +504,8 @@ class BambuDriver(PrinterDriver):
         control = self.dev_mode is not False
         cam = self.model in CAMERA_RTSP or self.model in CAMERA_6000
         return Capabilities(upload=True, start=control, pause=control, resume=control, stop=control,
-                            files=True, delete=True, camera=cam, light=True, gcode=control, speed=control)
+                            files=True, delete=True, download=True, camera=cam, light=True, gcode=control,
+                            speed=control)
 
     def _require_control(self) -> None:
         if self.dev_mode is False:
@@ -644,6 +694,40 @@ class BambuDriver(PrinterDriver):
         async with self._ftp_lock:
             await asyncio.to_thread(work)
 
+    async def download_file(self, remote_path: str, dest: str,
+                            progress: Optional[ProgressCallback] = None) -> None:
+        def work() -> None:
+            ftp = self._ftp_connect()
+            try:
+                try:
+                    total = ftp.size(remote_path) or 0
+                except ftplib.all_errors:
+                    total = 0
+                got = [0]
+                with open(dest, "wb") as fh:
+                    def cb(buf: bytes) -> None:
+                        fh.write(buf)
+                        got[0] += len(buf)
+                        if progress:
+                            progress(got[0], total or got[0])
+                    try:
+                        ftp.retr_no_unwrap(f"RETR {remote_path}", cb)
+                    except ftplib.error_perm as e:
+                        raise DriverError(f"Файла нет на карте принтера: {e}") from e
+                    except ftplib.error_temp as e:
+                        if not (total and got[0] == total):     # 426 после полной передачи — не ошибка
+                            raise DriverError(f"FTP: {e}") from e
+                if total and got[0] != total:
+                    raise DriverError(f"Файл скачался не целиком: {got[0]} из {total} байт")
+            finally:
+                try:
+                    ftp.quit()
+                except ftplib.all_errors:
+                    ftp.close()
+
+        async with self._ftp_lock:
+            await asyncio.to_thread(work)
+
     # ------------------------------------------------------------------ камера
     async def camera_frames(self) -> AsyncIterator[bytes]:
         if self.model in CAMERA_6000:
@@ -684,7 +768,6 @@ class BambuDriver(PrinterDriver):
 
     # ------------------------------------------------------------------ проверка/поиск
     async def diagnose(self) -> list[dict[str, Any]]:
-        from .base import tcp_open
         host = self.cfg.host
         steps: list[dict[str, Any]] = []
 
@@ -692,17 +775,42 @@ class BambuDriver(PrinterDriver):
             steps.append({"step": step, "ok": ok, "detail": detail})
 
         ports = {8883: "MQTT (статус и управление)", 990: "FTP (файлы)", 6000: "камера P1/A1", 322: "камера X1/P2S/H2"}
-        opened = {}
-        for port, what in ports.items():
-            opened[port] = await tcp_open(host, port)
-        add(f"Принтер {host} в сети", any(opened.values()),
-            "отвечает" if any(opened.values()) else "не отвечает ни на один порт: принтер выключен, другой IP "
-            "или компьютер в другой сети (гостевой Wi-Fi, другой роутер)")
+        res = {port: await tcp_check(host, port) for port in ports}
+        opened = {port: r == "open" for port, r in res.items()}
+        if any(opened.values()):
+            add(f"Принтер {host} в сети", True, "отвечает")
+        elif "refused" in res.values():
+            add(f"Принтер {host} в сети", False, "по этому адресу отвечает другое устройство, а не принтер: "
+                "скорее всего, роутер выдал принтеру новый IP")
+        else:
+            add(f"Принтер {host} в сети", False, "никто не отвечает: принтер выключен, другой IP или компьютер "
+                "в другой сети (гостевой Wi-Fi, другой роутер, VPN)")
         for port, what in ports.items():
             if port in (6000, 322) and not opened[port]:
                 continue
             add(f"Порт {port} — {what}", opened[port], "открыт" if opened[port] else "закрыт")
         if not opened[8883]:
+            sn = (self.cfg.serial or "").upper()
+            if sn:
+                new = await find_by_serial(sn, host)
+                if new and new != host:
+                    self.suggest_host = new
+                    add("Поиск принтера по серийному номеру", True,
+                        f"найден по адресу {new} — нажмите «Подставить адрес», затем «Сохранить»")
+                else:
+                    add("Поиск принтера по серийному номеру", False,
+                        f"{sn} в этой сети не найден. Включите принтер и посмотрите IP на его экране: "
+                        "Настройки → WLAN (значок Wi-Fi)")
+            else:
+                found = await BambuDriver.discover(5.0)
+                if len(found) == 1:
+                    self.suggest_host = found[0].host
+                    add("Поиск принтеров Bambu в сети", True,
+                        f"найден {found[0].name} по адресу {found[0].host} — нажмите «Подставить адрес»")
+                else:
+                    add("Поиск принтеров Bambu в сети", bool(found),
+                        ", ".join(f"{d.name} — {d.host}" for d in found) if found else
+                        "не найдено. Посмотрите IP на экране принтера: Настройки → WLAN")
             return steps
         sn = await fetch_serial_from_cert(host)
         add("Серийный номер из сертификата", bool(sn), sn or "не удалось прочитать")
@@ -730,7 +838,14 @@ class BambuDriver(PrinterDriver):
         return steps
 
     async def test_connection(self) -> dict[str, Any]:
-        self.mqtt = await self._connect()
+        moved = ""
+        try:
+            self.mqtt = await self._connect()
+        except (OSError, asyncio.TimeoutError) as e:
+            moved = await self._relocate(force=True)
+            if not moved:
+                return {"ok": False, "error": net_error_text(self.cfg.host, e)}
+            self.mqtt = await self._connect()
         try:
             self._publish("info", {"command": "get_version"})
             self._publish("pushing", {"command": "pushall", "version": 1, "push_target": 1})
@@ -758,6 +873,9 @@ class BambuDriver(PrinterDriver):
             res = {"ok": True, "serial": self.serial, "model": f"Bambu Lab {self.model}".strip(),
                    "firmware": self.status.firmware, "developer_mode": self.dev_mode}
             warnings = []
+            if moved:
+                res["moved_to"] = moved
+                warnings.append(f"Принтер найден по новому адресу {moved} — адрес подставлен, нажмите «Сохранить».")
             if self.dev_mode is False:
                 warnings.append(DEV_MODE_HELP)
             ftp_problem = await asyncio.to_thread(self.check_ftp)
@@ -854,6 +972,44 @@ def parse_ssdp(data: bytes, src_ip: str) -> Optional[DiscoveredPrinter]:
                              model=f"Bambu Lab {model}".strip(), serial=serial,
                              firmware=h.get("devversion.bambu.com", ""), port=8883, needs=["access_code"],
                              notes=notes, extra={"connect": connect, "bind": h.get("devbind.bambu.com", "")})
+
+
+def net_error_text(host: str, e: BaseException) -> str:
+    """Понятный текст вместо «[WinError 10061] … отверг запрос» / «timed out»."""
+    if isinstance(e, ConnectionRefusedError):
+        return (f"По адресу {host} отвечает другое устройство, а не принтер (порт 8883 закрыт) — похоже, у принтера "
+                "сменился IP. Посмотрите адрес на экране принтера (Настройки → WLAN) или нажмите «Диагностика»: "
+                "PrintHub поищет принтер по серийному номеру.")
+    return (f"Принтер не отвечает по адресу {host}: выключен, другой IP или компьютер в другой сети. "
+            "Нажмите «Диагностика» — PrintHub поищет принтер в сети.")
+
+
+async def find_by_serial(serial: str, near_host: str = "", timeout: float = 5.0) -> str:
+    """Адрес принтера Bambu с этим серийным номером: сначала его широковещательный ответ (SSDP),
+    потом перебор адресов /24 рядом с прежним (порт 8883, серийный номер — из сертификата). '' — не нашли."""
+    serial = serial.upper()
+    try:
+        for d in await BambuDriver.discover(timeout):
+            if (d.serial or "").upper() == serial:
+                return d.host
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        net = ipaddress.ip_network(f"{near_host}/24", strict=False)
+    except ValueError:
+        return ""
+    sem = asyncio.Semaphore(128)
+    found: list[str] = []
+
+    async def check(h: str) -> None:
+        async with sem:
+            if await tcp_check(h, 8883, 0.8) != "open":
+                return
+        if (await fetch_serial_from_cert(h, 3)).upper() == serial:
+            found.append(h)
+
+    await asyncio.gather(*(check(str(h)) for h in net.hosts() if str(h) != near_host))
+    return found[0] if found else ""
 
 
 async def fetch_serial_from_cert(host: str, timeout: float = 5.0) -> str:

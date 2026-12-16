@@ -12,7 +12,7 @@ from urllib.parse import quote
 import httpx
 
 from ..models import Capabilities, DiscoveredPrinter, FileEntry, PrinterState, Temperature
-from .base import DriverError, PrinterDriver, ProgressCallback, mjpeg_frames_from_http
+from .base import DriverError, PrinterDriver, ProgressCallback, _http_download, mjpeg_frames_from_http
 
 
 class OctoPrintDriver(PrinterDriver):
@@ -93,7 +93,7 @@ class OctoPrintDriver(PrinterDriver):
 
     def capabilities(self) -> Capabilities:
         return Capabilities(upload=True, start=True, pause=True, resume=True, stop=True, files=True,
-                            delete=True, camera=True, gcode=True, speed=True)
+                            delete=True, download=True, camera=True, gcode=True, speed=True)
 
     async def list_files(self) -> list[FileEntry]:
         res = await self._req("GET", "/api/files/local", params={"recursive": "true"})
@@ -123,6 +123,10 @@ class OctoPrintDriver(PrinterDriver):
 
     async def delete_file(self, remote_path: str) -> None:
         await self._req("DELETE", f"/api/files/local/{quote(remote_path)}")
+
+    async def download_file(self, remote_path: str, dest: str,
+                            progress: Optional[ProgressCallback] = None) -> None:
+        await _http_download(f"{self.base}/downloads/files/local/{quote(remote_path)}", self._h(), dest, progress)
 
     async def start_print(self, remote_path: str, options: Optional[dict[str, Any]] = None) -> None:
         await self._req("POST", f"/api/files/local/{quote(remote_path)}", json={"command": "select", "print": True})

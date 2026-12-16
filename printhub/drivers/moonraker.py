@@ -15,7 +15,7 @@ import httpx
 import websockets
 
 from ..models import Capabilities, DiscoveredPrinter, FileEntry, PrinterState, Temperature
-from .base import DriverError, PrinterDriver, ProgressCallback, mjpeg_frames_from_http
+from .base import DriverError, PrinterDriver, ProgressCallback, _http_download, mjpeg_frames_from_http
 
 STATE_MAP = {
     "standby": PrinterState.IDLE,
@@ -211,7 +211,7 @@ class MoonrakerDriver(PrinterDriver):
     # ------------------------------------------------------------------ операции
     def capabilities(self) -> Capabilities:
         return Capabilities(upload=True, start=True, pause=True, resume=True, stop=True, files=True,
-                            delete=True, camera=self._has_cam, light="output_pin caselight" in self._objects,
+                            delete=True, download=True, camera=self._has_cam, light="output_pin caselight" in self._objects,
                             gcode=True, speed=True)
 
     async def list_files(self) -> list[FileEntry]:
@@ -238,6 +238,10 @@ class MoonrakerDriver(PrinterDriver):
         async with httpx.AsyncClient(timeout=15) as c:
             r = await c.delete(f"{self.base}/server/files/gcodes/{quote(remote_path)}", headers=self._headers())
             r.raise_for_status()
+
+    async def download_file(self, remote_path: str, dest: str,
+                            progress: Optional[ProgressCallback] = None) -> None:
+        await _http_download(f"{self.base}/server/files/gcodes/{quote(remote_path)}", self._headers(), dest, progress)
 
     async def start_print(self, remote_path: str, options: Optional[dict[str, Any]] = None) -> None:
         await self._post("/printer/print/start", filename=remote_path)

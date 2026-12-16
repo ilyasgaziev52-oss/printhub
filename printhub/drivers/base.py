@@ -15,6 +15,26 @@ StatusCallback = Callable[["PrinterDriver"], Awaitable[None] | None]
 ProgressCallback = Callable[[int, int], None]
 
 
+async def _http_download(url: str, headers: dict[str, str], dest: str,
+                         progress: Optional[ProgressCallback] = None) -> None:
+    """Скачать файл по HTTP потоком в dest (Moonraker, OctoPrint)."""
+    import httpx
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30, read=120)) as c:
+        async with c.stream("GET", url, headers=headers) as r:
+            if r.status_code == 404:
+                raise DriverError("Файла нет на принтере")
+            if r.status_code >= 400:
+                raise DriverError(f"Скачивание не удалось: {r.status_code}")
+            total = int(r.headers.get("content-length") or 0)
+            got = 0
+            with open(dest, "wb") as fh:
+                async for chunk in r.aiter_bytes(1 << 16):
+                    fh.write(chunk)
+                    got += len(chunk)
+                    if progress:
+                        progress(got, total or got)
+
+
 class NotSupported(Exception):
     """Операция не поддерживается этим принтером/протоколом."""
 
@@ -36,6 +56,8 @@ class PrinterDriver(ABC):
     def __init__(self, cfg: PrinterConfig, on_update: Optional[StatusCallback] = None):
         self.cfg = cfg
         self.on_update = on_update
+        # драйвер сам поменял настройки (например, нашёл принтер по новому IP): (cfg, сообщение)
+        self.on_config_changed: Optional[Callable[[PrinterConfig, str], Awaitable[None] | None]] = None
         self.status = PrinterStatus()
         self._task: Optional[asyncio.Task] = None
         self._stopping = False
@@ -117,6 +139,11 @@ class PrinterDriver(ABC):
     async def delete_file(self, remote_path: str) -> None:
         raise NotSupported("Удаление файлов не поддерживается")
 
+    async def download_file(self, remote_path: str, dest: str,
+                            progress: Optional[ProgressCallback] = None) -> None:
+        """Скачать файл с принтера (карта памяти, хранилище) в локальный файл dest."""
+        raise NotSupported("Скачивание файлов с этого принтера не поддерживается")
+
     async def start_print(self, remote_path: str, options: Optional[dict[str, Any]] = None) -> None:
         raise NotSupported("Запуск печати не поддерживается")
 
@@ -180,13 +207,21 @@ class PrinterDriver(ABC):
                 "technology": cls.technology, "required_fields": list(cls.required_fields), "help": cls.help}
 
 
-async def tcp_open(host: str, port: int, timeout: float = 3.0) -> bool:
+async def tcp_check(host: str, port: int, timeout: float = 3.0) -> str:
+    """«open» — порт открыт; «refused» — по адресу есть устройство, но порт закрыт (сразу отказ);
+    «timeout» — никто не ответил (выключено, другой адрес, другая сеть)."""
     try:
         _, w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
         w.close()
-        return True
+        return "open"
+    except ConnectionRefusedError:
+        return "refused"
     except (OSError, asyncio.TimeoutError):
-        return False
+        return "timeout"
+
+
+async def tcp_open(host: str, port: int, timeout: float = 3.0) -> bool:
+    return await tcp_check(host, port, timeout) == "open"
 
 
 async def ffmpeg_jpeg_frames(url: str, input_args: Optional[list[str]] = None, fps: float = 2.0,

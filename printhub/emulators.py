@@ -14,7 +14,7 @@ import uvicorn
 import websockets
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket
 
@@ -221,6 +221,12 @@ class MoonrakerPrinter:
         async def metadata(r: Request) -> JSONResponse:
             return JSONResponse({"result": {"estimated_time": self.SIM_TOTAL if self.simulate else 600}})
 
+        async def file_get(r: Request) -> Response:
+            name = r.path_params["path"]
+            if name not in self.files:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            return Response(self.files[name], media_type="application/octet-stream")
+
         async def webcams(r: Request) -> JSONResponse:
             return JSONResponse({"result": {"webcams": []}})
 
@@ -271,6 +277,7 @@ class MoonrakerPrinter:
             Route("/server/info", server_info), Route("/printer/info", printer_info),
             Route("/printer/objects/list", objects_list), Route("/server/files/list", files_list),
             Route("/server/files/upload", upload, methods=["POST"]), Route("/server/files/metadata", metadata),
+            Route("/server/files/gcodes/{path:path}", file_get),
             Route("/server/webcams/list", webcams),
             Route("/printer/print/start", start, methods=["POST"]), Route("/printer/print/pause", pause, methods=["POST"]),
             Route("/printer/print/resume", resume, methods=["POST"]), Route("/printer/print/cancel", cancel, methods=["POST"]),

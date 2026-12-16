@@ -137,6 +137,7 @@ class Capabilities:
     stop: bool = False
     files: bool = False
     delete: bool = False
+    download: bool = False
     camera: bool = False
     light: bool = False
     gcode: bool = False

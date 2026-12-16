@@ -137,7 +137,16 @@ class PrinterManager:
         cls = get_driver_class(cfg.kind)
         if not cls:
             raise DriverError(f"Неизвестный тип принтера: {cfg.kind}")
-        return cls(cfg, on_update=self._on_update)
+        drv = cls(cfg, on_update=self._on_update)
+        drv.on_config_changed = self._on_config_changed
+        return drv
+
+    async def _on_config_changed(self, cfg: PrinterConfig, message: str) -> None:
+        """Драйвер сам поправил настройки (нашёл принтер по новому IP) — сохранить и сообщить."""
+        if self.db.get_printer(cfg.id):
+            self.db.save_printer(cfg)
+        await self.broadcast({"type": "toast", "text": message, "level": "info"})
+        await self.broadcast({"type": "printers_changed"})
 
     async def add_driver(self, cfg: PrinterConfig) -> None:
         await self.remove_driver(cfg.id)

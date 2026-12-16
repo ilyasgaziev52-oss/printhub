@@ -19,6 +19,7 @@ from urllib.parse import quote
 from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 
 class NoCacheStatic(StaticFiles):
@@ -225,7 +226,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
             steps = [{"step": "Диагностика", "ok": False, "detail": str(e) or type(e).__name__}]
         finally:
             await drv.close()
-        return {"steps": steps, "ok": all(s["ok"] for s in steps)}
+        return {"steps": steps, "ok": all(s["ok"] for s in steps), "suggest_host": getattr(drv, "suggest_host", "")}
 
     @app.post("/api/printers/test")
     async def test_printer(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -292,6 +293,40 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         except Exception as e:  # noqa: BLE001
             raise err(e) from e
 
+    async def pull_from_printer(pid: str, path: str) -> tuple[str, str]:
+        """Скачать файл с принтера во временный файл: (путь, имя файла)."""
+        name = os.path.basename(path.rstrip("/")) or "file"
+        fd, tmp = tempfile.mkstemp(dir=data, suffix=".part")
+        os.close(fd)
+        try:
+            await asyncio.wait_for(mgr.get(pid).download_file(path, tmp), 900)
+        except asyncio.TimeoutError as e:
+            os.unlink(tmp)
+            raise HTTPException(504, "Принтер не отдал файл за 15 минут") from e
+        except Exception as e:  # noqa: BLE001
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise err(e) from e
+        return tmp, name
+
+    @app.get("/api/printers/{pid}/files/download")
+    async def printer_download_file(pid: str, path: str = Query(...)) -> FileResponse:
+        tmp, name = await pull_from_printer(pid, path)
+        return FileResponse(tmp, filename=name, media_type="application/octet-stream",
+                            background=BackgroundTask(os.unlink, tmp))
+
+    @app.post("/api/printers/{pid}/files/import")
+    async def printer_import_file(pid: str, path: str = Query(...)) -> dict[str, Any]:
+        tmp, name = await pull_from_printer(pid, path)
+        try:
+            return await add_to_library(tmp, name, pid)
+        except Exception as e:  # noqa: BLE001
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise err(e) from e
+
     @app.delete("/api/printers/{pid}/files")
     async def printer_delete_file(pid: str, path: str = Query(...)) -> dict[str, Any]:
         try:
@@ -353,12 +388,9 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
                 it["plates"] = len(a["threemf"].get("plates", []))
         return items
 
-    @app.post("/api/library")
-    async def library_upload(file: UploadFile = File(...), printer_id: str = Query("")) -> dict[str, Any]:
-        fd, tmp = tempfile.mkstemp(dir=data)
-        with os.fdopen(fd, "wb") as out:
-            shutil.copyfileobj(file.file, out, 1 << 20)
-        item = store_upload(tmp, file.filename or "file", mgr.library_dir)
+    async def add_to_library(tmp: str, filename: str, printer_id: str = "") -> dict[str, Any]:
+        """Временный файл → каталог: перенос, разбор (время, граммы, картинка), запись в базу."""
+        item = store_upload(tmp, filename or "file", mgr.library_dir)
         cfg = db.get_printer(printer_id) if printer_id else None
         bv = cfg.build_volume if cfg else None
         tech = cfg.technology if cfg else "fdm"
@@ -370,6 +402,13 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         res = db.get_library_item(item["id"]) or {}
         res["summary"] = summarize_analysis(res.get("analysis") or {})
         return res
+
+    @app.post("/api/library")
+    async def library_upload(file: UploadFile = File(...), printer_id: str = Query("")) -> dict[str, Any]:
+        fd, tmp = tempfile.mkstemp(dir=data)
+        with os.fdopen(fd, "wb") as out:
+            shutil.copyfileobj(file.file, out, 1 << 20)
+        return await add_to_library(tmp, file.filename or "file", printer_id)
 
     @app.get("/api/library/{lid}")
     async def library_item(lid: str) -> dict[str, Any]:

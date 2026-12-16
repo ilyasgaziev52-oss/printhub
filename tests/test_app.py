@@ -1,6 +1,7 @@
 """Сквозной тест: реальный сервер PrintHub + эмулятор Klipper/Moonraker."""
 import asyncio
 import io
+import os
 
 import httpx
 import numpy as np
@@ -119,6 +120,17 @@ async def test_full_flow(tmp_path):
             # файлы на принтере
             files = (await c.get(f"/printers/{pid}/files")).json()
             assert files[0]["name"] == "cube.gcode"
+            # скачать с принтера и забрать в каталог
+            assert (await c.get("/printers")).json()[0]["capabilities"]["download"]
+            r = await c.get(f"/printers/{pid}/files/download", params={"path": "cube.gcode"})
+            assert r.status_code == 200 and r.content == pr.files["cube.gcode"]
+            assert "cube.gcode" in r.headers["content-disposition"]
+            r = await c.get(f"/printers/{pid}/files/download", params={"path": "нет.gcode"})
+            assert r.status_code == 400 and "нет" in r.json()["detail"].lower()
+            imp = (await c.post(f"/printers/{pid}/files/import", params={"path": "cube.gcode"})).json()
+            assert imp["filename"] == "cube.gcode" and imp["kind"] == "gcode"
+            assert imp["analysis"]["gcode"]["filament_g"] == 10
+            assert not [f for f in os.listdir(tmp_path / "data") if f.endswith(".part")]   # временные файлы убраны
 
             # 3D-модель: битая → ремонт → оценка
             box = trimesh.creation.box((20, 20, 20))

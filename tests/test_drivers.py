@@ -47,6 +47,53 @@ def test_bambu_merge_and_status():
     assert drv.dev_mode is True and drv.capabilities().pause
 
 
+class _FakeFtp:
+    """Вместо FTPS принтера: отдаёт data, может оборвать передачу (cut) или ответить 426 в конце."""
+
+    def __init__(self, data: bytes, cut: int | None = None, err426: bool = False, missing: bool = False):
+        self.data, self.cut, self.err426, self.missing, self.closed = data, cut, err426, missing, False
+
+    def size(self, path):
+        if self.missing:
+            import ftplib
+            raise ftplib.error_perm("550 Could not get file size.")
+        return len(self.data)
+
+    def retr_no_unwrap(self, cmd, cb):
+        import ftplib
+        if self.missing:
+            raise ftplib.error_perm("550 Failed to open file.")
+        body = self.data[: self.cut] if self.cut is not None else self.data
+        for i in range(0, len(body), 7):
+            cb(body[i:i + 7])
+        if self.err426:
+            raise ftplib.error_temp("426 Failure writing network stream.")
+        return "226 Transfer complete."
+
+    def quit(self):
+        self.closed = True
+
+
+def test_bambu_download_file(tmp_path):
+    from printhub.drivers.base import DriverError
+    drv = BambuDriver(PrinterConfig(id="b", name="A1", kind="bambu", host="h", serial="039", access_code="1"))
+    data = b"PK\x03\x04" + os.urandom(1000)
+    dest = str(tmp_path / "x.gcode.3mf")
+    for ftp, ok in ((_FakeFtp(data), True), (_FakeFtp(data, err426=True), True),       # 426 после полной передачи — норма
+                    (_FakeFtp(data, cut=500), False), (_FakeFtp(data, cut=500, err426=True), False),
+                    (_FakeFtp(data, missing=True), False)):
+        drv._ftp_connect = lambda f=ftp: f
+        prog = []
+        if ok:
+            asyncio.run(drv.download_file("/cache/x.gcode.3mf", dest, lambda s, t: prog.append((s, t))))
+            assert open(dest, "rb").read() == data and prog[-1] == (len(data), len(data))
+        else:
+            with pytest.raises(DriverError):
+                asyncio.run(drv.download_file("/cache/x.gcode.3mf", dest))
+        assert ftp.closed
+    assert drv.capabilities().download
+
+
 def test_bambu_dev_mode_off_and_cancel():
     drv = BambuDriver(PrinterConfig(id="b", name="X1C", kind="bambu", host="h", serial="00M1", access_code="1"))
     drv.model = "X1 Carbon"
@@ -178,6 +225,13 @@ async def test_moonraker_flow():
             f.write("G28\n")
         await drv.upload(f.name, "a.gcode")
         assert "a.gcode" in pr.files
+        # скачать обратно с принтера
+        dest = f.name + ".back"
+        prog = []
+        await drv.download_file("a.gcode", dest, lambda s, t: prog.append((s, t)))
+        assert open(dest).read() == "G28\n" and prog[-1] == (4, 4)
+        os.unlink(dest)
+        assert drv.capabilities().download
         await drv.start_print("a.gcode")
         await wait_for(lambda: drv.status.state == PrinterState.PRINTING and drv.status.remaining_s is not None)
         assert drv.status.progress == 5.0 and drv.status.remaining_s > 500
@@ -191,3 +245,125 @@ async def test_moonraker_flow():
     finally:
         await drv.stop()
         await pr.stop()
+
+
+# ------------------------------------------------------------------ Bambu: принтер сменил IP
+def test_tcp_check_refused_vs_open():
+    import socket
+    from printhub.drivers.base import tcp_check
+
+    async def main():
+        srv = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        closed = s.getsockname()[1]
+        s.close()
+        try:
+            assert await tcp_check("127.0.0.1", port) == "open"
+            assert await tcp_check("127.0.0.1", closed) == "refused"
+        finally:
+            srv.close()
+    asyncio.run(main())
+
+
+def test_bambu_net_error_text():
+    from printhub.drivers.bambu import net_error_text
+    assert "сменился IP" in net_error_text("192.168.0.110", ConnectionRefusedError(10061, "refused"))
+    assert "не отвечает" in net_error_text("192.168.0.110", asyncio.TimeoutError())
+
+
+def test_bambu_find_by_serial(monkeypatch):
+    import printhub.drivers.bambu as B
+    from printhub.models import DiscoveredPrinter
+
+    async def ssdp(cls, timeout=4.0):
+        return [DiscoveredPrinter(kind="bambu", host="192.168.0.57", serial="03919A000000001")]
+    monkeypatch.setattr(B.BambuDriver, "discover", classmethod(ssdp))
+    assert asyncio.run(B.find_by_serial("03919a000000001", "192.168.0.110")) == "192.168.0.57"
+
+    # широковещание не дошло (брандмауэр) — перебор соседних адресов по порту 8883 и сертификату
+    async def nothing(cls, timeout=4.0):
+        return []
+    seen = []
+
+    async def check(h, port, timeout=3.0):
+        seen.append(h)
+        return "open" if h in ("192.168.0.20", "192.168.0.57") else "timeout"
+
+    async def cert(h, timeout=5.0):
+        return {"192.168.0.20": "01P00A000000002", "192.168.0.57": "03919A000000001"}.get(h, "")
+    monkeypatch.setattr(B.BambuDriver, "discover", classmethod(nothing))
+    monkeypatch.setattr(B, "tcp_check", check)
+    monkeypatch.setattr(B, "fetch_serial_from_cert", cert)
+    assert asyncio.run(B.find_by_serial("03919A000000001", "192.168.0.110")) == "192.168.0.57"
+    assert len(seen) == 253 and "192.168.0.110" not in seen
+    assert asyncio.run(B.find_by_serial("03919A000000009", "192.168.0.110")) == ""
+
+
+def test_bambu_relocate_updates_and_persists(monkeypatch, tmp_path):
+    import printhub.drivers.bambu as B
+    from printhub.db import Database
+    from printhub.manager import PrinterManager
+
+    async def found(sn, near, timeout=5.0):
+        return "192.168.0.57"
+    monkeypatch.setattr(B, "find_by_serial", found)
+
+    async def main():
+        db = Database(tmp_path / "db.sqlite")
+        mgr = PrinterManager(db, tmp_path)
+        cfg = PrinterConfig(id="a1", name="A1", kind="bambu", host="192.168.0.110", serial="03919A000000001",
+                            access_code="12345678")
+        db.save_printer(cfg)
+        msgs = []
+        q = mgr.subscribe()
+        drv = mgr.make_driver(cfg)
+        assert await drv._relocate() == "192.168.0.57"
+        assert drv.cfg.host == "192.168.0.57" and db.get_printer("a1").host == "192.168.0.57"
+        while not q.empty():
+            msgs.append(q.get_nowait())
+        assert any(m["type"] == "toast" and "192.168.0.110 → 192.168.0.57" in m["text"] for m in msgs)
+        drv.cfg.host = "192.168.0.110"
+        assert await drv._relocate() == ""          # не чаще раза в 2 минуты
+        assert await drv._relocate(force=True) == "192.168.0.57"
+    asyncio.run(main())
+
+
+def test_bambu_connection_refused_relocates(monkeypatch):
+    import printhub.drivers.bambu as B
+    drv = BambuDriver(PrinterConfig(id="b", name="A1", kind="bambu", host="192.168.0.110", serial="03919A000000001",
+                                    access_code="1"))
+    hosts = []
+
+    async def connect():
+        hosts.append(drv.cfg.host)
+        if drv.cfg.host == "192.168.0.110":
+            raise ConnectionRefusedError(10061, "refused")
+        raise RuntimeError("подключились к новому адресу")
+
+    async def found(sn, near, timeout=5.0):
+        return "192.168.0.57"
+    monkeypatch.setattr(drv, "_connect", connect)
+    monkeypatch.setattr(B, "find_by_serial", found)
+    with pytest.raises(RuntimeError):
+        asyncio.run(drv.run())
+    assert hosts == ["192.168.0.110", "192.168.0.57"]
+
+    async def nowhere(sn, near, timeout=5.0):
+        return ""
+    monkeypatch.setattr(B, "find_by_serial", nowhere)
+    drv.cfg.host = "192.168.0.110"
+    drv._last_relocate = -1e9
+    with pytest.raises(B.DriverError, match="сменился IP"):
+        asyncio.run(drv.run())
+    r = asyncio.run(drv.test_connection())
+    assert not r["ok"] and "сменился IP" in r["error"]
+
+
+def test_bambu_empty_access_code_message():
+    drv = BambuDriver(PrinterConfig(id="b", name="A1", kind="bambu", host="192.168.0.112", serial="03919D582904511",
+                                    access_code=""))
+    from printhub.drivers.base import DriverError
+    with pytest.raises(DriverError, match="код доступа"):
+        asyncio.run(drv.test_connection())
