@@ -30,6 +30,7 @@ RC = 45.0               # радиус дуги-хребта (чем меньш�
 ZS = 33.0               # высота шва крышка/корпус
 RT, RB = 15.0, 3.0      # скругление верха крышки и низа корпуса
 RELIEF_H = 1.4          # высота рисунков
+FOOT = 0.8              # вертикальный поясок у стола: силикон на кромке не сходит «на нет» и не рвётся
 BOLD = 1.3              # во сколько раз толще штрихи рисунков
 
 
@@ -99,7 +100,7 @@ def glyph(name: str) -> dict:
               ([(-8, 0), (-9, -4), (-9.6, -8.5)], 1.7), ([(-4, 0), (-3.6, -4.3), (-3.0, -8.3)], 1.7),
               ([(6.5, 1.5), (9, 4.2)], 3.0), ([(9, 4.6), (12.6, 3.2)], 2.4),
               ([(-9, .8), (-10.6, 2.6)], 1.3),
-              (_spiral(6.6, 6.4, 4.4, 1.6, math.radians(-15), 1.0), 1.5)]
+              (_spiral(6.4, 6.6, 5.0, 1.8, math.radians(-15), 0.9), 1.2)]
     elif name == "deer":                  # олень с ветвистыми рогами, вправо
         S += [([(-8, 0), (-2, .5), (6, .6)], 4.0),
               ([(5.6, 0), (6.4, -4.4), (6.8, -9)], 1.5), ([(1.6, 0), (1.2, -4.4), (.6, -9)], 1.5),
@@ -173,8 +174,9 @@ class GlyphField:
     """Знак → растр знакового расстояния (мм, < 0 внутри), центрированный по габариту."""
     PX = 0.04
 
-    def __init__(self, name: str, scale: float = 1.0, mirror: bool = False):
+    def __init__(self, name: str, scale: float = 1.0, mirror: bool = False, bold: float = BOLD):
         g = glyph(name)
+        BOLD = bold
         sx = -scale if mirror else scale
         tr = lambda p: (p[0] * sx, p[1] * scale)
         pts = [tr(p) for s, _ in g["strokes"] for p in s] + [tr(p) for f in g["fills"] for p in f]
@@ -223,8 +225,10 @@ class GlyphField:
 
 # ---------------------------------------------------------------- поле формы
 class Box:
-    def __init__(self, vox: float = 0.25, wall: float = 4.0, clr: float = 0.2, lip_h: float = 5.0, floor: float = 3.5):
+    def __init__(self, vox: float = 0.25, wall: float = 4.0, clr: float = 0.2, lip_h: float = 5.0, floor: float = 3.5,
+                 relief_h: float = RELIEF_H, bold: float = BOLD, draft: float = 0.0):
         self.vox, self.wall, self.clr, self.lip_h, self.floor = vox, wall, clr, lip_h, floor
+        self.relief_h, self.bold, self.draft = relief_h, bold, math.tan(math.radians(draft))
         self.sp = Spine()
         m = 4.0
         xs = np.arange(self.sp.x.min() - 30 - m, self.sp.x.max() + 30 + m, vox)
@@ -247,7 +251,8 @@ class Box:
         bulge = 1.0 * np.sin(np.pi * np.clip(Z / ZS, 0, 1))          # корпус чуть «бочкой»
         a = d2[:, :, None] - bulge
         f = round_int(a, Z - self.H[:, :, None], RT)
-        f = round_int(f, -Z + 0.0 * a, RB)
+        f = np.minimum(round_int(f, FOOT - Z + 0.0 * a, RB),                # скругление низа кончается на FOOT,
+                       np.maximum(np.maximum(-Z, Z - FOOT - 0.3), a + RB))   # ниже — ровный «поясок» до стола
         # набалдашник головы: эллипсоид, чуть выдвинут к вогнутой (передней) стороне
         c, r, tng, nrm = self.sp.at(0.06)
         kc = np.array([c[0] - 2.0 * tng[0] - 4.0 * nrm[0], c[1] - 2.0 * tng[1] - 4.0 * nrm[1], 53.5])
@@ -325,7 +330,8 @@ class Box:
         p = c + nrm * off
         return self.surface(np.array([p[0], p[1], 20.0]), [0, 0, 1.0])
 
-    def emboss(self, g: GlyphField, center, normal=None, up=None, rot: float = 0.0, depth: float = 7.0, h: float = RELIEF_H):
+    def emboss(self, g: GlyphField, center, normal=None, up=None, rot: float = 0.0, depth: float = 7.0, h: float | None = None):
+        h = self.relief_h if h is None else h
         n = self.grad(center) if normal is None else np.asarray(normal, float)
         n /= np.linalg.norm(n)
         up = np.array([0, 0, 1.0]) if up is None else np.asarray(up, float)
@@ -348,9 +354,12 @@ class Box:
         w = rel @ n
         gd = g(u.ravel(), v.ravel()).reshape(u.shape)
         base = self.f0[sl]
-        relief = round_int(base - h, gd, 0.35)
+        relief = round_int(base - h, gd, 0.35 if h < 1.6 else 0.5)
         relief = np.maximum(relief, np.abs(w) - depth)
         self.f[sl] = smin(self.f[sl], relief.astype(np.float32), 0.5)
+
+    def G(self, name: str, scale: float = 1.0, mirror: bool = False) -> GlyphField:
+        return GlyphField(name, scale, mirror, self.bold)
 
     def decorate(self):
         zb = 18.0                     # середина пояса рисунков на корпусе
@@ -361,19 +370,19 @@ class Box:
             c, r, tng, nrm = self.sp.at(t)
             self.emboss(GlyphField(name, sc, mirror=mir), self.top_point(t, off), up=[nrm[0], nrm[1], 0.0])
         # крышка, бока и торцы
-        self.emboss(GlyphField("goat", 0.78), self.side_point(0.22 * P, zl), depth=6)
-        self.emboss(GlyphField("eagle", 0.62), self.side_point(0.50 * P, zl + 1.0), depth=6)
-        self.emboss(GlyphField("horse", 0.72, mirror=True), self.side_point(0.75 * P, zl), depth=6)
-        self.emboss(GlyphField("sun_sign", 0.85), self.side_point(0.985 * P, 50.0), depth=6)
+        self.emboss(self.G("goat", 0.78), self.side_point(0.22 * P, zl), depth=6)
+        self.emboss(self.G("eagle", 0.62), self.side_point(0.50 * P, zl + 1.0), depth=6)
+        self.emboss(self.G("horse", 0.72, mirror=True), self.side_point(0.75 * P, zl), depth=6)
+        self.emboss(self.G("sun_sign", 0.85), self.side_point(0.985 * P, 50.0), depth=6)
         # корпус, перед (вогнутая сторона)
-        self.emboss(GlyphField("human", 0.92), self.side_point(0.13 * P, zb))
-        self.emboss(GlyphField("camel", 0.78), self.side_point(0.26 * P, zb))
-        self.emboss(GlyphField("goat", 0.7), self.side_point(0.385 * P, zb))
+        self.emboss(self.G("human", 0.92), self.side_point(0.13 * P, zb))
+        self.emboss(self.G("camel", 0.78), self.side_point(0.26 * P, zb))
+        self.emboss(self.G("goat", 0.7), self.side_point(0.385 * P, zb))
         # корпус, широкий торец и спинка
-        self.emboss(GlyphField("sun_head", 0.84), self.side_point(0.505 * P, zb))
-        self.emboss(GlyphField("bull", 0.82, mirror=True), self.side_point(0.63 * P, zb))
-        self.emboss(GlyphField("deer", 0.7, mirror=True), self.side_point(0.755 * P, zb - 1.5))
-        self.emboss(GlyphField("sun_head", 0.84), self.side_point(0.88 * P, zb))
+        self.emboss(self.G("sun_head", 0.84), self.side_point(0.505 * P, zb))
+        self.emboss(self.G("bull", 0.82, mirror=True), self.side_point(0.63 * P, zb))
+        self.emboss(self.G("deer", 0.7, mirror=True), self.side_point(0.755 * P, zb - 1.5))
+        self.emboss(self.G("sun_head", 0.84), self.side_point(0.88 * P, zb))
 
     # -- детали
     def parts(self):
@@ -401,6 +410,91 @@ class Box:
         lid = np.maximum(lid, -np.minimum(cav_l, recess))
         return base, lid
 
+    # ------------------------------------------------ под гипс и силикон
+    KEY_R, KEY_OFF, FLANGE_T = 2.5, 4.0, 3.0          # ключи-конусы: радиус, отступ от края крышки; толщина фланца
+    KEYS = (0.10, 0.36, 0.61, 0.86)                   # где ключи — доля периметра от кончика головы
+    SPOKES = (0.23, 0.485, 0.735, 0.98)               # перемычки сердечника — между ключами
+    PINS = (0.3, 0.75)                                # штифты подложки и винты в сердечнике — t вдоль хребта
+
+    def outline_at(self, frac: float, off: float = 0.0):
+        """Точка контура (доля периметра) и наружная нормаль; off — сдвиг наружу, мм."""
+        s = (frac * self.perimeter) % self.perimeter
+        at = lambda v: np.array([np.interp(v, self.s, self.outline[:, 0]), np.interp(v, self.s, self.outline[:, 1])])
+        t = at(s + 2) - at(s - 2)
+        t /= np.linalg.norm(t)
+        n2 = np.array([t[1], -t[0]])
+        return at(s) + off * n2, n2
+
+    def parts_cast(self):
+        """Мастер-модели под силикон и сердечник крышки. Корпус льётся в «чулок» (силикон снаружи и внутри,
+        гипс — через низ), крышка — в силиконовую форму снаружи, полость даёт печатный сердечник.
+        Возвращает поля: корпус, крышка (сплошная), сердечник, крышка-отливка (для объёма)."""
+        W, clr, LH, dr = self.wall, self.clr, self.lip_h, self.draft
+        Z = self.zs.astype(np.float32)[None, None, :]
+        f, f0, d2 = self.f, self.f0, self.d2[:, :, None]
+        s2, ch = math.sqrt(2), 0.5
+        kz = lambda z: int(np.searchsorted(self.zs, z))
+        X, Y = np.meshgrid(self.xs, self.ys, indexing="ij")
+        # корпус: полость с уклоном и без поднутрений — силиконовый «керн» выходит из отливки вверх
+        base = np.maximum(f, Z - ZS)
+        base = np.maximum(base, ((Z - ZS) + f0 + ch) / s2)
+        lip = np.maximum(np.maximum(ZS - 1.0 - Z, Z - (ZS + LH)), np.maximum(-(f0 + W), f0 + W / 2))
+        lip = np.maximum(lip, ((Z - ZS - LH) + (f0 + W / 2) + 0.6) / s2)
+        base = np.minimum(base, lip)
+        cav = round_int(np.maximum(f0 + W, d2 + W + (ZS + LH - Z) * dr), self.floor - Z, 2.5)
+        k_rim = kz(ZS + LH + 1.0)
+        cav[:, :, k_rim:] = cav[:, :, k_rim:k_rim + 1]
+        for k in range(k_rim - 1, -1, -1):                       # ниже — сечение не шире, чем выше
+            np.maximum(cav[:, :, k], cav[:, :, k + 1], out=cav[:, :, k])
+        base = np.maximum(base, -cav)
+        del cav, lip
+        # крышка: мастер сплошной (его полость в силикон не попадает), снизу — отверстия под штифты подложки
+        lid = np.maximum(f, ZS - Z)
+        lid = np.maximum(lid, ((ZS - Z) + f0 + ch) / s2)
+        zr = ZS + LH + 0.6
+        recess = np.maximum(f0 + W / 2 - clr, ((Z - zr) + f0 + W / 2 - clr) / s2)
+        inner = np.minimum(np.maximum(f0 + W, d2 + W + (Z - ZS) * dr), recess)
+        del recess
+        k0 = kz(ZS)
+        inner[:, :, :k0] = inner[:, :, k0:k0 + 1]
+        for k in range(k0 + 1, len(self.zs)):                     # выше — не шире: сердечник выходит вниз
+            np.maximum(inner[:, :, k], inner[:, :, k - 1], out=inner[:, :, k])
+        lid_cast = np.maximum(lid, -inner)
+        for t in self.PINS:
+            c = self.sp.at(t)[0]
+            r = np.hypot(X - c[0], Y - c[1])[:, :, None]
+            lid = np.maximum(lid, -np.maximum(r - 2.2, Z - (ZS + 4.0)))
+        # сердечник: полость крышки + фланец на плоскости кромки (кольцо с гнёздами ключей, перемычки, центр)
+        cen = self.d2 < -(W / 2 - clr)
+        ring = (self.d2 > 1.5) & (self.d2 < self.KEY_OFF + self.KEY_R + 1.5)
+        mask = cen | ring
+        for fr in self.SPOKES:
+            q, n2 = self.outline_at(fr)
+            rx, ry = X - q[0], Y - q[1]
+            along, across = rx * n2[0] + ry * n2[1], np.abs(rx * n2[1] - ry * n2[0])
+            mask |= (across < 2.5) & (along > -(W / 2 - clr) - 4) & (along < 3.0)
+        fl2 = (ndimage.distance_transform_edt(~mask) - ndimage.distance_transform_edt(mask)) * self.vox
+        fl2 = ndimage.gaussian_filter(fl2, 0.5).astype(np.float32)
+        flange = np.maximum(fl2[:, :, None], np.maximum(Z - ZS, (ZS - self.FLANGE_T) - Z))
+        core = np.minimum(np.maximum(inner, ZS - Z), flange)
+        del inner, flange
+        for fr in self.KEYS:                                       # гнёзда под конусы силикона
+            q, _ = self.outline_at(fr, self.KEY_OFF)
+            r = np.hypot(X - q[0], Y - q[1])[:, :, None]
+            cone = np.maximum((r - (self.KEY_R + 0.15 - (ZS - Z))) / s2, Z - (ZS + 0.5))
+            core = np.maximum(core, -cone)
+        for t in self.PINS:                                        # под саморезы — вытаскивать сердечник
+            c = self.sp.at(t)[0]
+            r = np.hypot(X - c[0], Y - c[1])[:, :, None]
+            core = np.maximum(core, -np.maximum(r - 1.65, np.maximum(Z - (ZS + 12.0), (ZS - self.FLANGE_T - 1) - Z)))
+        return base, lid, core, lid_cast
+
+    def key_points(self):
+        return [self.outline_at(fr, self.KEY_OFF)[0] for fr in self.KEYS]
+
+    def pin_points(self):
+        return [self.sp.at(t)[0] for t in self.PINS]
+
     def mesh(self, field) -> trimesh.Trimesh:
         v, fc, _, _ = measure.marching_cubes(field, 0.0, spacing=(self.vox,) * 3, allow_degenerate=False)
         v += np.array([self.xs[0], self.ys[0], self.zs[0]])
@@ -411,12 +505,20 @@ class Box:
         return m
 
 
-def decimate(m: trimesh.Trimesh, faces: int) -> trimesh.Trimesh:
+def decimate(m: trimesh.Trimesh, faces: int, tol: float = 0.01) -> trimesh.Trimesh:
+    """Упростить сетку: сначала manifold3d с допуском tol мм (гладкие места — крупными треугольниками,
+    сетка остаётся замкнутой), если треугольников всё ещё больше faces — fast_simplification."""
+    try:
+        t = _tm(_manifold(m).simplify(tol))
+        if t.is_watertight and len(t.split(only_watertight=False)) == 1:
+            m = t
+    except Exception:
+        pass
     if len(m.faces) <= faces:
         return m
     import fast_simplification
-    for k in range(8):                      # упрощение изредка «защемляет» ребро — тогда чуть другая цель
-        n = int(faces * (1 - 0.04 * k))
+    for k in range(14):                     # упрощение изредка «защемляет» ребро — тогда чуть другая цель
+        n = int(faces * (1 - 0.05 * k))
         v, f = fast_simplification.simplify(np.asarray(m.vertices, np.float32), np.asarray(m.faces, np.int32),
                                             target_reduction=1 - n / len(m.faces))
         out = trimesh.Trimesh(v, f, process=True)
@@ -426,6 +528,150 @@ def decimate(m: trimesh.Trimesh, faces: int) -> trimesh.Trimesh:
     return m
 
 
+def _manifold(m: trimesh.Trimesh):
+    from manifold3d import Manifold, Mesh
+    return Manifold(Mesh(vert_properties=np.asarray(m.vertices, np.float32), tri_verts=np.asarray(m.faces, np.uint32)))
+
+
+def _tm(m) -> trimesh.Trimesh:
+    g = m.to_mesh()
+    return trimesh.Trimesh(np.asarray(g.vert_properties)[:, :3], np.asarray(g.tri_verts), process=True)
+
+
+CAST_README = """Шкатулка-асык — набор для отливки из гипса в силиконовых формах
+==================================================================
+
+Корпус и крышка отливаются отдельно, у каждой детали своя силиконовая форма.
+Стенки отливки 6 мм, бортик корпуса 3 мм, зазор крышки на бортике 0,4 мм (с учётом лака).
+
+ЧТО ПЕЧАТАТЬ (PLA, слой 0,12–0,16 мм для мастеров — от него зависит гладкость отливки)
+  1_korpus_master.stl          — мастер-модель корпуса, печать как лежит
+  2_kryshka_master.stl         — мастер-модель крышки (сплошная), печать кромкой вниз
+  3_kryshka_podlozhka.stl      — подложка: на неё ставится мастер крышки (на 2 штифта) и опалубка;
+                                 4 конусных углубления дают в силиконе ключи для сердечника
+  4_kryshka_serdechnik.stl     — сердечник: формирует полость крышки при заливке гипса,
+                                 печать фланцем на столе
+  korpus_opalubka/*.stl        — опалубка корпуса (PrintHub): 2 половины стенки, скобы, заглушка полости
+  kryshka_opalubka/*.stl       — опалубка крышки (PrintHub): 2 половины стенки, скобы
+
+Мастера и сердечник зашкурить, загрунтовать (или покрыть лаком) — силикон повторит каждый слой печати.
+Платиновый силикон не застывает рядом с серой: обычный пластилин и некоторые грунты для него не годятся —
+щели заделывайте термоклеем или пластилином без серы.
+
+КОРПУС — «чулок» с заглушкой (заливка гипса через низ)
+{base_steps}
+  Отливка: выньте мастер, переверните форму вместе с опалубкой — проём (дно корпуса) окажется сверху.
+  Лейте гипс в проём, постукивая форму, чтобы вышли пузыри, и ровняйте шпателем по краю — это дно
+  шкатулки. Внутренний силикон толщиной 5 мм держит форму сам; если силикон мягкий (Shore A < 20),
+  перед переворотом верните в него заглушку с грузом — форма встанет на её планку.
+
+КРЫШКА — форма снаружи + печатный сердечник (заливка гипса через кромку)
+  1. Подложку положите на ровный стол, наденьте мастер крышки на штифты (кромкой вниз).
+  2. Вокруг поставьте опалубку крышки на подложку, щели снизу промажьте пластилином.
+  3. Залейте силикон {lid_sil} г (с запасом) до верха опалубки: {lid_fill} мм от подложки.
+  4. После отверждения снимите с подложки, переверните, выньте мастер. На силиконе вокруг проёма
+     остались 4 конуса-ключа.
+  5. Сердечник смажьте разделителем (вазелин, воск), опустите в форму полостью вниз так,
+     чтобы конусы вошли в гнёзда фланца. Гипс лейте в открытые окна между перемычками фланца,
+     постукивая форму, чтобы вышли пузыри.
+  6. Когда гипс схватится, вкрутите в 2 отверстия фланца саморезы и за них вытяните сердечник.
+
+СКОЛЬКО ГИПСА (объём отливки; на 1 см³: гипс высокой прочности при В/Г≈0,3 — ~1,5 г порошка и
+0,45 мл воды; Г-16 при В/Г≈0,6 — ~1 г порошка и 0,6 мл воды), +10 % на потери
+  корпус  {base_cm3} см³  → ~{base_g} г высокопрочного гипса + {base_w} мл воды
+  крышка  {lid_cm3} см³  → ~{lid_g} г высокопрочного гипса + {lid_w} мл воды
+  готовая шкатулка из высокопрочного гипса весит около {total_g} г
+
+СИЛИКОН: корпус ~{base_sil} г, крышка ~{lid_sil} г (Shore A 15–25, на основе олова/платины).
+"""
+
+
+def cast_kit(a) -> None:
+    """Набор под гипс и силикон: мастера, сердечник крышки, подложка с ключами и опалубка из PrintHub."""
+    import io
+    import sys
+    import zipfile
+    sys.path.insert(0, str(ROOT))
+    from manifold3d import CrossSection, JoinType, Manifold, OpType
+    from printhub.analysis import mold as M
+
+    box = Box(a.vox, wall=6.0, clr=0.4, floor=5.0, relief_h=1.8, bold=1.5, draft=1.5)
+    box.decorate()
+    base_f, lid_f, core_f, cast_f = box.parts_cast()
+    base = decimate(box.mesh(base_f), a.faces)
+    lid = decimate(box.mesh(lid_f), a.faces)
+    core = decimate(box.mesh(core_f), a.faces)
+    lid_cast = box.mesh(cast_f)
+    del base_f, lid_f, core_f, cast_f
+    lid.apply_translation((0, 0, -ZS))            # кадр крышки: плоскость кромки z = 0
+    core.apply_translation((0, 0, -ZS))
+    out = Path(a.out) / "asyk_cast"
+    out.mkdir(parents=True, exist_ok=True)
+
+    # опалубка PrintHub; детали в сборе переводим в наши координаты (PrintHub центрирует модель)
+    def formwork(m, opt):
+        r = M.make_mold(m, "silicone_box", opt)
+        am = r.assembly["model"]
+        assert np.allclose(am.extents, m.extents, atol=0.3), "опалубка повернула модель"
+        off = am.bounds[0] - m.bounds[0]
+        return r, off
+
+    rb, _ = formwork(base, {"shape": "contour", "gap": 7, "plug_gap": 5})
+    rl, off_l = formwork(lid, {"shape": "contour", "gap": 9, "plug_gap": 0})
+    for r, sub in ((rb, "korpus_opalubka"), (rl, "kryshka_opalubka")):
+        d = out / sub
+        d.mkdir(exist_ok=True)
+        for n, p in enumerate(r.parts, 1):
+            nm = "".join(ch if ch.isalnum() else "_" for ch in p.name).strip("_")
+            p.printable.export(d / f"{n}_{nm}.stl")
+
+    # подложка крышки: под опалубкой и мастером, с конусными углублениями-ключами и штифтами
+    walls = [p.mesh.copy() for p in rl.parts if p.name.startswith("Стенка")]
+    for w in walls:
+        w.apply_translation(-off_l)
+    foot = CrossSection.batch_boolean([_manifold(w).project() for w in walls], OpType.Add)
+    plate2d = CrossSection.hull(foot).offset(6.0, JoinType.Round, 2.0, 32)
+    plate = Manifold.extrude(plate2d, 3.0).translate((0, 0, -3.0))
+    for q in box.key_points():
+        plate -= Manifold.cylinder(2.6, 0.01, box.KEY_R + 0.1, 48).translate((q[0], q[1], -2.5))
+    for q in box.pin_points():
+        plate += Manifold.cylinder(2.8, 2.0, 2.0, 32).translate((q[0], q[1], -0.01))
+        plate += Manifold.cylinder(0.6, 2.0, 1.4, 32).translate((q[0], q[1], 2.79))
+    plate_tm = _tm(plate)
+
+    base.export(out / "1_korpus_master.stl")
+    lid.export(out / "2_kryshka_master.stl")
+    plate_tm.apply_translation((0, 0, 3.0))
+    plate_tm.export(out / "3_kryshka_podlozhka.stl")
+    core_p = core.copy()
+    core_p.apply_translation((0, 0, -core_p.bounds[0][2]))
+    core_p.export(out / "4_kryshka_serdechnik.stl")
+
+    # инструкция и расчёт
+    v_b, v_l = base.volume / 1000, lid_cast.volume / 1000
+    fmt = lambda v: f"{v:.0f}"
+    base_steps = "\n".join(f"  {i}. {t}" for i, t in enumerate(rb.info.get("steps", []), 1))
+    txt = CAST_README.format(
+        base_steps=base_steps, lid_sil=fmt(rl.info.get("silicone_g_with_reserve", rl.info.get("silicone_g", 0))),
+        lid_fill=fmt(rl.info.get("fill_height_mm", 0)), base_cm3=fmt(v_b), lid_cm3=fmt(v_l),
+        base_g=fmt(v_b * 1.5 * 1.1), base_w=fmt(v_b * 0.45 * 1.1), lid_g=fmt(v_l * 1.5 * 1.1), lid_w=fmt(v_l * 0.45 * 1.1),
+        total_g=fmt((v_b + v_l) * 1.9),
+        base_sil=fmt(rb.info.get("silicone_g_with_reserve", rb.info.get("silicone_g", 0))))
+    (out / "README.txt").write_text(txt, encoding="utf-8")
+    # для просмотра: отливка крышки (в сборе с корпусом), сердечник и подложка в кадре крышки
+    lid_cast.export(Path(a.out) / "asyk_cast_lid_cast_preview.stl")
+    zpath = Path(a.out) / "asyk_cast_kit.zip"
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(out.rglob("*")):
+            if f.is_file():
+                z.write(f, f.relative_to(out.parent))
+    print("корпус", round(v_b, 1), "см³, крышка", round(v_l, 1), "см³; силикон корпус", rb.info.get("silicone_g"),
+          "г, крышка", rl.info.get("silicone_g"), "г")
+    for nm, m in (("корпус", base), ("крышка-мастер", lid), ("сердечник", core_p), ("подложка", plate_tm)):
+        print(f"  {nm}: {len(m.faces)} гр., замкнута {m.is_watertight}, {np.round(m.extents, 1).tolist()} мм")
+    print("набор:", zpath)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--vox", type=float, default=0.25, help="шаг сетки, мм (меньше — точнее и дольше)")
@@ -433,7 +679,11 @@ def main():
     ap.add_argument("--clr", type=float, default=0.2, help="зазор крышки на бортике, мм")
     ap.add_argument("--faces", type=int, default=400_000, help="треугольников на деталь после упрощения")
     ap.add_argument("--out", default=str(ROOT / "dist"))
+    ap.add_argument("--cast", action="store_true", help="набор под гипс и силикон (мастера, сердечник, опалубка)")
     a = ap.parse_args()
+    if a.cast:
+        cast_kit(a)
+        return
     box = Box(a.vox, a.wall, a.clr)
     box.decorate()
     base_f, lid_f = box.parts()
