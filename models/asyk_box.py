@@ -588,7 +588,6 @@ CAST_README = """Шкатулка-асык — набор для отливки 
 
 def cast_kit(a) -> None:
     """Набор под гипс и силикон: мастера, сердечник крышки, подложка с ключами и опалубка из PrintHub."""
-    import io
     import sys
     import zipfile
     sys.path.insert(0, str(ROOT))
