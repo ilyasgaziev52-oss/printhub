@@ -380,10 +380,10 @@ async function showPrinterFiles(id) {
           <div class="pf-name" title="${esc(f.path)}">${esc(short(f))}</div>
           <div class="pf-meta"><span class="pf-time"></span><span class="pf-g"></span></div>
           <div class="pf-meta muted">${fmtDate(f.modified)} · ${fmtSize(f.size)}</div>
+          <div class="pf-err small hidden"></div>
           <div class="pf-actions">
             <button class="btn small primary pf-go" data-print="${i}">▶ Печать</button>
-            ${caps.download ? `<a class="btn small" title="Скачать на компьютер" download="${esc(f.name)}"
-              href="/api/printers/${id}/files/download?path=${encodeURIComponent(f.path)}">⬇</a>
+            ${caps.download ? `<button class="btn small" data-dl="${i}" title="Скачать на компьютер">⬇</button>
               <button class="btn small" data-imp="${i}" title="Скопировать с принтера в каталог PrintHub">📥</button>` : ''}
             ${caps.delete ? `<button class="btn small danger" data-del="${i}" title="Удалить с принтера">🗑</button>` : ''}
           </div>
@@ -402,6 +402,9 @@ async function showPrinterFiles(id) {
       await guard(() => api(`/printers/${id}/print`, { method: 'POST', json: { path: f.path, options: {} } }), 'Печать запущена');
       m.close();
     };
+  });
+  m.el.querySelectorAll('[data-dl]').forEach((b) => {
+    b.onclick = () => downloadFromPrinter(id, files[+b.dataset.dl], b);
   });
   m.el.querySelectorAll('[data-imp]').forEach((b) => {
     b.onclick = async () => {
@@ -424,6 +427,30 @@ async function showPrinterFiles(id) {
   if (caps.previews) loadFilePreviews(id, files, card, m.el);
 }
 
+/** Скачать файл с принтера: сервер забирает его с карты (по FTP — до минуты), потом браузер сохраняет. */
+async function downloadFromPrinter(id, f, btn) {
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = '⏳';
+  toast(`Забираю «${f.name}» с принтера (${fmtSize(f.size)})…`, 'info', 4000);
+  try {
+    const r = await fetch(`/api/printers/${id}/files/download?path=${encodeURIComponent(f.path)}`);
+    if (!r.ok) {
+      let msg = `${r.status} ${r.statusText}`;
+      try { msg = (await r.json()).detail || msg; } catch (e) { /* не JSON */ }
+      throw new Error(msg);
+    }
+    const blob = await r.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = f.name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    toast(`«${f.name}» — в папке загрузок`, 'ok');
+  } catch (e) {
+    toast(`Не скачалось: ${e.message || e}`, 'error', 12000);
+  }
+  btn.disabled = false; btn.textContent = old;
+}
+
 /** Картинки, время и граммы — пачками по 6 файлов, по порядку: сначала верхние карточки. */
 async function loadFilePreviews(id, files, card, root) {
   const fill = (i, pv) => {
@@ -436,6 +463,7 @@ async function loadFilePreviews(id, files, card, root) {
       el.alt = ''; el.loading = 'lazy'; el.src = `/api/previews/${pv.key}.png`;
       if (wait) wait.replaceWith(el); else img.prepend(el);
     } else if (wait) wait.outerHTML = `<span class="pf-icon" title="${esc((pv && pv.error) || 'В файле нет картинки')}">📄</span>`;
+    if (pv && pv.error) { const er = $('.pf-err', c); er.textContent = `⚠ ${pv.error}`; er.classList.remove('hidden'); }
     if (pv && pv.time_s) $('.pf-time', c).textContent = `⏱ ${fmtDur(pv.time_s)}`;
     if (pv && pv.weight_g) $('.pf-g', c).textContent = `⚖ ${fmtNum(pv.weight_g, pv.weight_g < 10 ? 1 : 0)} г`;
   };
@@ -456,6 +484,13 @@ async function loadFilePreviews(id, files, card, root) {
     }
     if (!r.supported) { batch.forEach((f) => fill(f.i, null)); return; }
     batch.forEach((f) => fill(f.i, r.previews[f.path]));
+    const errs = batch.map((f) => (r.previews[f.path] || {}).error).filter(Boolean);
+    if (errs.length === batch.length && errs[0].startsWith('Карточки отложены')) {
+      batch.forEach((f, j) => j && fill(f.i, null));
+      files.slice(k + 6).forEach((f, j) => fill(k + 6 + j, { error: errs[0] }));
+      if (status) status.textContent = `${total} файлов · картинки не читаются: ${errs[0]}`;
+      return;
+    }
   }
   if (status && root.isConnected) status.textContent = `${total} файлов`;
 }

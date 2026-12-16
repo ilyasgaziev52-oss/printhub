@@ -80,31 +80,112 @@ def test_preview_cache(tmp_path):
     assert c.png_path("../../etc/passwd") is None
 
 
-class _RangeFtp:
-    def __init__(self, files):
-        self.files, self.closed, self.ranges = files, False, 0
+class _FakeFtpServer:
+    """Вместо FTPS принтера. rest: "ok" — докачка работает, "502" — REST не поддерживается,
+    "ignore" — REST принимается, но файл всё равно отдаётся с начала. После оборванной передачи
+    подключение «виснет» (как у A1): любая команда по нему — таймаут."""
 
-    def size(self, path):
-        return len(self.files[path])
+    def __init__(self, files, rest="ok"):
+        self.files, self.rest, self.conns, self.hung_cmds = files, rest, 0, 0
 
-    def retr_range(self, path, off, n):
-        self.ranges += 1
-        return self.files[path][off:off + n]
+    def connect(self):
+        self.conns += 1
+        return _FakeConn(self)
+
+
+class _FakeSock:
+    def settimeout(self, t):
+        pass
+
+
+class _FakeData:
+    def __init__(self, conn, data):
+        self.conn, self.data, self.pos = conn, data, 0
+
+    def settimeout(self, t):
+        pass
+
+    def recv(self, n):
+        out = self.data[self.pos:self.pos + n]
+        self.pos += len(out)
+        return out
+
+    def close(self):
+        if self.pos < len(self.data):
+            self.conn.hung = True
+
+
+class _FakeConn:
+    def __init__(self, srv):
+        self.srv, self.hung, self.sock = srv, False, _FakeSock()
+
+    def _cmd(self):
+        if self.hung:
+            self.srv.hung_cmds += 1
+            raise TimeoutError("timed out")
+
+    def voidcmd(self, cmd):
+        self._cmd()
+        return "200 OK"
+
+    def transfercmd(self, cmd, rest=None):
+        import ftplib
+        self._cmd()
+        path = cmd.split(" ", 1)[1]
+        data = self.srv.files[path]
+        if rest:
+            if self.srv.rest == "502":
+                raise ftplib.error_perm("502 REST not implemented")
+            if self.srv.rest == "ok":
+                data = data[int(rest):]
+        return _FakeData(self, data)
+
+    def voidresp(self):
+        self._cmd()
+        return "226 Transfer complete"
 
     def quit(self):
-        self.closed = True
+        self._cmd()
+
+    def close(self):
+        pass
 
 
-def test_bambu_file_previews_one_connection():
-    data = _sliced_3mf()
-    ftp = _RangeFtp({"/a.gcode.3mf": data, "/cache/b.gcode.3mf": data[:1000]})   # второй — обрезан
+def _bambu(srv):
     drv = BambuDriver(PrinterConfig(id="b", name="A1", kind="bambu", host="h", serial="039", access_code="1"))
-    conns = []
-    drv._ftp_connect = lambda: conns.append(1) or ftp
-    files = [FileEntry(name="a.gcode.3mf", path="/a.gcode.3mf", size=len(data)),
-             FileEntry(name="b.gcode.3mf", path="/cache/b.gcode.3mf", size=1000)]
-    res = asyncio.run(drv.file_previews(files))
-    assert len(conns) == 1 and ftp.closed
-    assert res["/a.gcode.3mf"]["weight_g"] == 140.12 and res["/a.gcode.3mf"]["png"]
-    assert "error" in res["/cache/b.gcode.3mf"]                  # битый файл не ломает остальные
+    drv._ftp_connect = srv.connect
+    return drv
+
+
+def test_bambu_file_previews_all_server_kinds():
+    data = _sliced_3mf()
+    thumb = base64.b64encode(_png((10, 120, 200), (48, 48))).decode()
+    gcode = ("; HEADER_BLOCK_START\n; total estimated time: 2h 0m 0s\n; total filament weight [g] : 22.5\n"
+             "; HEADER_BLOCK_END\n; thumbnail begin 48x48 %d\n" % len(thumb) +
+             "".join(f"; {thumb[i:i + 76]}\n" for i in range(0, len(thumb), 76)) + "; thumbnail end\n" +
+             "G1 X1\n" * 400_000).encode()
+    for mode in ("ok", "502", "ignore"):
+        srv = _FakeFtpServer({"/a.gcode.3mf": data, "/cache/b.gcode": gcode, "/c.gcode.3mf": data[:1000]}, rest=mode)
+        drv = _bambu(srv)
+        files = [FileEntry(name="a.gcode.3mf", path="/a.gcode.3mf", size=len(data)),
+                 FileEntry(name="b.gcode", path="/cache/b.gcode", size=len(gcode)),
+                 FileEntry(name="c.gcode.3mf", path="/c.gcode.3mf", size=1000)]
+        res = asyncio.run(drv.file_previews(files))
+        assert drv._rest_ok is (mode == "ok"), mode
+        a, b = res["/a.gcode.3mf"], res["/cache/b.gcode"]
+        assert a["time_s"] == 21180 and a["weight_g"] == 140.12 and a["png"], mode
+        assert b["time_s"] == 7200 and b["weight_g"] == 22.5 and b["png"], mode
+        assert "png" not in res["/c.gcode.3mf"]                    # обрезанный файл — без картинки, без падения
+        assert srv.hung_cmds == 0, mode                             # оборванное подключение не переиспользуется
     assert drv.capabilities().previews
+
+
+def test_bambu_previews_back_off_when_printer_fails():
+    class Dead:
+        def connect(self):
+            raise OSError("[WinError 10061] отказ")
+    drv = _bambu(Dead())
+    files = [FileEntry(name=f"{i}.gcode.3mf", path=f"/{i}.gcode.3mf", size=10_000) for i in range(6)]
+    res = asyncio.run(drv.file_previews(files))
+    assert all("error" in r for r in res.values())
+    assert "отложены" in res["/5.gcode.3mf"]["error"]               # после 3 неудач подряд не мучаем принтер

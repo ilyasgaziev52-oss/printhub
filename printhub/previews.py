@@ -172,6 +172,169 @@ def preview_gcode(reader: RangeReader) -> dict[str, Any]:
     return _gcode_info(text)
 
 
+class _Stream:
+    """Чтение потока по порядку с бюджетом байт (сервер без докачки: файл читается только с начала)."""
+
+    def __init__(self, read: Callable[[int], bytes], budget: int):
+        self._read, self.budget, self.total = read, budget, 0
+        self._back = b""                                         # прочитано лишнее — вернуть в поток
+
+    def unread(self, data: bytes) -> None:
+        self._back = data + self._back
+        self.total -= len(data)
+
+    def some(self, n: int) -> bytes:
+        """До n байт (меньше — только в конце файла)."""
+        if self._back:
+            out, self._back = self._back[:n], self._back[n:]
+            self.total += len(out)
+            return out
+        chunk = self._read(n)
+        self.total += len(chunk)
+        if self.total > self.budget:
+            raise _Budget()
+        return chunk
+
+    def exact(self, n: int) -> bytes:
+        out = bytearray()
+        while len(out) < n:
+            chunk = self.some(min(n - len(out), 1 << 16))
+            if not chunk:
+                raise EOFError("файл кончился")
+            out += chunk
+        return bytes(out)
+
+    def skip(self, n: int) -> None:
+        while n > 0:
+            n -= len(self.exact(min(n, 1 << 16)))
+
+
+class _Budget(Exception):
+    pass
+
+
+def preview_3mf_stream(read: Callable[[int], bytes], budget: int = 24 << 20) -> dict[str, Any]:
+    """.gcode.3mf с начала, запись за записью (заголовки ZIP), пока не найдутся картинка и время/граммы
+    (slice_info.config или заголовок G-кода). Читаем не больше budget байт."""
+    import struct
+    import zlib
+    st = _Stream(read, budget)
+    res: dict[str, Any] = {}
+    pngs: dict[str, bytes] = {}
+
+    def done() -> bool:
+        return bool(pngs) and res.get("time_s") is not None
+
+    try:
+        while not done():
+            hdr = st.exact(30)
+            if hdr[:4] != b"PK\x03\x04":
+                break                                           # дальше оглавление — записи кончились
+            flags, method = struct.unpack("<HH", hdr[6:10])
+            csize, usize, nlen, xlen = struct.unpack("<IIHH", hdr[18:30])
+            name = st.exact(nlen).decode("utf-8", "replace")
+            extra = st.exact(xlen)
+            if 0xFFFFFFFF in (csize, usize):                     # zip64: размеры — в доп. поле 0x0001
+                i = 0
+                while i + 4 <= len(extra):
+                    tag, ln = struct.unpack("<HH", extra[i:i + 4])
+                    if tag == 1:
+                        vals = list(struct.unpack(f"<{ln // 8}Q", extra[i + 4:i + 4 + ln - ln % 8]))
+                        if usize == 0xFFFFFFFF and vals:
+                            usize = vals.pop(0)
+                        if csize == 0xFFFFFFFF and vals:
+                            csize = vals.pop(0)
+                    i += 4 + ln
+            is_png = re.fullmatch(r"Metadata/plate_\d+(_small)?\.png", name) is not None
+            is_info = name == "Metadata/slice_info.config"
+            is_gcode = re.fullmatch(r"Metadata/plate_\d+\.gcode", name) is not None
+            if flags & 8:                                        # размер неизвестен — только для deflate
+                if method != 8:
+                    break
+                d = zlib.decompressobj(-15)
+                data = bytearray()
+                while not d.eof:
+                    chunk = st.some(1 << 14)
+                    if not chunk:
+                        raise EOFError("файл кончился")
+                    out = d.decompress(chunk)
+                    if is_png or is_info or (is_gcode and len(data) < HEAD):
+                        data += out
+                st.unread(d.unused_data)
+                sig = st.exact(4)                                # дескриптор: [подпись] crc, размеры
+                st.exact(12 if sig == b"PK\x07\x08" else 8)
+                if is_gcode:
+                    if res.get("time_s") is None:
+                        res.update({k: v for k, v in _gcode_info(bytes(data[:HEAD]).decode("utf-8", "replace")).items()
+                                    if v is not None})
+                    continue
+                if not (is_png or is_info):
+                    continue
+                payload = bytes(data)
+            elif is_png or is_info:
+                raw = st.exact(csize)
+                payload = zlib.decompress(raw, -15) if method == 8 else raw
+            elif is_gcode and res.get("time_s") is None:         # время и граммы — из заголовка G-кода
+                d = zlib.decompressobj(-15) if method == 8 else None
+                head, left = bytearray(), csize
+                while left > 0 and len(head) < HEAD:
+                    chunk = st.exact(min(left, 1 << 16))
+                    left -= len(chunk)
+                    head += d.decompress(chunk) if d else chunk
+                res.update({k: v for k, v in _gcode_info(head.decode("utf-8", "replace")).items() if v is not None})
+                if not done():
+                    st.skip(left)
+                continue
+            else:
+                st.skip(csize)
+                continue
+            if is_png:
+                pngs[name] = payload
+            elif is_info:
+                try:
+                    plates = parse_slice_info(payload.decode("utf-8", "replace"))
+                except Exception:  # noqa: BLE001
+                    plates = []
+                if plates:
+                    p = plates[0]
+                    res.update(time_s=p.prediction_s, weight_g=p.weight_g, plate=p.index,
+                               filaments=[{"type": f.type, "color": f.color, "g": f.used_g} for f in p.filaments],
+                               objects=p.objects[:20])
+    except (_Budget, EOFError):
+        pass
+    if pngs:
+        big = sorted(pngs, key=lambda n: ("_small" in n, n))[0]
+        res["png"] = _thumb(pngs[big])
+    elif "png" in res and not res["png"]:
+        res.pop("png")
+    res["fetched"] = st.total
+    return res
+
+
+def preview_gcode_stream(read: Callable[[int], bytes]) -> dict[str, Any]:
+    """.gcode с начала: картинка, а у Bambu и OrcaSlicer — время и граммы в заголовке."""
+    st = _Stream(read, HEAD + 1)
+    head = bytearray()
+    try:
+        while len(head) < HEAD:
+            head += st.exact(min(1 << 16, HEAD - len(head)))
+    except (_Budget, EOFError):
+        pass
+    res = _gcode_info(head.decode("utf-8", "replace"))
+    res["fetched"] = st.total
+    return res
+
+
+def make_preview_stream(name: str, read: Callable[[int], bytes]) -> dict[str, Any]:
+    """Как make_preview, но файл читается только с начала (сервер не умеет отдавать кусок с середины)."""
+    low = name.lower()
+    if low.endswith(".3mf"):
+        return preview_3mf_stream(read)
+    if low.endswith((".gcode", ".gco", ".g")):
+        return preview_gcode_stream(read)
+    return {}
+
+
 def make_preview(name: str, size: int, fetch: Fetch) -> dict[str, Any]:
     """Сведения о файле по его кускам. Ключи: time_s, weight_g, filaments, objects, png (байты PNG)."""
     reader = RangeReader(size, fetch)

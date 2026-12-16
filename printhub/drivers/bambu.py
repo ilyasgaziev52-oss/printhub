@@ -197,27 +197,6 @@ class _ImplicitFTP(ftplib.FTP_TLS):
         self.sock.settimeout(90)
         return self.voidresp()
 
-    def retr_range(self, path: str, offset: int, length: int) -> bytes:
-        """Кусок файла: REST + RETR, читаем length байт и обрываем передачу (на это сервер отвечает 426)."""
-        self.voidcmd("TYPE I")
-        conn = self.transfercmd(f"RETR {path}", rest=offset or None)
-        buf = bytearray()
-        try:
-            conn.settimeout(30)
-            while len(buf) < length:
-                chunk = conn.recv(min(65536, length - len(buf)))
-                if not chunk:
-                    break
-                buf += chunk
-        finally:
-            conn.close()                                   # без unwrap(): на Bambu зависает
-        self.sock.settimeout(30)
-        try:
-            self.voidresp()                                # 226 — дочитали до конца, 426 — оборвали сами
-        except (ftplib.error_temp, ftplib.error_reply):
-            pass
-        return bytes(buf)
-
     def retr_no_unwrap(self, cmd: str, callback: Any, blocksize: int = 65536) -> str:
         """RETR без unwrap() в конце: на Bambu закрытие TLS канала данных зависает, как и при STOR."""
         self.voidcmd("TYPE I")
@@ -231,6 +210,84 @@ class _ImplicitFTP(ftplib.FTP_TLS):
             conn.close()
         self.sock.settimeout(90)
         return self.voidresp()
+
+
+class _FtpFile:
+    """Чтение файла с принтера кусками для карточек. Каждый оборванный на середине RETR закрывает
+    подключение целиком: FTP-сервер A1/P1 после обрыва передачи может не ответить, и следующий
+    запрос по тому же подключению повиснет. Чтение до конца файла подключение сохраняет."""
+
+    def __init__(self, connect: Any, path: str, size: int, deadline: float):
+        self.connect, self.path, self.size, self.deadline = connect, path, size, deadline
+        self.ftp: Any = None
+
+    def _ftp(self) -> Any:
+        if time.monotonic() > self.deadline:
+            raise TimeoutError("файл читается слишком долго")
+        if self.ftp is None:
+            self.ftp = self.connect()
+        return self.ftp
+
+    def _drop(self) -> None:
+        if self.ftp is not None:
+            try:
+                self.ftp.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self.ftp = None
+
+    def close(self) -> None:
+        if self.ftp is not None:
+            try:
+                self.ftp.sock.settimeout(5)
+                self.ftp.quit()
+            except Exception:  # noqa: BLE001
+                pass
+            self._drop()
+
+    def fetch(self, offset: int, length: int) -> bytes:
+        """length байт с offset (REST + RETR)."""
+        ftp = self._ftp()
+        ftp.voidcmd("TYPE I")
+        conn = ftp.transfercmd(f"RETR {self.path}", rest=offset or None)
+        to_eof = offset + length >= self.size
+        buf = bytearray()
+        try:
+            conn.settimeout(15)
+            while len(buf) < length:
+                chunk = conn.recv(min(65536, length - len(buf)))
+                if not chunk:
+                    break
+                buf += chunk
+        finally:
+            conn.close()                                   # без unwrap(): на Bambu зависает
+        if to_eof:
+            ftp.sock.settimeout(15)
+            try:
+                ftp.voidresp()
+            except ftplib.all_errors:                      # type: ignore[misc]
+                self._drop()
+        else:
+            self._drop()                                   # оборвали — подключение больше не трогаем
+        return bytes(buf)
+
+    def stream(self) -> Any:
+        """Чтение с начала файла (для сервера без докачки); по окончании — close()."""
+        ftp = self._ftp()
+        ftp.voidcmd("TYPE I")
+        conn = ftp.transfercmd(f"RETR {self.path}")
+        conn.settimeout(15)
+        me = self
+
+        def read(n: int) -> bytes:
+            if time.monotonic() > me.deadline:
+                raise TimeoutError("файл читается слишком долго")
+            return conn.recv(n)
+
+        def finish() -> None:
+            conn.close()
+            me._drop()
+        return read, finish
 
 
 _LIST_RE = re.compile(r"^([\-dl])[rwx\-]{9}\s+\d+\s+\S+\s+\S+\s+(\d+)\s+(\w{3})\s+(\d{1,2})\s+([\d:]{4,5})\s+(.+)$")
@@ -271,6 +328,8 @@ class BambuDriver(PrinterDriver):
         super().__init__(*a, **kw)
         self.mqtt: Optional[MqttBridge] = None
         self._last_relocate = -1e9
+        self._rest_ok: Optional[bool] = None    # умеет ли FTP принтера отдавать файл с середины (REST)
+        self._previews_off_until = 0.0          # карточки не читаются — не мучить принтер какое-то время
         self.suggest_host = ""          # диагностика нашла принтер по другому адресу
         self.report: dict[str, Any] = {}
         self.seq = 20000
@@ -749,30 +808,61 @@ class BambuDriver(PrinterDriver):
         async with self._ftp_lock:
             await asyncio.to_thread(work)
 
-    async def file_previews(self, files: list[FileEntry]) -> dict[str, dict[str, Any]]:
-        from ..previews import make_preview
+    PREVIEW_FILE_S = 25.0          # на один файл, потом карточка без картинки
 
-        def work() -> dict[str, dict[str, Any]]:
-            out: dict[str, dict[str, Any]] = {}
-            ftp = self._ftp_connect()                      # одно подключение на всю пачку файлов
+    def _rest_probe(self, path: str, size: int) -> bool:
+        """Отдаёт ли сервер файл с середины: байты 512…575 с REST должны совпасть с теми же без REST."""
+        f = _FtpFile(self._ftp_connect, path, size, time.monotonic() + 20)
+        try:
+            a = f.fetch(0, 1024)
             try:
-                for f in files:
-                    try:
-                        size = f.size or ftp.size(f.path) or 0
-                        out[f.path] = make_preview(f.name, size, lambda off, n, p=f.path: ftp.retr_range(p, off, n))
-                    except ftplib.all_errors as e:          # type: ignore[misc]
-                        out[f.path] = {"error": f"FTP: {e}"}
-                    except Exception as e:  # noqa: BLE001 — файл необычный: карточка без картинки
-                        out[f.path] = {"error": f"{type(e).__name__}: {e}"}
-            finally:
-                try:
-                    ftp.quit()
-                except ftplib.all_errors:
-                    ftp.close()
-            return out
+                b = f.fetch(512, 64)
+            except ftplib.error_perm:                       # 502 REST not implemented
+                return False
+            return len(a) >= 576 and b == a[512:576]
+        finally:
+            f.close()
 
-        async with self._ftp_lock:
-            return await asyncio.to_thread(work)
+    def _preview_one(self, fe: FileEntry) -> dict[str, Any]:
+        from ..previews import make_preview, make_preview_stream
+        size = fe.size or 0
+        if self._rest_ok is None and size > 4096:
+            self._rest_ok = self._rest_probe(fe.path, size)
+            self.log.info("FTP принтера %s файл с середины", "отдаёт" if self._rest_ok else "не отдаёт")
+        f = _FtpFile(self._ftp_connect, fe.path, size, time.monotonic() + self.PREVIEW_FILE_S)
+        try:
+            if self._rest_ok is not False and size:
+                return make_preview(fe.name, size, f.fetch)
+            read, finish = f.stream()
+            try:
+                return make_preview_stream(fe.name, read)
+            finally:
+                finish()
+        finally:
+            f.close()
+
+    async def file_previews(self, files: list[FileEntry]) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        fails = 0
+        for fe in files:
+            if time.monotonic() < self._previews_off_until:
+                out[fe.path] = {"error": "Карточки отложены: принтер не отдаёт файлы. Повторится через 10 минут."}
+                continue
+            # замок — на каждый файл: скачивание или отправка на печать ждёт не больше одной карточки
+            async with self._ftp_lock:
+                try:
+                    out[fe.path] = await asyncio.to_thread(self._preview_one, fe)
+                    fails = 0
+                except (OSError, EOFError, ftplib.Error, DriverError) as e:
+                    out[fe.path] = {"error": f"FTP: {e}" if str(e) else f"FTP: {type(e).__name__}"}
+                    self.log.warning("карточка %s: %s", fe.path, e)
+                    fails += 1
+                    if fails >= 3:
+                        self._previews_off_until = time.monotonic() + 600
+                except Exception as e:  # noqa: BLE001 — файл необычный: карточка без картинки
+                    out[fe.path] = {"error": f"{type(e).__name__}: {e}"}
+                    self.log.warning("карточка %s: %s", fe.path, e)
+        return out
 
     # ------------------------------------------------------------------ камера
     async def camera_frames(self) -> AsyncIterator[bytes]:

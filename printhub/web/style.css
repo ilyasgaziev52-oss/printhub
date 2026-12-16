@@ -240,3 +240,4 @@ main.drag-over { outline: 2px dashed var(--accent); outline-offset: -8px; }
 .pf-actions { display: flex; gap: 4px; margin-top: auto; padding-top: 4px; }
 .pf-actions .btn { padding: 4px 7px; }
 .pf-actions .pf-go { flex: 1; justify-content: center; }
+.pf-err { color: var(--warn); font-size: 11px; overflow-wrap: anywhere; line-height: 1.25; }
