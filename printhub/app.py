@@ -40,7 +40,8 @@ from .drivers import all_driver_classes, get_driver_class
 from .drivers.base import DriverError, NotSupported
 from .library import analyze_path, detect_kind, safe_filename, store_upload
 from .manager import PrinterManager, summarize_analysis
-from .models import PrinterConfig
+from .models import FileEntry, PrinterConfig
+from .previews import PreviewCache
 from .notify import send_telegram
 from . import slicer as slicermod
 
@@ -310,6 +311,49 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
                 pass
             raise err(e) from e
         return tmp, name
+
+    previews = PreviewCache(data / "previews")
+
+    @app.post("/api/printers/{pid}/files/previews")
+    async def printer_file_previews(pid: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Карточки файлов: [{path, name, size, modified}] → {путь: {time_s, weight_g, thumb, key}}.
+        Из кэша — сразу; остальное читается с принтера кусками (до 12 файлов за запрос)."""
+        out: dict[str, Any] = {}
+        todo: list[tuple[str, FileEntry]] = []
+        for f in (body.get("files") or [])[:12]:
+            path = str(f.get("path") or "")
+            if not path:
+                continue
+            k = PreviewCache.key(pid, path, f.get("size"), f.get("modified"))
+            hit = previews.get(k)
+            if hit is not None:
+                out[path] = {**hit, "key": k}
+            else:
+                todo.append((k, FileEntry(name=str(f.get("name") or os.path.basename(path)), path=path,
+                                          size=f.get("size"), modified=f.get("modified"))))
+        if todo:
+            try:
+                res = await asyncio.wait_for(mgr.get(pid).file_previews([e for _, e in todo]), 180)
+            except NotSupported:
+                return {"supported": False, "previews": out}
+            except asyncio.TimeoutError as e:
+                raise HTTPException(504, "Принтер слишком долго отдаёт файлы") from e
+            except Exception as e:  # noqa: BLE001
+                raise err(e) from e
+            for k, e in todo:
+                r = res.get(e.path)
+                if r is None:
+                    continue
+                out[e.path] = ({"error": r["error"], "key": k} if r.get("error")
+                               else {**await asyncio.to_thread(previews.put, k, r), "key": k})
+        return {"supported": True, "previews": out}
+
+    @app.get("/api/previews/{key}.png")
+    async def preview_png(key: str) -> FileResponse:
+        p = previews.png_path(key)
+        if not p:
+            raise HTTPException(404, "Картинки нет")
+        return FileResponse(p, media_type="image/png", headers={"Cache-Control": "max-age=86400"})
 
     @app.get("/api/printers/{pid}/files/download")
     async def printer_download_file(pid: str, path: str = Query(...)) -> FileResponse:

@@ -219,7 +219,12 @@ class MoonrakerPrinter:
             return JSONResponse({"result": {"item": {"path": f.filename}}})  # type: ignore[union-attr]
 
         async def metadata(r: Request) -> JSONResponse:
-            return JSONResponse({"result": {"estimated_time": self.SIM_TOTAL if self.simulate else 600}})
+            name = r.query_params.get("filename", "")
+            stem = name.rsplit(".", 1)[0]
+            thumbs = [{"width": 300, "height": 300, "relative_path": f".thumbs/{stem}-300x300.png"}] \
+                if f".thumbs/{stem}-300x300.png" in self.files else []
+            return JSONResponse({"result": {"estimated_time": self.SIM_TOTAL if self.simulate else 600,
+                                            "filament_weight_total": 10.0, "thumbnails": thumbs}})
 
         async def file_get(r: Request) -> Response:
             name = r.path_params["path"]

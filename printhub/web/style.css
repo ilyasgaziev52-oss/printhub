@@ -225,3 +225,18 @@ main.drag-over { outline: 2px dashed var(--accent); outline-offset: -8px; }
 .mgroup + .mgroup { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
 .mgroup h4 { margin: 0 0 8px; font-size: 13px; }
 .mo-span { grid-column: 1 / -1; }
+
+/* файлы на принтере — карточки как в Bambu Studio */
+.pf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; max-height: 70vh; overflow-y: auto; padding-right: 2px; }
+.pf-card { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; }
+.pf-img { position: relative; aspect-ratio: 1 / 1; background: #eef0f3; display: flex; align-items: center; justify-content: center; }
+.pf-img img { width: 100%; height: 100%; object-fit: contain; }
+.pf-icon, .pf-wait { font-size: 40px; opacity: .45; }
+.pf-wait { font-size: 26px; }
+.pf-tag { position: absolute; top: 6px; left: 6px; font-size: 11px; background: rgba(0,0,0,.55); color: #fff; border-radius: 4px; padding: 1px 6px; }
+.pf-body { padding: 8px; display: flex; flex-direction: column; gap: 4px; flex: 1; }
+.pf-name { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; line-height: 1.25; }
+.pf-meta { font-size: 12px; display: flex; gap: 10px; flex-wrap: wrap; }
+.pf-actions { display: flex; gap: 4px; margin-top: auto; padding-top: 4px; }
+.pf-actions .btn { padding: 4px 7px; }
+.pf-actions .pf-go { flex: 1; justify-content: center; }

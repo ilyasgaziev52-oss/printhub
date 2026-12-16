@@ -211,13 +211,14 @@ class MoonrakerDriver(PrinterDriver):
     # ------------------------------------------------------------------ операции
     def capabilities(self) -> Capabilities:
         return Capabilities(upload=True, start=True, pause=True, resume=True, stop=True, files=True,
-                            delete=True, download=True, camera=self._has_cam, light="output_pin caselight" in self._objects,
+                            delete=True, download=True, previews=True, camera=self._has_cam, light="output_pin caselight" in self._objects,
                             gcode=True, speed=True)
 
     async def list_files(self) -> list[FileEntry]:
         res = await self._get("/server/files/list", root="gcodes")
         out = [FileEntry(name=os.path.basename(f["path"]), path=f["path"], size=f.get("size"),
-                         modified=f.get("modified")) for f in res or []]
+                         modified=f.get("modified")) for f in res or []
+               if not any(part.startswith(".") for part in f["path"].split("/"))]      # .thumbs и т. п.
         out.sort(key=lambda f: f.modified or 0, reverse=True)
         return out
 
@@ -242,6 +243,32 @@ class MoonrakerDriver(PrinterDriver):
     async def download_file(self, remote_path: str, dest: str,
                             progress: Optional[ProgressCallback] = None) -> None:
         await _http_download(f"{self.base}/server/files/gcodes/{quote(remote_path)}", self._headers(), dest, progress)
+
+    async def file_previews(self, files: list[FileEntry]) -> dict[str, dict[str, Any]]:
+        """Moonraker сам знает время, граммы и картинки файла (метаданные слайсера)."""
+        from ..previews import _thumb
+        out: dict[str, dict[str, Any]] = {}
+        async with httpx.AsyncClient(timeout=15) as c:
+            for f in files:
+                try:
+                    r = await c.get(self.base + "/server/files/metadata", params={"filename": f.path},
+                                    headers=self._headers())
+                    r.raise_for_status()
+                    meta = r.json().get("result") or {}
+                    res: dict[str, Any] = {"time_s": meta.get("estimated_time"),
+                                           "weight_g": meta.get("filament_weight_total")}
+                    thumbs = [t for t in meta.get("thumbnails") or [] if t.get("relative_path")]
+                    if thumbs:
+                        t = max(thumbs, key=lambda t: t.get("width") or 0)
+                        folder = os.path.dirname(f.path)
+                        rel = (folder + "/" if folder else "") + t["relative_path"]
+                        img = await c.get(f"{self.base}/server/files/gcodes/{quote(rel)}", headers=self._headers())
+                        if img.status_code == 200:
+                            res["png"] = _thumb(img.content)
+                    out[f.path] = res
+                except Exception as e:  # noqa: BLE001
+                    out[f.path] = {"error": f"{type(e).__name__}: {e}"}
+        return out
 
     async def start_print(self, remote_path: str, options: Optional[dict[str, Any]] = None) -> None:
         await self._post("/printer/print/start", filename=remote_path)

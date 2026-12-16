@@ -144,6 +144,10 @@ class PrinterDriver(ABC):
         """Скачать файл с принтера (карта памяти, хранилище) в локальный файл dest."""
         raise NotSupported("Скачивание файлов с этого принтера не поддерживается")
 
+    async def file_previews(self, files: list[FileEntry]) -> dict[str, dict[str, Any]]:
+        """Картинка, время и граммы файлов на принтере: {путь: {time_s, weight_g, png, …} или {error}}."""
+        raise NotSupported("Картинки файлов с этого принтера не поддерживаются")
+
     async def start_print(self, remote_path: str, options: Optional[dict[str, Any]] = None) -> None:
         raise NotSupported("Запуск печати не поддерживается")
 

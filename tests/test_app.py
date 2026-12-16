@@ -131,6 +131,22 @@ async def test_full_flow(tmp_path):
             assert imp["filename"] == "cube.gcode" and imp["kind"] == "gcode"
             assert imp["analysis"]["gcode"]["filament_g"] == 10
             assert not [f for f in os.listdir(tmp_path / "data") if f.endswith(".part")]   # временные файлы убраны
+            # карточки файлов: время, граммы и картинка (Moonraker отдаёт их в метаданных); второй раз — из кэша
+            from PIL import Image
+            png = io.BytesIO()
+            Image.new("RGB", (300, 300), (30, 160, 90)).save(png, "PNG")
+            pr.files[".thumbs/cube-300x300.png"] = png.getvalue()
+            body = {"files": [{"path": f["path"], "name": f["name"], "size": f["size"], "modified": f["modified"]}
+                              for f in files if f["name"] == "cube.gcode"]}
+            pv = (await c.post(f"/printers/{pid}/files/previews", json=body)).json()
+            card = pv["previews"]["cube.gcode"]
+            assert pv["supported"] and card["time_s"] == 600 and card["weight_g"] == 10.0 and card["thumb"]
+            img = await c.get(f"/previews/{card['key']}.png")
+            assert img.status_code == 200 and Image.open(io.BytesIO(img.content)).size == (256, 256)
+            del pr.files[".thumbs/cube-300x300.png"]
+            again = (await c.post(f"/printers/{pid}/files/previews", json=body)).json()["previews"]["cube.gcode"]
+            assert again == card
+            assert (await c.get("/previews/0123456789abcdef0123.png")).status_code == 404
 
             # 3D-модель: битая → ремонт → оценка
             box = trimesh.creation.box((20, 20, 20))

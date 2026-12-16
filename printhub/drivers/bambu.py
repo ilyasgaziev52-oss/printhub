@@ -197,6 +197,27 @@ class _ImplicitFTP(ftplib.FTP_TLS):
         self.sock.settimeout(90)
         return self.voidresp()
 
+    def retr_range(self, path: str, offset: int, length: int) -> bytes:
+        """Кусок файла: REST + RETR, читаем length байт и обрываем передачу (на это сервер отвечает 426)."""
+        self.voidcmd("TYPE I")
+        conn = self.transfercmd(f"RETR {path}", rest=offset or None)
+        buf = bytearray()
+        try:
+            conn.settimeout(30)
+            while len(buf) < length:
+                chunk = conn.recv(min(65536, length - len(buf)))
+                if not chunk:
+                    break
+                buf += chunk
+        finally:
+            conn.close()                                   # без unwrap(): на Bambu зависает
+        self.sock.settimeout(30)
+        try:
+            self.voidresp()                                # 226 — дочитали до конца, 426 — оборвали сами
+        except (ftplib.error_temp, ftplib.error_reply):
+            pass
+        return bytes(buf)
+
     def retr_no_unwrap(self, cmd: str, callback: Any, blocksize: int = 65536) -> str:
         """RETR без unwrap() в конце: на Bambu закрытие TLS канала данных зависает, как и при STOR."""
         self.voidcmd("TYPE I")
@@ -504,8 +525,8 @@ class BambuDriver(PrinterDriver):
         control = self.dev_mode is not False
         cam = self.model in CAMERA_RTSP or self.model in CAMERA_6000
         return Capabilities(upload=True, start=control, pause=control, resume=control, stop=control,
-                            files=True, delete=True, download=True, camera=cam, light=True, gcode=control,
-                            speed=control)
+                            files=True, delete=True, download=True, previews=True, camera=cam, light=True,
+                            gcode=control, speed=control)
 
     def _require_control(self) -> None:
         if self.dev_mode is False:
@@ -727,6 +748,31 @@ class BambuDriver(PrinterDriver):
 
         async with self._ftp_lock:
             await asyncio.to_thread(work)
+
+    async def file_previews(self, files: list[FileEntry]) -> dict[str, dict[str, Any]]:
+        from ..previews import make_preview
+
+        def work() -> dict[str, dict[str, Any]]:
+            out: dict[str, dict[str, Any]] = {}
+            ftp = self._ftp_connect()                      # одно подключение на всю пачку файлов
+            try:
+                for f in files:
+                    try:
+                        size = f.size or ftp.size(f.path) or 0
+                        out[f.path] = make_preview(f.name, size, lambda off, n, p=f.path: ftp.retr_range(p, off, n))
+                    except ftplib.all_errors as e:          # type: ignore[misc]
+                        out[f.path] = {"error": f"FTP: {e}"}
+                    except Exception as e:  # noqa: BLE001 — файл необычный: карточка без картинки
+                        out[f.path] = {"error": f"{type(e).__name__}: {e}"}
+            finally:
+                try:
+                    ftp.quit()
+                except ftplib.all_errors:
+                    ftp.close()
+            return out
+
+        async with self._ftp_lock:
+            return await asyncio.to_thread(work)
 
     # ------------------------------------------------------------------ камера
     async def camera_frames(self) -> AsyncIterator[bytes]:

@@ -355,7 +355,7 @@ function showCamera(id, on) {
 
 async function showPrinterFiles(id) {
   const p = S.printers[id];
-  const m = modal(`Файлы на принтере — ${p.config.name}`, '<p class="muted">Загрузка…</p>');
+  const m = modal(`Файлы на принтере — ${p.config.name}`, '<p class="muted">Загрузка…</p>', { wide: true });
   let files;
   try {
     files = await api(`/printers/${id}/files`);
@@ -364,31 +364,53 @@ async function showPrinterFiles(id) {
     return;
   }
   if (!files.length) { m.el.innerHTML = '<p class="muted">Файлов нет</p>'; return; }
-  m.el.innerHTML = `<div class="table-wrap"><table><thead><tr><th>Файл</th><th class="num">Размер</th><th>Дата</th><th></th></tr></thead><tbody>
-    ${files.map((f, i) => `<tr><td style="overflow-wrap:anywhere">${esc(f.path)}</td><td class="num">${fmtSize(f.size)}</td><td>${fmtDate(f.modified)}</td>
-      <td style="white-space:nowrap"><button class="btn small primary" data-print="${i}">▶ Печать</button>
-      ${p.capabilities.download ? `<a class="btn small" title="Скачать на компьютер" download="${esc(f.name)}"
-        href="/api/printers/${id}/files/download?path=${encodeURIComponent(f.path)}">⬇</a>
-        <button class="btn small" data-imp="${i}" title="Скопировать с принтера в каталог PrintHub">📥 В каталог</button>` : ''}
-      ${p.capabilities.delete ? `<button class="btn small danger" data-del="${i}">🗑</button>` : ''}</td></tr>`).join('')}
-    </tbody></table></div>
-    ${p.capabilities.download ? '<p class="muted small" style="margin:8px 0 0">⬇ — скачать файл на компьютер, «В каталог» — забрать в «Модели»: оттуда его можно открыть, напечатать на другом принтере или скачать позже.</p>' : ''}`;
-  m.el.querySelectorAll('[data-imp]').forEach((b) => {
-    b.onclick = async () => {
-      const f = files[+b.dataset.imp];
-      b.disabled = true; b.textContent = '⏳ Копирую…';
-      const it = await guard(() => api(`/printers/${id}/files/import?path=${encodeURIComponent(f.path)}`, { method: 'POST' }),
-        `«${f.name}» — в каталоге`);
-      b.textContent = it ? '✓ В каталоге' : '📥 В каталог';
-      b.disabled = !!it;
-    };
-  });
+  const caps = p.capabilities;
+  const short = (f) => f.name.replace(/\.(gcode\.3mf|3mf|gcode|gco|g)$/i, '');
+  const folder = (f) => { const p = f.path.replace(/^\//, ''); return p.includes('/') ? p.replace(/\/[^/]*$/, '') : ''; };
+  m.el.innerHTML = `
+    <div class="row" style="gap:8px;margin-bottom:10px;flex-wrap:wrap">
+      <input id="pf-q" type="search" placeholder="Поиск по имени" style="flex:1;min-width:180px">
+      <span class="muted small" id="pf-status">${files.length} ${files.length % 10 === 1 && files.length % 100 !== 11 ? 'файл' : 'файлов'}</span>
+    </div>
+    <div class="pf-grid">${files.map((f, i) => `
+      <div class="pf-card" data-i="${i}">
+        <div class="pf-img">${caps.previews ? '<span class="pf-wait">⏳</span>' : '<span class="pf-icon">📄</span>'}
+          ${folder(f) ? `<span class="pf-tag">${esc(folder(f))}</span>` : ''}</div>
+        <div class="pf-body">
+          <div class="pf-name" title="${esc(f.path)}">${esc(short(f))}</div>
+          <div class="pf-meta"><span class="pf-time"></span><span class="pf-g"></span></div>
+          <div class="pf-meta muted">${fmtDate(f.modified)} · ${fmtSize(f.size)}</div>
+          <div class="pf-actions">
+            <button class="btn small primary pf-go" data-print="${i}">▶ Печать</button>
+            ${caps.download ? `<a class="btn small" title="Скачать на компьютер" download="${esc(f.name)}"
+              href="/api/printers/${id}/files/download?path=${encodeURIComponent(f.path)}">⬇</a>
+              <button class="btn small" data-imp="${i}" title="Скопировать с принтера в каталог PrintHub">📥</button>` : ''}
+            ${caps.delete ? `<button class="btn small danger" data-del="${i}" title="Удалить с принтера">🗑</button>` : ''}
+          </div>
+        </div>
+      </div>`).join('')}</div>
+    ${caps.download ? '<p class="muted small" style="margin:10px 0 0">⬇ — скачать на компьютер, 📥 — забрать в «Модели»: оттуда файл можно открыть, напечатать на другом принтере или скачать позже.</p>' : ''}`;
+  const card = (i) => $(`.pf-card[data-i="${i}"]`, m.el);
+  $('#pf-q', m.el).oninput = (e) => {
+    const q = e.target.value.trim().toLowerCase();
+    files.forEach((f, i) => card(i).classList.toggle('hidden', !!q && !f.path.toLowerCase().includes(q)));
+  };
   m.el.querySelectorAll('[data-print]').forEach((b) => {
     b.onclick = async () => {
       const f = files[+b.dataset.print];
       if (!confirmBox(`Запустить печать «${f.name}»? Убедитесь, что стол свободен.`)) return;
       await guard(() => api(`/printers/${id}/print`, { method: 'POST', json: { path: f.path, options: {} } }), 'Печать запущена');
       m.close();
+    };
+  });
+  m.el.querySelectorAll('[data-imp]').forEach((b) => {
+    b.onclick = async () => {
+      const f = files[+b.dataset.imp];
+      b.disabled = true; b.textContent = '⏳';
+      const it = await guard(() => api(`/printers/${id}/files/import?path=${encodeURIComponent(f.path)}`, { method: 'POST' }),
+        `«${f.name}» — в каталоге`);
+      b.textContent = it ? '✓' : '📥';
+      b.disabled = !!it;
     };
   });
   m.el.querySelectorAll('[data-del]').forEach((b) => {
@@ -399,6 +421,43 @@ async function showPrinterFiles(id) {
       m.close(); showPrinterFiles(id);
     };
   });
+  if (caps.previews) loadFilePreviews(id, files, card, m.el);
+}
+
+/** Картинки, время и граммы — пачками по 6 файлов, по порядку: сначала верхние карточки. */
+async function loadFilePreviews(id, files, card, root) {
+  const fill = (i, pv) => {
+    const c = card(i);
+    if (!c) return;
+    const img = $('.pf-img', c);
+    const wait = $('.pf-wait', img);
+    if (pv && pv.thumb) {
+      const el = document.createElement('img');
+      el.alt = ''; el.loading = 'lazy'; el.src = `/api/previews/${pv.key}.png`;
+      if (wait) wait.replaceWith(el); else img.prepend(el);
+    } else if (wait) wait.outerHTML = `<span class="pf-icon" title="${esc((pv && pv.error) || 'В файле нет картинки')}">📄</span>`;
+    if (pv && pv.time_s) $('.pf-time', c).textContent = `⏱ ${fmtDur(pv.time_s)}`;
+    if (pv && pv.weight_g) $('.pf-g', c).textContent = `⚖ ${fmtNum(pv.weight_g, pv.weight_g < 10 ? 1 : 0)} г`;
+  };
+  const status = $('#pf-status', root);
+  const total = files.length;
+  for (let k = 0; k < total; k += 6) {
+    if (!root.isConnected) return;                                    // окно закрыли
+    const batch = files.slice(k, k + 6).map((f, j) => ({ ...f, i: k + j }));
+    if (status) status.textContent = `${total} файлов · картинки ${Math.min(k + 6, total)}/${total}…`;
+    let r;
+    try {
+      r = await api(`/printers/${id}/files/previews`, { method: 'POST',
+        json: { files: batch.map((f) => ({ path: f.path, name: f.name, size: f.size, modified: f.modified })) } });
+    } catch (e) {
+      batch.forEach((f) => fill(f.i, { error: e.message || String(e) }));
+      if (status) status.textContent = `${total} файлов · картинки не загрузились: ${e.message || e}`;
+      return;
+    }
+    if (!r.supported) { batch.forEach((f) => fill(f.i, null)); return; }
+    batch.forEach((f) => fill(f.i, r.previews[f.path]));
+  }
+  if (status && root.isConnected) status.textContent = `${total} файлов`;
 }
 
 // ------------------------------------------------------------------ поиск и добавление

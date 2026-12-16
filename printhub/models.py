@@ -138,6 +138,7 @@ class Capabilities:
     files: bool = False
     delete: bool = False
     download: bool = False
+    previews: bool = False      # картинки, время и граммы файлов на принтере
     camera: bool = False
     light: bool = False
     gcode: bool = False
