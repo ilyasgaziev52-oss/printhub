@@ -276,6 +276,6 @@ async def test_crm_latest_version_kicks_update(tmp_path):
     await s.sync_once()
     assert kicks == ["99.0.0"]               # один раз, а не на каждом обмене
     latest["v"] = "0.1"
-    s._newer_kick = 0
+    s._newer_kick = None
     await s.sync_once()
     assert kicks == ["99.0.0"]               # старая версия - ничего

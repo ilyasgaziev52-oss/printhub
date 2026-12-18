@@ -107,7 +107,7 @@ class CrmSync:
         self.add_printer: Optional[Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = None
         # CRM сообщает номер последнего выпуска - если он новее, сразу проверить обновление
         self.on_newer_version: Optional[Callable[[str], None]] = None
-        self._newer_kick = 0.0
+        self._newer_kick: Optional[float] = None   # когда последний раз запускали проверку
 
     # ------------------------------------------------------------------ настройки
     def config(self) -> tuple[str, str]:
@@ -287,7 +287,10 @@ class CrmSync:
         if not latest or not self.on_newer_version:
             return
         from .updater import parse_version
-        if parse_version(latest) <= parse_version(__version__) or time.monotonic() - self._newer_kick < 600:
+        if parse_version(latest) <= parse_version(__version__):
+            return
+        # monotonic() на Windows отсчитывается от включения ПК - сразу после включения он меньше 600
+        if self._newer_kick is not None and time.monotonic() - self._newer_kick < 600:
             return
         self._newer_kick = time.monotonic()
         log.info("CRM: вышла версия %s, проверяю обновление", latest)
