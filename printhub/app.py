@@ -134,6 +134,31 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
             return resp
         return await call_next(request)
 
+    # Защита от внедрения скриптов (CSP). Через CRM интерфейс живёт на одном адресе с CRM
+    # (crm.rever.kz/r3d/), поэтому чужой скрипт в имени файла или принтера мог бы добраться до входа
+    # в CRM. Браузер выполняет только файлы программы и два её встроенных скрипта (по хэшу).
+    def _csp() -> str:
+        import hashlib
+        import re as _re
+        try:
+            html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        except OSError:
+            html = ""
+        hashes = " ".join("'sha256-" + base64.b64encode(hashlib.sha256(m.encode()).digest()).decode() + "'"
+                          for m in _re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html, _re.S))
+        return ("default-src 'self'; script-src 'self' " + hashes + "; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; worker-src 'self' blob:; "
+                "object-src 'none'; base-uri 'self'; form-action 'self'")
+    csp = _csp()
+
+    @app.middleware("http")
+    async def csp_mw(request: Request, call_next):  # noqa: ANN001, ANN202
+        resp = await call_next(request)
+        if resp.headers.get("content-type", "").startswith("text/html"):
+            resp.headers["Content-Security-Policy"] = csp
+            resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
+
     def err(e: Exception) -> HTTPException:
         if isinstance(e, KeyError):
             return HTTPException(404, "Не найдено")

@@ -275,12 +275,15 @@ class Tunnel:
         try:
             async with self._client().stream(method, local + path, headers=headers,
                                              content=body() if has_body else None) as r:
-                rh: dict[str, str] = {}
+                rh: dict[str, Any] = {}
                 for k, v in r.headers.multi_items():
                     k = k.lower()
                     if k in HOP:
                         continue
-                    rh[k] = f"{rh[k]}, {v}" if k in rh and k != "set-cookie" else v
+                    if k == "set-cookie":
+                        rh.setdefault(k, []).append(v)     # несколько cookie - списком
+                    else:
+                        rh[k] = f"{rh[k]}, {v}" if k in rh else v
                 await self.send(RES, st.sid, jbytes({"status": r.status_code, "headers": rh}))
                 async for chunk in r.aiter_raw():
                     if chunk:

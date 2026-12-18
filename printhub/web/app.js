@@ -952,7 +952,7 @@ function moldParamsHtml(kind, mats) {
     <input data-mo="${k}" type="number" step="${step}" min="${min}" max="${max}" value="${o[k] ?? ''}"></label>`;
   const chk = (k, label, title = '') => `<label class="row small" ${title ? `title="${esc(title)}"` : ''}><input type="checkbox" data-mo="${k}" ${o[k] ? 'checked' : ''}> ${label}</label>`;
   const sel = (k, label, opts, title = '') => `<label class="field" ${title ? `title="${esc(title)}"` : ''}>${label}<select data-mo="${k}">${opts.map(([v, t]) =>
-    `<option value="${v}" ${String(o[k]) === String(v) ? 'selected' : ''}>${t}</option>`).join('')}</select></label>`;
+    `<option value="${esc(v)}" ${String(o[k]) === String(v) ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>`;
   if (kind === 'silicone_box') {
     return `<div class="mgroup"><h4>Опалубка</h4><div class="form form-2">
       ${sel('shape', 'Форма стенок', [['contour', 'по контуру модели'], ['box', 'прямоугольный короб']], 'По контуру — силикона уходит в 2–3 раза меньше')}

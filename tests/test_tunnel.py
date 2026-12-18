@@ -118,6 +118,9 @@ async def test_tunnel(tmp_path):
             res = await crm.request(2, "GET", "/")
             html = crm.body(2).decode()
             assert res["status"] == 200 and 'src="app.js"' in html and "/api" not in html
+            # защита от внедрения скриптов: только файлы программы и её встроенные скрипты по хэшу
+            csp = res["headers"]["content-security-policy"]
+            assert "script-src 'self' 'sha256-" in csp and "unsafe-inline" not in csp.split("style-src")[0]
 
             # загрузка файла кадрами DATA: окно возвращается CREDIT-ами
             req = httpx.Request("POST", "http://x/api/library", files={"file": ("big.gcode", io.BytesIO(big), "text/plain")})
