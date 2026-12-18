@@ -173,14 +173,21 @@ const TAB_ALIAS = { discover: ['printers'], library: ['models', 'list'], prepare
 function setTab(tab, sub) {
   if (tab === 'discover') S.addOpen = true;
   if (TAB_ALIAS[tab]) [tab, sub] = [TAB_ALIAS[tab][0], sub || TAB_ALIAS[tab][1]];
-  if (!['printers', 'models', 'jobs', 'settings'].includes(tab)) tab = 'printers';
+  if (!['printers', 'models', 'jobs', 'production', 'settings'].includes(tab)) tab = 'printers';
   if (tab === 'models') S.sub = sub || 'list';
   if (S.prepare.viewer && !(tab === 'models' && S.sub === 'prepare')) { S.prepare.viewer.dispose(); S.prepare.viewer = null; }
   if (S.mold && S.mold.viewer && !(tab === 'models' && S.sub === 'mold')) { S.mold.viewer.dispose(); S.mold.viewer = null; }
   S.tab = tab;
   localStorageSet('tab', tab);
-  $$('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
-  ({ printers: renderPrinters, models: renderModels, jobs: renderJobs, settings: renderSettingsPage })[tab]();
+  // пункт меню с data-sub горит на своей подстранице, без него — на остальных подстраницах вкладки
+  const navSubs = $$('#nav button[data-sub]').map((b) => `${b.dataset.tab}/${b.dataset.sub}`);
+  $$('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab &&
+    (b.dataset.sub ? b.dataset.sub === S.sub : !navSubs.includes(`${tab}/${S.sub}`))));
+  const main = $('#main');
+  main.classList.remove('page-anim'); void main.offsetWidth; main.classList.add('page-anim');
+  main.scrollTop = 0;
+  ({ printers: renderPrinters, models: renderModels, jobs: renderJobs, production: renderProduction,
+    settings: renderSettingsPage })[tab]();
 }
 /** Блок страницы-сборки; если пользователь уже ушёл с этой страницы — отрисовка уходит «в никуда», а не поверх другой вкладки. */
 function view(id) { return $('#' + id) || document.createElement('div'); }
@@ -252,7 +259,21 @@ window.addEventListener('resize', () => {
   clearTimeout(zoomTimer);
   zoomTimer = setTimeout(() => { const z = String(currentZoom()); if (document.documentElement.style.zoom !== z) applyZoom(); }, 200);
 });
-$('#nav').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setTab(b.dataset.tab); });
+$('#nav').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setTab(b.dataset.tab, b.dataset.sub); });
+
+// ------------------------------------------------------------------ тема: как в системе / светлая / тёмная
+function applyTheme(t) {
+  if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+  else document.documentElement.removeAttribute('data-theme');
+  $$('#theme-switch button').forEach((b) => b.classList.toggle('active', b.dataset.themeSet === (t || 'auto')));
+}
+applyTheme(localStorageGet('theme') || 'auto');
+$('#theme-switch').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-theme-set]');
+  if (!b) return;
+  localStorageSet('theme', b.dataset.themeSet);
+  applyTheme(b.dataset.themeSet);
+});
 
 // ------------------------------------------------------------------ принтеры
 function renderPrinters() {
@@ -1072,6 +1093,20 @@ async function buildMoldPreview(keepCamera) {
     $('#mo-offset-val').textContent = (M.opts.two_part.offset == null ? 'авто: ' : '') + fmtNum(i.split_mm - mid, 1);
   }
   $('#mo-result').innerHTML = moldResultHtml(r, M.kind);
+  const toProd = $('#mo-to-prod');
+  if (toProd) toProd.onclick = async () => {
+    const opt = $('#mo-item') && $('#mo-item').selectedOptions[0];
+    const name = (opt ? opt.textContent : 'Форма').replace(/\.(stl|obj|3mf)$/i, '').trim();
+    const i = r.info;
+    // сухого гипса на изделие ≈ 1,3 г на см³ (высокопрочный гипс, вода/гипс ≈ 0,35) — поправите в изделии
+    const plaster = i.model_cm3 ? Math.round(i.model_cm3 * 1.3) : 0;
+    setTab('production');
+    await new Promise((ok) => setTimeout(ok, 300));
+    if (!S.prod || !S.prod.data) S.prod = { ...(S.prod || {}), data: await api('/production') };
+    const exist = S.prod.data.products.find((p) => p.name.toLowerCase() === name.toLowerCase());
+    editMold({ name: `${name} — форма`, silicone_g: Math.round(i.silicone_g_with_reserve || i.silicone_g || 0),
+      product_id: exist ? exist.id : null }, exist ? {} : { newProduct: { name, plaster_g: plaster } });
+  };
   $('#mo-save').onclick = async () => {
     const s = await guard(() => api(`/mold/preview/${r.preview_id}/save`, { method: 'POST' }), 'Форма сохранена в каталог');
     if (s) { $('#mo-save').textContent = `✓ ${s.filename}`; $('#mo-prep').classList.remove('hidden');
@@ -1114,6 +1149,7 @@ function moldResultHtml(r, kind) {
     <div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap">
       <button class="btn primary" id="mo-save">💾 В каталог (3MF)</button>
       <a class="btn" href="/api/mold/preview/${r.preview_id}/parts.zip">⬇ STL по деталям</a>
+      ${kind === 'silicone_box' ? '<button class="btn" id="mo-to-prod" title="Завести силиконовую форму в «Гипс и силикон»: ресурс, заливки, себестоимость">＋ В учёт форм</button>' : ''}
       <button class="btn hidden" id="mo-prep">✨ Подготовить к печати</button></div>`;
 }
 
@@ -1161,7 +1197,7 @@ async function sendDialog(id) {
     <div class="form">
       <label class="field">Принтер<select name="printer">${list.map((p) => `<option value="${p.config.id}">${esc(p.config.name)} — ${STATE_RU[p.status?.state] || ''}</option>`).join('')}</select></label>
       ${plates.length > 1 ? `<label class="field">Пластина<select name="plate">${plates.map((p) => `<option value="${p.index}">№${p.index} · ${fmtDur(p.prediction_s)} · ${fmtNum(p.weight_g, 1)} г</option>`).join('')}</select></label>` : ''}
-      <label class="field">Материал (для учёта и стоимости)<select name="material"><option value="">—</option>${S.materials.map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select></label>
+      <label class="field">Материал (для учёта и стоимости)<select name="material"><option value="">—</option>${S.materials.filter((x) => x.technology !== 'casting').map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select></label>
     </div>
     <div id="bambu-opts" class="row" style="margin-top:10px">
       <label class="row small"><input type="checkbox" name="use_ams" checked> AMS</label>
@@ -1530,7 +1566,7 @@ async function sliceDialog(id) {
 // ------------------------------------------------------------------ калькулятор
 async function renderCalc() {
   const [items, materials] = await Promise.all([api('/library'), api('/materials')]);
-  S.materials = materials;
+  S.materials = materials.filter((x) => x.technology !== 'casting');
   const printers = S.order.map((id) => S.printers[id]).filter(Boolean);
   view('models-body').innerHTML = `${modelsTitle('Калькулятор времени и стоимости')}
   <div class="cols"><div class="panel">
@@ -1663,7 +1699,7 @@ async function renderMaterials() {
   S.materials = await api('/materials');
   view('set-mat').innerHTML = `<div class="row" style="margin-bottom:12px"><h2 style="margin:0">Материалы</h2><span class="spacer"></span><button class="btn primary" id="m-add">+ Добавить</button></div>
     <div class="panel"><div class="table-wrap"><table><thead><tr><th></th><th>Название</th><th>Тип</th><th>Технология</th><th class="num">Цена за кг</th><th class="num">Плотность</th><th class="num">Остаток</th><th></th></tr></thead><tbody>
-    ${S.materials.map((m) => `<tr><td><span class="swatch" style="background:${esc(m.color || '#888')}"></span></td><td>${esc(m.name)}</td><td>${esc(m.type)}</td><td>${m.technology === 'resin' ? 'смола' : 'пластик'}</td>
+    ${S.materials.map((m) => `<tr><td><span class="swatch" style="background:${esc(m.color || '#888')}"></span></td><td>${esc(m.name)}</td><td>${esc(m.type)}</td><td>${m.technology === 'resin' ? 'смола' : m.technology === 'casting' ? 'литьё' : 'пластик'}</td>
       <td class="num">${money(m.price)}</td><td class="num">${fmtNum(m.density, 2)} г/см³</td><td class="num">${fmtNum(m.remaining_g, 0)} г${m.remaining_g < 150 ? ' ⚠' : ''}</td>
       <td style="white-space:nowrap"><button class="btn small" data-edit="${m.id}">✎</button><button class="btn small danger" data-del="${m.id}">🗑</button></td></tr>`).join('')}</tbody></table></div>
     <p class="small muted">Остаток уменьшается автоматически после печати, если при отправке выбран материал.</p></div>`;
@@ -1672,10 +1708,10 @@ async function renderMaterials() {
   $$('[data-del]').forEach((b) => { b.onclick = async () => { if (confirmBox('Удалить материал?')) { await api(`/materials/${b.dataset.del}`, { method: 'DELETE' }); renderMaterials(); } }; });
 }
 
-function editMaterial(mt) {
+function editMaterial(mt, onSaved) {
   const m = modal(mt.id ? 'Материал' : 'Новый материал', `<div class="form">
     <label class="field">Название<input name="name" value="${esc(mt.name || '')}"></label>
-    <label class="field">Технология<select name="technology"><option value="fdm" ${mt.technology === 'fdm' ? 'selected' : ''}>пластик</option><option value="resin" ${mt.technology === 'resin' ? 'selected' : ''}>смола</option></select></label>
+    <label class="field">Технология<select name="technology"><option value="fdm" ${mt.technology === 'fdm' ? 'selected' : ''}>пластик</option><option value="resin" ${mt.technology === 'resin' ? 'selected' : ''}>смола</option><option value="casting" ${mt.technology === 'casting' ? 'selected' : ''}>литьё (гипс, силикон, лак)</option></select></label>
     <label class="field">Тип<input name="type" value="${esc(mt.type || '')}" placeholder="PLA, PETG, ABS-like…"></label>
     <label class="field">Цвет<input name="color" type="color" value="${esc(mt.color || '#ffffff')}"></label>
     <label class="field">Цена за кг<input name="price" type="number" value="${mt.price ?? ''}"></label>
@@ -1686,7 +1722,7 @@ function editMaterial(mt) {
   $('#save', m.el).onclick = async () => {
     const g = (n) => m.el.querySelector(`[name=${n}]`).value;
     const body = { id: mt.id, name: g('name'), technology: g('technology'), type: g('type'), color: g('color'), price: +g('price') || 0, density: +g('density') || 1.24, diameter: +g('diameter') || 0, remaining_g: +g('remaining_g') || 0, notes: mt.notes || '' };
-    if (await guard(() => api('/materials', { method: 'POST', json: body }), 'Сохранено')) { m.close(); renderMaterials(); }
+    if (await guard(() => api('/materials', { method: 'POST', json: body }), 'Сохранено')) { m.close(); (onSaved || renderMaterials)(); }
   };
 }
 
@@ -1844,3 +1880,293 @@ async function renderSettings() {
   // обновлять «осталось/будет готово» раз в минуту
   setInterval(() => { if (S.tab === 'printers') S.order.forEach(updatePrinterCard); }, 60000);
 })();
+
+// ------------------------------------------------------------------ производство из гипса
+// Силиконовые формы (ресурс и счётчик заливок), изделия (себестоимость и цена), партия (сроки и материалы),
+// склад литья (гипс, силикон, лак). Данные — /api/production, связь с REVER — поле «ID товара в REVER».
+const PROD_TABS = [['molds', 'Формы'], ['products', 'Изделия'], ['batch', 'Партия'], ['stock', 'Склад']];
+const WEAR_TXT = { ok: '', soon: 'скоро менять', worn: 'ресурс исчерпан', retired: 'списана' };
+const WEAR_CLR = { ok: 'var(--ok)', soon: 'var(--warn)', worn: 'var(--err)', retired: 'var(--muted)' };
+const kg = (g) => `${fmtNum((+g || 0) / 1000, (+g || 0) < 10000 ? 2 : 1)} кг`;
+const cur = () => (S.prod && S.prod.data && S.prod.data.currency) || (S.settings && S.settings.currency) || '₸';
+const tg = (v) => `${fmtNum(v, 0)} ${cur()}`;
+const plural = (n, one, few, many) => { const a = Math.abs(n) % 100, b = a % 10;
+  return a > 10 && a < 20 ? many : b === 1 ? one : b >= 2 && b <= 4 ? few : many; };
+
+async function renderProduction(tab) {
+  S.prod = S.prod || { tab: localStorageGet('prod_tab') || 'molds', data: null, showRetired: false };
+  if (tab) { S.prod.tab = tab; localStorageSet('prod_tab', tab); }
+  $('#main').innerHTML = `<div class="row" style="align-items:flex-start;margin-bottom:6px">
+      <div><h2 style="margin-bottom:4px">Гипс и силикон</h2>
+        <div class="page-sub" style="margin:0 0 16px">Силиконовые формы и их ресурс, себестоимость изделий, расчёт партии</div></div>
+      <span class="spacer"></span>
+      <div class="tabs" id="prod-tabs">${PROD_TABS.map(([k, t]) => `<button data-pt="${k}" class="${k === S.prod.tab ? 'active' : ''}">${t}</button>`).join('')}</div>
+    </div><div id="prod-body"><p class="muted">Загрузка…</p></div>`;
+  $('#prod-tabs').onclick = (e) => { const b = e.target.closest('[data-pt]'); if (b) renderProduction(b.dataset.pt); };
+  try {
+    S.prod.data = await api('/production');
+    if (!S.settings || !S.settings.currency) S.settings = await api('/settings');
+  } catch (e) {
+    view('prod-body').innerHTML = `<p class="msg err">${esc(e.message || e)}</p>`;
+    return;
+  }
+  ({ molds: prodMolds, products: prodProducts, batch: prodBatch, stock: prodStock })[S.prod.tab]();
+}
+function prodRefresh(data) { if (data && data.molds) S.prod.data = data; renderProduction(); }
+const prodProduct = (id) => (S.prod.data.products || []).find((p) => p.id === id);
+const castMats = (type) => (S.prod.data.materials || []).filter((m) => !type || (m.type || '').toLowerCase().includes(type));
+function matOptions(sel, type) {
+  return `<option value="">—</option>${castMats(type).concat(type ? castMats().filter((m) => !(m.type || '').toLowerCase().includes(type)) : [])
+    .map((m) => `<option value="${m.id}" ${+sel === m.id ? 'selected' : ''}>${esc(m.name)}${m.price ? ` · ${tg(m.price)}/кг` : ' · цена не указана'}</option>`).join('')}`;
+}
+
+// ---------------------------------------------------------------- формы
+function prodMolds() {
+  const D = S.prod.data;
+  const list = D.molds.filter((m) => S.prod.showRetired || m.state !== 'retired');
+  const soon = D.molds.filter((m) => m.state === 'soon' || m.state === 'worn').length;
+  view('prod-body').innerHTML = `<div class="row" style="margin-bottom:14px">
+      <button class="btn primary" id="pm-add">+ Новая форма</button>
+      <label class="row small muted" style="gap:6px"><input type="checkbox" id="pm-ret" ${S.prod.showRetired ? 'checked' : ''}> показывать списанные</label>
+      <span class="spacer"></span>
+      ${soon ? `<span class="badge paused">${soon} ${plural(soon, 'форму', 'формы', 'форм')} пора менять</span>` : ''}
+    </div>
+    ${list.length ? `<div class="grid">${list.map(moldCard).join('')}</div>` : `<div class="panel empty">
+      <p style="font-size:15px;margin:0 0 6px"><b>Форм пока нет</b></p>
+      <p class="small">Добавьте силиконовую форму: сколько изделий даёт за заливку и сколько заливок выдерживает.<br>
+      Или сделайте опалубку в «Формах для литья» и нажмите там «＋ В учёт форм».</p></div>`}`;
+  $('#pm-add').onclick = () => editMold({});
+  $('#pm-ret').onchange = (e) => { S.prod.showRetired = e.target.checked; prodMolds(); };
+  $$('[data-mcast]').forEach((b) => { b.onclick = () => addCasts(+b.dataset.mcast, 1); });
+  $$('[data-mcasts]').forEach((b) => { b.onclick = () => castDialog(+b.dataset.mcasts); });
+  $$('[data-mlog]').forEach((b) => { b.onclick = () => moldLog(+b.dataset.mlog); });
+  $$('[data-medit]').forEach((b) => { b.onclick = () => editMold(D.molds.find((m) => m.id === +b.dataset.medit)); });
+}
+function moldCard(m) {
+  const p = m.product_id ? prodProduct(m.product_id) : null;
+  const pct = Math.min(100, Math.round(m.wear * 100));
+  return `<div class="panel">
+    <div class="card-head"><div style="min-width:0"><div class="title">${esc(m.name)}</div>
+      <div class="sub">${p ? esc(p.name) : 'без изделия'} · ${m.cavities} ${plural(m.cavities, 'изделие', 'изделия', 'изделий')} за заливку</div></div>
+      <span class="spacer"></span>${WEAR_TXT[m.state] ? `<span class="badge" style="color:${WEAR_CLR[m.state]};background:color-mix(in srgb, ${WEAR_CLR[m.state]} 15%, transparent)">${WEAR_TXT[m.state]}</span>` : ''}</div>
+    <div class="progress" title="Ресурс формы"><div style="width:${pct}%;background:${m.state === 'ok' ? 'var(--logo-grad)' : WEAR_CLR[m.state]}"></div></div>
+    <div class="row small" style="justify-content:space-between"><span><b style="font-size:15px">${m.casts}</b> из ${m.life} заливок</span>
+      <span class="muted">осталось ${m.left}</span></div>
+    <div class="small muted" style="margin-top:6px">${m.silicone_g ? `силикон ${fmtNum(m.silicone_g, 0)} г · ` : ''}форма стоит ${tg(m.cost)}${m.made_at ? ` · с ${fmtDate(m.made_at).split(',')[0]}` : ''}</div>
+    <div class="actions">${m.state !== 'retired' ? `<button class="btn small primary" data-mcast="${m.id}">+1 заливка</button>
+      <button class="btn small" data-mcasts="${m.id}">+ несколько…</button>` : ''}
+      <button class="btn small" data-mlog="${m.id}">История</button>
+      <button class="btn small" data-medit="${m.id}" title="Изменить">✎</button></div></div>`;
+}
+async function addCasts(id, casts, defects = 0, note = '') {
+  const r = await guard(() => api(`/production/molds/${id}/casts`, { method: 'POST', json: { casts, defects, note } }),
+    casts === 1 ? 'Заливка записана' : `Записано заливок: ${casts}`);
+  if (r) prodRefresh(r);
+}
+function castDialog(id) {
+  const m = S.prod.data.molds.find((x) => x.id === id);
+  const d = modal(`Заливки — ${m.name}`, `<div class="form form-2">
+      <label class="field">Сколько заливок<input name="casts" type="number" min="1" value="1" autofocus></label>
+      <label class="field">Из них в брак, изделий<input name="defects" type="number" min="0" value="0"></label>
+      <label class="field mo-span">Заметка<input name="note" placeholder="например: смена Андрея"></label></div>
+    <p class="small muted">Счётчик формы вырастет, гипс спишется со склада (если у изделия указан гипс).</p>
+    <div class="row"><span class="spacer"></span><button class="btn primary" id="ok">Записать</button></div>`);
+  $('#ok', d.el).onclick = () => {
+    const g = (n) => d.el.querySelector(`[name=${n}]`).value;
+    d.close(); addCasts(id, Math.max(1, +g('casts') || 1), +g('defects') || 0, g('note'));
+  };
+}
+async function moldLog(id) {
+  const m = S.prod.data.molds.find((x) => x.id === id);
+  const d = modal(`История заливок — ${m.name}`, '<p class="muted">Загрузка…</p>');
+  const log = await api(`/production/molds/${id}/log`);
+  d.el.innerHTML = log.length ? `<div class="table-wrap"><table><thead><tr><th>Когда</th><th class="num">Заливок</th><th class="num">Брак</th><th>Заметка</th></tr></thead><tbody>
+    ${log.map((r) => `<tr><td>${fmtDate(r.at)}</td><td class="num">${r.casts}</td><td class="num">${r.defects || ''}</td><td>${esc(r.note || '')}</td></tr>`).join('')}</tbody></table></div>`
+    : '<p class="muted">Заливок пока не было</p>';
+}
+function editMold(mo, opts = {}) {
+  const D = S.prod.data;
+  const isNew = !mo.id;
+  const sil = mo.silicone_material_id || (castMats('силикон')[0] || {}).id;
+  const np = opts.newProduct;
+  const d = modal(isNew ? 'Новая силиконовая форма' : `Форма — ${mo.name}`, `<div class="form form-2">
+      <label class="field mo-span">Название<input name="name" value="${esc(mo.name || '')}" placeholder="например: Шкатулка-асык, корпус №2"></label>
+      <label class="field mo-span">Изделие<select name="product_id"><option value="">— без изделия —</option>
+        ${np ? `<option value="__new" selected>＋ новое изделие «${esc(np.name)}»${np.plaster_g ? ` (гипса ≈ ${fmtNum(np.plaster_g, 0)} г)` : ''}</option>` : ''}
+        ${D.products.map((p) => `<option value="${p.id}" ${mo.product_id === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
+      <label class="field">Изделий за одну заливку<input name="cavities" type="number" min="1" value="${mo.cavities || 1}"></label>
+      <label class="field">Ресурс, заливок<input name="life" type="number" min="1" value="${mo.life || 50}" title="Сколько заливок выдерживает форма: обычно 30–80"></label>
+      <label class="field">Силикона на форму, г<input name="silicone_g" type="number" min="0" value="${mo.silicone_g || ''}"></label>
+      <label class="field">Какой силикон<select name="silicone_material_id">${matOptions(sil, 'силикон')}</select></label>
+      <label class="field">Прочее на форму, ${cur()}<input name="extra_cost" type="number" min="0" value="${mo.extra_cost || ''}" title="печать опалубки и мастер-модели и т.п."></label>
+      ${isNew ? '' : `<label class="field">Уже залито раз<input name="casts" type="number" min="0" value="${mo.casts || 0}"></label>
+      <label class="field">Состояние<select name="status"><option value="active" ${mo.status !== 'retired' ? 'selected' : ''}>в работе</option>
+        <option value="retired" ${mo.status === 'retired' ? 'selected' : ''}>списана</option></select></label>`}
+      <label class="field mo-span">Заметка<input name="notes" value="${esc(mo.notes || '')}"></label></div>
+    ${isNew ? `<label class="row small" style="gap:8px;margin-top:10px"><input type="checkbox" name="take_silicone" checked> списать силикон со склада</label>` : ''}
+    <div class="row" style="margin-top:14px">${isNew ? '' : '<button class="btn danger" id="del">Удалить</button>'}
+      <span class="spacer"></span><button class="btn primary" id="save">Сохранить</button></div>`);
+  if (!isNew) $('#del', d.el).onclick = async () => {
+    if (!confirmBox(`Удалить форму «${mo.name}» вместе с историей заливок? Списать проще: «Состояние → списана».`)) return;
+    const r = await guard(() => api(`/production/molds/${mo.id}`, { method: 'DELETE' }), 'Удалено');
+    if (r) { d.close(); prodRefresh(r); }
+  };
+  $('#save', d.el).onclick = async () => {
+    const g = (n) => { const el = d.el.querySelector(`[name=${n}]`); return el ? (el.type === 'checkbox' ? el.checked : el.value) : undefined; };
+    let pid = g('product_id');
+    if (pid === '__new') {
+      const r = await guard(() => api('/production/products', { method: 'POST', json: { name: np.name, plaster_g: np.plaster_g || 0,
+        plaster_material_id: (castMats('гипс')[0] || {}).id || null } }));
+      if (!r) return;
+      pid = r.product.id;
+    }
+    const body = { id: mo.id, name: g('name'), product_id: pid ? +pid : null, cavities: +g('cavities') || 1, life: +g('life') || 50,
+      silicone_g: +g('silicone_g') || 0, silicone_material_id: g('silicone_material_id') ? +g('silicone_material_id') : null,
+      extra_cost: +g('extra_cost') || 0, notes: g('notes'), take_silicone: !!g('take_silicone') };
+    if (!isNew) { body.casts = +g('casts') || 0; body.status = g('status'); }
+    const r = await guard(() => api('/production/molds', { method: 'POST', json: body }), 'Сохранено');
+    if (r) { d.close(); S.prod.tab = 'molds'; prodRefresh(r); }
+  };
+}
+
+// ---------------------------------------------------------------- изделия
+function prodProducts() {
+  const D = S.prod.data;
+  view('prod-body').innerHTML = `<div class="row" style="margin-bottom:14px">
+      <button class="btn primary" id="pp-add">+ Новое изделие</button><span class="spacer"></span>
+      <label class="row small muted" style="gap:8px">Час работы мастера, ${cur()}
+        <input id="pp-labor" type="number" min="0" style="width:110px" value="${D.labor_per_hour || ''}" placeholder="0"></label></div>
+    ${D.products.length ? `<div class="panel"><div class="table-wrap"><table><thead><tr><th>Изделие</th><th class="num">Гипс</th><th class="num">Форм</th>
+      <th class="num">Себестоимость</th><th class="num">Цена</th><th>REVER</th><th></th></tr></thead><tbody>
+      ${D.products.map((p) => `<tr data-pedit="${p.id}" style="cursor:pointer"><td><b>${esc(p.name)}</b>
+        ${p.calc.missing.length ? `<div class="small" style="color:var(--warn)">не указана ${esc(p.calc.missing.join(', '))}</div>` : ''}</td>
+        <td class="num">${p.plaster_g ? fmtNum(p.plaster_g, 0) + ' г' : '—'}</td><td class="num">${p.calc.molds}</td>
+        <td class="num"><b>${tg(p.calc.cost)}</b></td><td class="num">${tg(p.calc.price)}</td>
+        <td class="small muted">${esc(p.rever_product_id || '')}</td><td><button class="btn small">✎</button></td></tr>`).join('')}
+      </tbody></table></div><p class="small muted" style="margin:10px 0 0">Себестоимость: гипс + износ силиконовой формы
+      (цена формы ÷ ресурс ÷ изделий за заливку) + лак/краска + работа + упаковка, с запасом на брак. Цена — с наценкой.</p></div>`
+    : `<div class="panel empty"><p style="font-size:15px;margin:0 0 6px"><b>Изделий пока нет</b></p>
+      <p class="small">Изделие — то, что получается из формы: сколько в нём гипса, краски и минут работы.</p></div>`}`;
+  $('#pp-add').onclick = () => editProduct({});
+  $('#pp-labor').onchange = async (e) => {
+    const r = await guard(() => api('/settings', { method: 'PUT', json: { cast_labor_per_hour: +e.target.value || 0 } }), 'Сохранено');
+    if (r) { S.settings = r; renderProduction(); }
+  };
+  $$('[data-pedit]').forEach((tr) => { tr.onclick = () => editProduct(prodProduct(+tr.dataset.pedit)); });
+}
+function editProduct(p) {
+  const isNew = !p.id;
+  const c = p.calc;
+  const row = (l, v) => `<div class="row small" style="justify-content:space-between"><span class="muted">${l}</span><span>${tg(v)}</span></div>`;
+  const d = modal(isNew ? 'Новое изделие' : p.name, `<div class="form form-2">
+      <label class="field mo-span">Название<input name="name" value="${esc(p.name || '')}" placeholder="например: Шкатулка-асык"></label>
+      <label class="field">Гипса на изделие, г<input name="plaster_g" type="number" min="0" value="${p.plaster_g || ''}" title="сухого порошка"></label>
+      <label class="field">Какой гипс<select name="plaster_material_id">${matOptions(p.plaster_material_id || (isNew && (castMats('гипс')[0] || {}).id), 'гипс')}</select></label>
+      <label class="field">Лак/краска на изделие, г<input name="paint_g" type="number" min="0" value="${p.paint_g || ''}"></label>
+      <label class="field">Какой лак/краска<select name="paint_material_id">${matOptions(p.paint_material_id || (isNew && (castMats('лак')[0] || {}).id), 'лак')}</select></label>
+      <label class="field">Работа на изделие, мин<input name="labor_min" type="number" min="0" value="${p.labor_min || ''}"></label>
+      <label class="field">Заливок одной формы в день<input name="casts_per_day" type="number" min="1" value="${p.casts_per_day || 3}"></label>
+      <label class="field">Упаковка, ${cur()}<input name="packaging" type="number" min="0" value="${p.packaging || ''}"></label>
+      <label class="field">Прочее, ${cur()}<input name="extra" type="number" min="0" value="${p.extra || ''}"></label>
+      <label class="field">Брак, %<input name="defect_pct" type="number" min="0" max="90" value="${p.defect_pct ?? 5}"></label>
+      <label class="field">Наценка, %<input name="markup_pct" type="number" min="0" value="${p.markup_pct ?? 100}"></label>
+      <label class="field mo-span">ID товара в REVER CRM <span class="muted">(для связи, можно пусто)</span><input name="rever_product_id" value="${esc(p.rever_product_id || '')}"></label></div>
+    ${c ? `<div class="panel" style="margin-top:14px;padding:14px"><h3 style="margin-bottom:8px">Себестоимость одного изделия</h3>
+      ${row('Гипс', c.parts.plaster)}${row(`Износ формы (${c.molds} ${plural(c.molds, 'форма', 'формы', 'форм')})`, c.parts.mold)}
+      ${row('Лак/краска', c.parts.paint)}${row('Работа', c.parts.labor)}${row('Упаковка', c.parts.packaging)}${row('Прочее', c.parts.extra)}
+      ${row('Запас на брак', c.defect)}
+      <div class="row" style="justify-content:space-between;margin-top:6px;border-top:1px solid var(--border);padding-top:6px">
+        <b>Себестоимость</b><b>${tg(c.cost)}</b></div>
+      <div class="row" style="justify-content:space-between"><span>Цена с наценкой</span><b style="color:var(--accent)">${tg(c.price)}</b></div>
+      ${c.missing.length ? `<p class="small" style="color:var(--warn);margin:8px 0 0">Не указана ${esc(c.missing.join(', '))} — расчёт занижен. Цены — во вкладке «Склад».</p>` : ''}</div>` : ''}
+    <div class="row" style="margin-top:14px">${isNew ? '' : '<button class="btn danger" id="del">Удалить</button>'}
+      <span class="spacer"></span><button class="btn primary" id="save">Сохранить</button></div>`);
+  if (!isNew) $('#del', d.el).onclick = async () => {
+    if (!confirmBox(`Удалить изделие «${p.name}»? Формы останутся, но без изделия.`)) return;
+    const r = await guard(() => api(`/production/products/${p.id}`, { method: 'DELETE' }), 'Удалено');
+    if (r) { d.close(); prodRefresh(r); }
+  };
+  $('#save', d.el).onclick = async () => {
+    const g = (n) => d.el.querySelector(`[name=${n}]`).value;
+    const num = (n) => +g(n) || 0;
+    const body = { id: p.id, name: g('name'), plaster_g: num('plaster_g'), plaster_material_id: g('plaster_material_id') || null,
+      paint_g: num('paint_g'), paint_material_id: g('paint_material_id') || null, labor_min: num('labor_min'),
+      casts_per_day: Math.max(1, num('casts_per_day')), packaging: num('packaging'), extra: num('extra'),
+      defect_pct: num('defect_pct'), markup_pct: num('markup_pct'), rever_product_id: g('rever_product_id').trim() };
+    const r = await guard(() => api('/production/products', { method: 'POST', json: body }), 'Сохранено');
+    if (r) { d.close(); prodRefresh(r); }
+  };
+}
+
+// ---------------------------------------------------------------- партия
+function prodBatch() {
+  const D = S.prod.data;
+  if (!D.products.length) {
+    view('prod-body').innerHTML = '<div class="panel empty"><p>Сначала добавьте изделие во вкладке «Изделия» — партия считается по нему.</p></div>';
+    return;
+  }
+  const b = S.prod.batch || { product_id: D.products[0].id, qty: 100, days: '' };
+  view('prod-body').innerHTML = `<div class="cols" style="grid-template-columns:minmax(0,.8fr) minmax(0,1.3fr)"><div class="panel" style="align-self:start"><h3>Что и сколько</h3><div class="form form-2">
+      <label class="field mo-span">Изделие<select id="pb-p">${D.products.map((p) => `<option value="${p.id}" ${p.id === b.product_id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
+      <label class="field">Сколько годных, шт<input id="pb-q" type="number" min="1" value="${b.qty}"></label>
+      <label class="field">Срок, рабочих дней <span class="muted">(можно пусто)</span><input id="pb-d" type="number" min="1" value="${b.days}"></label></div>
+      <div class="row" style="margin-top:12px"><span class="spacer"></span><button class="btn primary" id="pb-go">Рассчитать</button></div></div>
+    <div id="pb-res"><div class="panel muted">Укажите изделие и количество — посчитаю заливки, дни, гипс и силикон,
+      и хватит ли ресурса форм.</div></div></div>`;
+  const go = async () => {
+    S.prod.batch = { product_id: +$('#pb-p').value, qty: +$('#pb-q').value || 1, days: $('#pb-d').value };
+    const r = await guard(() => api('/production/plan', { method: 'POST', json: S.prod.batch }));
+    if (r) view('pb-res').innerHTML = batchHtml(r);
+  };
+  $('#pb-go').onclick = go;
+  if (S.prod.batch) go();
+}
+function batchHtml(r) {
+  const tile = (v, l, warn) => `<div class="stat"><span class="v" style="${warn ? 'color:var(--warn)' : ''}">${v}</span><span class="l">${l}</span></div>`;
+  return `<div class="panel"><div class="stats">
+      ${tile(r.casts, `${plural(r.casts, 'заливка', 'заливки', 'заливок')} (${r.pieces} шт с браком)`)}
+      ${tile(r.days_with_current ?? '—', r.molds_active ? `дней на ${r.molds_active} ${plural(r.molds_active, 'форме', 'формах', 'формах')}` : 'форм нет — добавьте', !r.molds_active)}
+      ${r.days ? tile(r.molds_needed_for_deadline, `форм нужно, чтобы успеть за ${r.days} дн.`, r.molds_to_add_for_deadline > 0) : ''}
+      ${tile(r.new_molds, 'новых форм сделать', r.new_molds > 0)}
+      ${tile(tg(r.cost_total), 'себестоимость партии')}${tile(tg(r.price_total), 'по цене продажи')}</div>
+    ${r.warnings.length ? `<ul class="issues" style="margin-top:14px">${r.warnings.map((w) => `<li class="warning">${esc(w)}</li>`).join('')}</ul>`
+      : '<ul class="issues" style="margin-top:14px"><li class="ok">Форм и материалов хватает</li></ul>'}
+    ${r.materials.length ? `<div class="table-wrap" style="margin-top:14px"><table><thead><tr><th>Материал</th><th class="num">Нужно</th>
+      <th class="num">На складе</th><th class="num">Докупить</th><th class="num">Стоимость</th></tr></thead><tbody>
+      ${r.materials.map((m) => `<tr><td>${esc(m.what)}${m.material ? `<div class="small muted">${esc(m.material)}</div>` : ''}</td>
+        <td class="num">${kg(m.need_g)}</td><td class="num">${m.have_g == null ? '—' : kg(m.have_g)}</td>
+        <td class="num" style="${m.buy_g ? 'color:var(--warn);font-weight:600' : ''}">${m.buy_g ? kg(m.buy_g) : '—'}</td>
+        <td class="num">${m.cost ? tg(m.cost) : '—'}</td></tr>`).join('')}</tbody></table></div>` : ''}</div>`;
+}
+
+// ---------------------------------------------------------------- склад литья
+function prodStock() {
+  const D = S.prod.data;
+  view('prod-body').innerHTML = `<div class="row" style="margin-bottom:14px"><button class="btn primary" id="ps-add">+ Материал</button>
+      <span class="spacer"></span><span class="small muted">Гипс списывается при записи заливок, силикон — при новой форме</span></div>
+    <div class="grid">${D.materials.map((m) => `<div class="panel">
+      <div class="card-head"><span class="swatch" style="width:18px;height:18px;border-radius:6px;background:${esc(m.color || '#ccc')}"></span>
+        <div><div class="title">${esc(m.name)}</div><div class="sub">${esc(m.type || '')}</div></div><span class="spacer"></span>
+        ${m.price ? '' : '<span class="badge paused">цена не указана</span>'}${m.remaining_g < 1000 ? ' <span class="badge error">заканчивается</span>' : ''}</div>
+      <div class="stats" style="margin-top:12px"><div class="stat"><span class="v">${kg(m.remaining_g)}</span><span class="l">на складе</span></div>
+        <div class="stat"><span class="v">${m.price ? tg(m.price) : '—'}</span><span class="l">за кг</span></div></div>
+      <div class="actions"><button class="btn small primary" data-sin="${m.id}">+ Приход</button>
+        <button class="btn small" data-sedit="${m.id}">✎ Цена и остаток</button></div></div>`).join('')}</div>`;
+  $('#ps-add').onclick = () => editMaterial({ technology: 'casting', type: '', density: 1, diameter: 0, remaining_g: 0, price: 0, color: '#dddddd' },
+    () => renderProduction());
+  $$('[data-sedit]').forEach((b) => { b.onclick = () => editMaterial(D.materials.find((m) => m.id === +b.dataset.sedit), () => renderProduction()); });
+  $$('[data-sin]').forEach((b) => { b.onclick = () => stockIn(D.materials.find((m) => m.id === +b.dataset.sin)); });
+}
+function stockIn(mt) {
+  const d = modal(`Приход — ${mt.name}`, `<div class="form form-2">
+      <label class="field">Сколько пришло, кг<input name="kg" type="number" min="0" step="0.1" autofocus></label>
+      <label class="field">Цена за кг, ${cur()} <span class="muted">(если изменилась)</span><input name="price" type="number" min="0" value="${mt.price || ''}"></label></div>
+    <div class="row" style="margin-top:12px"><span class="spacer"></span><button class="btn primary" id="ok">Оприходовать</button></div>`);
+  $('#ok', d.el).onclick = async () => {
+    const add = (+d.el.querySelector('[name=kg]').value || 0) * 1000;
+    const price = +d.el.querySelector('[name=price]').value || mt.price || 0;
+    const r = await guard(() => api('/materials', { method: 'POST', json: { ...mt, remaining_g: (+mt.remaining_g || 0) + add, price } }),
+      `Оприходовано ${fmtNum(add / 1000, 1)} кг`);
+    if (r) { d.close(); renderProduction(); }
+  };
+}

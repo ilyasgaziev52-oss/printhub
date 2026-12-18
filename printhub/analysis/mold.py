@@ -410,7 +410,7 @@ def silicone_box(model_tm: trimesh.Trimesh, o: SiliconeBoxOptions | None = None)
     parts, n_sup = _print_poses(named, Manifold.extrude(inner, H + groove_d + 1.0).translate((0, 0, -groove_d)))
     if clips:
         parts.append(_part(f"Скобы — {clips[1]} шт.", clips[0]))
-    extra = {"tiers": n_tiers, "plug_gap_mm": o.plug_gap if plug else 0, "clips": clips[1] if clips else 0}
+    extra = {"model_cm3": round(model.volume() / 1000.0, 1), "tiers": n_tiers, "plug_gap_mm": o.plug_gap if plug else 0, "clips": clips[1] if clips else 0}
     steps_place = ["Поставьте мастер-модель на ровную гладкую поверхность (стекло, пластик, ламинат) и приклейте "
                    "термоклеем, чтобы не всплыла",
                    "Поставьте вокруг половины стенок, вставив шип одной в паз другой" + _fasten_step(o.fastening) +
@@ -1097,7 +1097,7 @@ def contour_box(model_tm: trimesh.Trimesh, o: "SiliconeBoxOptions") -> MoldResul
         steps_place.append(plug[2])
     if clips:
         parts.append(_part(f"Скобы — {clips[1]} шт.", clips[0]))
-    extra = {"tiers": n_tiers, "plug_gap_mm": o.plug_gap if plug else 0, "clips": clips[1] if clips else 0, "box_silicone_g": round(box_cm3 * o.density, 0),
+    extra = {"model_cm3": round(model.volume() / 1000.0, 1), "tiers": n_tiers, "plug_gap_mm": o.plug_gap if plug else 0, "clips": clips[1] if clips else 0, "box_silicone_g": round(box_cm3 * o.density, 0),
              "saved_pct": round(max(0.0, (1 - cavity_cm3 / box_cm3)) * 100) if box_cm3 > 0 else 0}
     res = _silicone_result(o, cavity_cm3, [cb[2] - cb[0], cb[3] - cb[1]], H, fill_h, parts, steps_place, extra)
     res.info["wall_breaks_mm"] = breaks[:5]

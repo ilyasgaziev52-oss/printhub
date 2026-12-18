@@ -42,6 +42,7 @@ from .library import analyze_path, detect_kind, safe_filename, store_upload
 from .manager import PrinterManager, summarize_analysis
 from .models import FileEntry, PrinterConfig
 from .previews import PreviewCache
+from . import production as prodmod
 from .notify import send_telegram
 from . import slicer as slicermod
 
@@ -1093,6 +1094,94 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         name = f"printhub-otchet-{datetime.now():%Y%m%d-%H%M}.zip"
         return Response(buf.getvalue(), media_type="application/zip",
                         headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    # ------------------------------------------------------------------ производство из гипса
+    prod = prodmod.ProductionStore(db)
+
+    def _mats() -> dict[int, dict[str, Any]]:
+        return {int(m["id"]): m for m in db.list_materials()}
+
+    def _labor() -> float:
+        try:
+            return float(db.get_settings().get("cast_labor_per_hour") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _production() -> dict[str, Any]:
+        molds, mats, lab = prod.molds(), _mats(), _labor()
+        return {
+            "molds": [{**m, **prodmod.mold_state(m), "cost": round(prodmod.mold_cost(m, mats), 2)} for m in molds],
+            "products": [{**p, "calc": prodmod.product_cost(p, molds, mats, lab)} for p in prod.products()],
+            "materials": [m for m in mats.values() if m.get("technology") == "casting"],
+            "labor_per_hour": lab, "currency": db.get_settings().get("currency") or "₸",
+        }
+
+    @app.get("/api/production")
+    async def production_all() -> dict[str, Any]:
+        return _production()
+
+    @app.post("/api/production/products")
+    async def production_save_product(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            p = prod.save_product(body)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        return {"product": p, **_production()}
+
+    @app.delete("/api/production/products/{pid}")
+    async def production_delete_product(pid: int) -> dict[str, Any]:
+        prod.delete_product(pid)
+        return _production()
+
+    @app.post("/api/production/molds")
+    async def production_save_mold(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            m = prod.save_mold(body, take_silicone=bool(body.get("take_silicone")))
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        return {"mold": m, **_production()}
+
+    @app.delete("/api/production/molds/{mid}")
+    async def production_delete_mold(mid: int) -> dict[str, Any]:
+        prod.delete_mold(mid)
+        return _production()
+
+    @app.post("/api/production/molds/{mid}/casts")
+    async def production_casts(mid: int, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            prod.add_casts(mid, int(body.get("casts") or 0), int(body.get("defects") or 0), str(body.get("note") or ""))
+        except KeyError as e:
+            raise HTTPException(404, "Форма не найдена") from e
+        except (TypeError, ValueError) as e:
+            raise HTTPException(400, "Количество заливок — целое число") from e
+        return _production()
+
+    @app.get("/api/production/molds/{mid}/log")
+    async def production_log(mid: int) -> list[dict[str, Any]]:
+        return prod.cast_log(mid)
+
+    @app.post("/api/production/plan")
+    async def production_plan(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        p = prod.product(int(body.get("product_id") or 0))
+        if not p:
+            raise HTTPException(404, "Выберите изделие")
+        days = int(body["days"]) if str(body.get("days") or "").strip() not in ("", "0") else None
+        return prodmod.plan_batch(p, int(body.get("qty") or 1), days, prod.molds(), _mats(), _labor())
+
+    @app.get("/api/production/summary")
+    async def production_summary() -> dict[str, Any]:
+        """Сводка для внешних программ (REVER CRM): себестоимость и цена изделий, ресурс форм, склад литья."""
+        d = _production()
+        return {
+            "products": [{"id": p["id"], "name": p["name"], "rever_product_id": p.get("rever_product_id") or "",
+                          "cost": p["calc"]["cost"], "price": p["calc"]["price"], "molds": p["calc"]["molds"]}
+                         for p in d["products"]],
+            "molds": [{"id": m["id"], "name": m["name"], "product_id": m.get("product_id"), "cavities": m["cavities"],
+                       "casts": m["casts"], "life": m["life"], "left": m["left"], "state": m["state"]} for m in d["molds"]],
+            "materials": [{"name": m["name"], "remaining_g": m["remaining_g"], "price_per_kg": m["price"]}
+                          for m in d["materials"]],
+            "currency": d["currency"],
+        }
 
     @app.get("/api/settings")
     async def get_settings() -> dict[str, Any]:
