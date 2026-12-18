@@ -96,6 +96,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "update_repo": "",                 # свой репозиторий GitHub с релизами (если пусто — из сборки)
     "update_url": "",                  # или адрес JSON-манифеста
     "cast_labor_per_hour": 0.0,        # производство из гипса: стоимость часа работы мастера
+    "crm_url": "https://crm.rever.kz",  # REVER CRM, раздел «3D-печать»
+    "crm_key": "",                     # ключ из CRM: Настройки → REVER 3D (пусто — связь выключена)
 }
 
 
@@ -224,6 +226,10 @@ class Database:
         for r in rows:
             r["analysis"] = json.loads(r["analysis"] or "{}")
         return rows
+
+    def library_thumb_sizes(self) -> dict[str, int]:
+        """Размер миниатюры каждого файла — по нему CRM понимает, что картинка сменилась."""
+        return {r["id"]: int(r["n"] or 0) for r in self._all("SELECT id, length(thumbnail) AS n FROM library")}
 
     def get_library_item(self, lid: str, with_thumb: bool = False) -> Optional[dict[str, Any]]:
         r = self._one("SELECT * FROM library WHERE id=?", (lid,))

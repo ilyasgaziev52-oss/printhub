@@ -34,6 +34,7 @@ from . import __version__
 from .analysis.lazy import mesh as meshmod
 from .analysis.lazy import mold as moldmod
 from .analysis.cost import calc_cost
+from .crm_sync import DEFAULT_URL as CRM_DEFAULT_URL, CrmSync
 from .db import Database
 from .discovery import default_subnet, discover_all
 from .drivers import all_driver_classes, get_driver_class
@@ -80,7 +81,9 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         await mgr.start()
         if not demo:
             updater.start()
+        await app.state.crm.start()
         yield
+        await app.state.crm.stop()
         await updater.stop()
         await mgr.stop()
         if demo_obj:
@@ -1051,7 +1054,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         import platform
         import zipfile
         from datetime import datetime
-        secret = ("token", "password", "secret", "api_key", "access_code")
+        secret = ("token", "password", "secret", "api_key", "access_code", "crm_key")
 
         def mask(d: dict[str, Any]) -> dict[str, Any]:
             return {k: ("••••" if v and any(w in k.lower() for w in secret) else v) for k, v in d.items()}
@@ -1168,9 +1171,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         days = int(body["days"]) if str(body.get("days") or "").strip() not in ("", "0") else None
         return prodmod.plan_batch(p, int(body.get("qty") or 1), days, prod.molds(), _mats(), _labor())
 
-    @app.get("/api/production/summary")
-    async def production_summary() -> dict[str, Any]:
-        """Сводка для внешних программ (REVER CRM): себестоимость и цена изделий, ресурс форм, склад литья."""
+    def _production_summary() -> dict[str, Any]:
         d = _production()
         return {
             "products": [{"id": p["id"], "name": p["name"], "rever_product_id": p.get("rever_product_id") or "",
@@ -1183,10 +1184,45 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
             "currency": d["currency"],
         }
 
+    @app.get("/api/production/summary")
+    async def production_summary() -> dict[str, Any]:
+        """Сводка для внешних программ (REVER CRM): себестоимость и цена изделий, ресурс форм, склад литья."""
+        return _production_summary()
+
+    # ------------------------------------------------------------------ REVER CRM
+    crm = CrmSync(db, mgr, _production_summary, summarize_analysis)
+    app.state.crm = crm
+
+    @app.get("/api/crm")
+    async def crm_info() -> dict[str, Any]:
+        return crm.info()
+
+    @app.post("/api/crm/connect")
+    async def crm_connect(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Сохранить адрес и ключ CRM и сразу проверить связь."""
+        key = str(body.get("key") or "").strip()
+        if not key or key == "••••":
+            raise HTTPException(400, "Вставьте ключ из CRM: Настройки → REVER 3D")
+        url = str(body.get("url") or "").strip() or CRM_DEFAULT_URL
+        db.update_settings({"crm_url": url, "crm_key": key})
+        try:
+            await crm.sync_once()
+        except Exception:  # noqa: BLE001
+            pass   # причина — в crm.info()["message"]
+        crm.kick()
+        return crm.info()
+
+    @app.post("/api/crm/disconnect")
+    async def crm_disconnect() -> dict[str, Any]:
+        db.update_settings({"crm_key": ""})
+        crm.state = {"state": "off", "message": "Связь с CRM выключена", "last_ok": crm.state.get("last_ok", 0.0)}
+        crm.kick()
+        return crm.info()
+
     @app.get("/api/settings")
     async def get_settings() -> dict[str, Any]:
         s = db.get_settings()
-        for k in ("telegram_token", "auth_password"):
+        for k in ("telegram_token", "auth_password", "crm_key"):
             if s.get(k):
                 s[k] = "••••"
         return s
@@ -1195,6 +1231,8 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
     async def put_settings(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         body = {k: v for k, v in body.items() if v != "••••"}
         db.update_settings(body)
+        if "crm_url" in body or "crm_key" in body:
+            crm.kick()
         return await get_settings()
 
     @app.post("/api/settings/test-telegram")

@@ -313,7 +313,7 @@ function printerArt(cfg) {
   if (cfg.technology === 'resin' || /photon|saturn|mars|sonic|halot/.test(t)) return 'resin';
   if (/a1 ?mini/.test(t)) return 'a1mini';
   if (/p1p/.test(t)) return 'corexy-open';
-  if (/x1|p1s|p2s|h2d|h2s|centauri|kobra s1|k1|enclosed|qidi|voron/.test(t)) return 'enclosed';
+  if (/x1|x2d|p1s|p2s|h2d|h2s|h2c|h3c|centauri|kobra s1|k1|enclosed|qidi|voron/.test(t)) return 'enclosed';
   return 'bedslinger';
 }
 
@@ -593,8 +593,12 @@ const PRESETS = {
   'Bambu Lab P2S': { kind: 'bambu', build_volume: [256, 256, 256], power_w: 160 },
   'Bambu Lab A1': { kind: 'bambu', build_volume: [256, 256, 256], power_w: 110 },
   'Bambu Lab A1 mini': { kind: 'bambu', build_volume: [180, 180, 180], power_w: 80 },
+  'Bambu Lab A2L': { kind: 'bambu', build_volume: [330, 320, 325], power_w: 150 },
+  'Bambu Lab X2D': { kind: 'bambu', build_volume: [256, 256, 260], power_w: 220 },
   'Bambu Lab H2D': { kind: 'bambu', build_volume: [325, 320, 325], power_w: 250 },
+  'Bambu Lab H2D Pro': { kind: 'bambu', build_volume: [325, 320, 325], power_w: 250 },
   'Bambu Lab H2S': { kind: 'bambu', build_volume: [340, 320, 340], power_w: 230 },
+  'Bambu Lab H2C': { kind: 'bambu', build_volume: [330, 320, 325], power_w: 250 },
   'Elegoo Centauri Carbon': { kind: 'elegoo_sdcp', build_volume: [256, 256, 256], power_w: 150 },
   'Elegoo Centauri Carbon 2': { kind: 'elegoo_cc2', build_volume: [256, 256, 256], power_w: 160 },
   'Elegoo Centauri 2': { kind: 'elegoo_cc2', build_volume: [256, 256, 256], power_w: 150 },
@@ -1849,6 +1853,7 @@ async function renderSettings() {
   const ev = new Set(s.notify_events || []);
   view('set-main').innerHTML = `<h2>Настройки</h2>
   <div class="cols"><div>
+    <div class="panel" id="crm-panel"></div>
     <div class="panel"><h3>Стоимость</h3><div class="form">
       <label class="field">Валюта<select name="currency">${CURRENCIES.concat(CURRENCIES.some(([c]) => c === s.currency) || !s.currency ? [] : [[s.currency, s.currency]])
         .map(([c, n]) => `<option value="${esc(c)}" ${c === (s.currency || '₸') ? 'selected' : ''}>${esc(c)} — ${esc(n)}</option>`).join('')}</select></label>
@@ -1885,6 +1890,7 @@ async function renderSettings() {
     <div class="panel small muted">REVER 3D ${esc(S.info.version || '')} · данные: <code>${esc(S.info.data_dir || '')}</code></div>
   </div></div>
   <div class="row" style="margin-top:14px"><span class="spacer"></span><button class="btn primary" id="save">Сохранить</button></div>`;
+  renderCrmPanel();
   $('#save').onclick = async () => {
     const body = {};
     $$('#main [name]').forEach((el) => { body[el.name] = el.type === 'number' ? +el.value : el.type === 'checkbox' ? el.checked : el.value; });
@@ -1918,6 +1924,63 @@ async function renderSettings() {
 }
 
 // ------------------------------------------------------------------ старт
+// ------------------------------------------------------------------ REVER CRM
+// Раздел «3D-печать» в CRM: программа сама отправляет туда принтеры, каталог и себестоимость
+// и выполняет команды «пауза / стоп / печатать». Ключ — CRM → Настройки → REVER 3D.
+function crmAgo(t) {
+  if (!t) return 'ещё не было';
+  const s = Math.max(0, Math.round(Date.now() / 1000 - t));
+  return s < 60 ? `${s} с назад` : s < 3600 ? `${Math.round(s / 60)} мин назад` : new Date(t * 1000).toLocaleString('ru-RU');
+}
+async function renderCrmPanel() {
+  const el = $('#crm-panel');
+  if (!el) return;
+  let c;
+  try { c = await api('/crm'); } catch (e) { el.innerHTML = `<h3>REVER CRM</h3><p class="msg err">${esc(e.message || e)}</p>`; return; }
+  const badge = { ok: ['idle', 'на связи'], error: ['error', 'нет связи'], off: ['offline', 'не подключено'] }[c.state] || ['offline', c.state];
+  el.innerHTML = `<div class="row"><h3 style="margin:0">REVER CRM</h3><span class="spacer"></span><span class="badge ${badge[0]}">${badge[1]}</span></div>
+    <p class="small muted" style="margin:8px 0 10px">Принтеры, каталог файлов и себестоимость гипса будут видны в CRM в разделе «3D-печать»;
+      оттуда можно поставить на паузу, остановить или запустить печать. Компьютер с REVER 3D должен быть включён.</p>
+    ${c.state === 'error' ? `<p class="msg err" style="margin:0 0 10px">${esc(c.message)}</p>` : ''}
+    ${c.state === 'ok' ? `<p class="small" style="margin:0 0 10px">✓ ${esc(c.message)} · последний обмен ${esc(crmAgo(c.last_ok))}</p>` : ''}
+    <div class="form" style="grid-template-columns:1fr">
+      <label class="field">Адрес CRM<input id="crm-url" value="${esc(c.url || 'https://crm.rever.kz')}" placeholder="https://crm.rever.kz"></label>
+      <label class="field">Ключ (CRM → Настройки → REVER 3D)<input id="crm-key" type="password" autocomplete="off"
+        placeholder="${c.key_set ? 'ключ сохранён — вставьте новый, чтобы заменить' : 'r3d_…'}"></label></div>
+    <div class="row" style="margin-top:10px"><button class="btn primary" id="crm-connect">${c.key_set ? 'Сохранить и проверить' : 'Подключить'}</button>
+      ${c.key_set ? '<button class="btn" id="crm-off">Отключить</button>' : ''}
+      <span class="spacer"></span><span class="small muted">Этот компьютер: ${esc(c.device || '')}</span></div>`;
+  $('#crm-connect').onclick = async () => {
+    const key = $('#crm-key').value.trim();
+    if (!key && !c.key_set) { toast('Вставьте ключ из CRM', 'error'); return; }
+    const btn = $('#crm-connect');
+    btn.disabled = true; btn.textContent = 'Проверяю…';
+    const r = key ? await guard(() => api('/crm/connect', { method: 'POST', json: { url: $('#crm-url').value.trim(), key } }))
+      : await guard(() => api('/settings', { method: 'PUT', json: { crm_url: $('#crm-url').value.trim() } }));
+    if (r && r.state === 'ok') toast('REVER 3D подключён к CRM', 'ok');
+    else if (r && r.state === 'error') toast(r.message, 'error');
+    setTimeout(renderCrmPanel, key ? 0 : 1500);
+  };
+  if ($('#crm-off')) $('#crm-off').onclick = async () => {
+    if (!confirmBox('Отключить REVER 3D от CRM? Принтеры пропадут из раздела «3D-печать».')) return;
+    await guard(() => api('/crm/disconnect', { method: 'POST' }), 'Отключено от CRM');
+    renderCrmPanel();
+  };
+}
+// Кнопка «Подключить этот компьютер» в CRM открывает REVER 3D с адресом и ключом в ссылке.
+async function crmLinkConnect() {
+  const m = location.hash.match(/^#crm-connect\?(.+)$/);
+  if (!m) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  const q = new URLSearchParams(m[1]);
+  const url = q.get('url') || '', key = q.get('key') || '';
+  if (!/^https?:\/\/[^/]+$/.test(url) || !/^r3d_[A-Za-z0-9_-]{10,}$/.test(key)) { toast('Ссылка из CRM повреждена', 'error'); return; }
+  if (!confirmBox(`Подключить REVER 3D к CRM ${url.replace(/^https?:\/\//, '')}?\nСотрудники CRM будут видеть принтеры и смогут запускать печать.`)) return;
+  const r = await guard(() => api('/crm/connect', { method: 'POST', json: { url, key } }));
+  if (r) toast(r.state === 'ok' ? 'REVER 3D подключён к CRM' : r.message, r.state === 'ok' ? 'ok' : 'error');
+  if (S.tab === 'settings') renderSettings();
+}
+
 (async () => {
   try {
     [S.info, S.drivers, S.settings] = await Promise.all([api('/info'), api('/drivers'), api('/settings')]);
@@ -1927,6 +1990,7 @@ async function renderSettings() {
   } catch (e) { toast('Сервер недоступен: ' + e.message, 'error'); }
   connectWs();
   setTab(S.tab);
+  crmLinkConnect();
   // обновлять «осталось/будет готово» раз в минуту
   setInterval(() => { if (S.tab === 'printers') S.order.forEach(updatePrinterCard); }, 60000);
 })();
