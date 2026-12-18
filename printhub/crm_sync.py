@@ -20,7 +20,7 @@ import re
 import socket
 import time
 from collections import OrderedDict
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 import httpx
 
@@ -102,6 +102,9 @@ class CrmSync:
         self._task: Optional[asyncio.Task] = None
         self._client: Optional[httpx.AsyncClient] = None
         self._jobs: set[asyncio.Task] = set()
+        # заполняет app.py: поиск в сети и добавление принтера (те же проверки, что в окне «Добавить»)
+        self.discover: Optional[Callable[[str], Awaitable[dict[str, Any]]]] = None
+        self.add_printer: Optional[Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = None
 
     # ------------------------------------------------------------------ настройки
     def config(self) -> tuple[str, str]:
@@ -302,11 +305,51 @@ class CrmSync:
         self._acks = [a for a in self._acks if a["id"] != cid] + [ack]
         self.kick()
 
+    def _running(self, cid: str) -> None:
+        """CRM: команда взята, итог будет позже (не отдавать её повторно)."""
+        self._acks = [a for a in self._acks if a["id"] != cid] + [{"id": cid, "status": "running"}]
+        self.kick()
+
+    async def _run_setup(self, cid: str, action: str, c: dict[str, Any], who: str) -> None:
+        """Поиск и добавление принтеров из CRM (с любого устройства, программа - в офисной сети)."""
+        params = c.get("params") if isinstance(c.get("params"), dict) else {}
+        by = f" ({who})" if who else ""
+        try:
+            self._running(cid)
+            if action == "discover":
+                if not self.discover:
+                    raise CrmError("Поиск принтеров недоступен")
+                res = await self.discover(str(params.get("subnet") or ""))
+                keep = ("kind", "host", "name", "model", "serial", "technology", "firmware", "port", "needs",
+                        "notes", "already_added")
+                res = {"subnet": res.get("subnet") or "", "took_s": res.get("took_s"),
+                       "printers": [{k: p.get(k) for k in keep} for p in (res.get("printers") or [])[:50]]}
+                self._finish(cid, {"id": cid, "ok": True, "result": res})
+                text = f"CRM{by}: поиск принтеров — найдено {len(res['printers'])}"
+            else:
+                if not self.add_printer:
+                    raise CrmError("Добавление принтеров недоступно")
+                body = params.get("printer") if isinstance(params.get("printer"), dict) else {}
+                res = await self.add_printer(body)
+                self._finish(cid, {"id": cid, "ok": True, "result": res})
+                text = f"CRM{by}: добавлен {res.get('name') or ''}"
+            await self.mgr.broadcast({"type": "toast", "text": text, "level": "info"})
+            if action == "add_printer":
+                await self.mgr.broadcast({"type": "printers_changed"})
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning("команда CRM %s: %s", action, e)   # без params: там может быть код доступа
+            msg = getattr(e, "detail", None) or str(e) or type(e).__name__
+            self._finish(cid, {"id": cid, "ok": False, "error": str(msg)[:300]})
+
     async def _run(self, cid: str, c: dict[str, Any]) -> None:
         action = str(c.get("action") or "")
         pid = str(c.get("printer_id") or "")
         who = str(c.get("by") or "").strip()
         names = {"pause": "пауза", "resume": "продолжить", "stop": "стоп", "print": "печать"}
+        if action in ("discover", "add_printer"):
+            return await self._run_setup(cid, action, c, who)
         try:
             drv = self.mgr.get(pid)
             if action == "pause":
@@ -316,8 +359,7 @@ class CrmSync:
             elif action == "stop":
                 await drv.cancel()
             elif action == "print":
-                self._acks = [a for a in self._acks if a["id"] != cid] + [{"id": cid, "status": "running"}]
-                self.kick()
+                self._running(cid)
                 tid = await self.mgr.send_file(pid, str(c.get("library_id") or ""), True, int(c.get("plate") or 1))
                 t0 = time.monotonic()
                 while True:

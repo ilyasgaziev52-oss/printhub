@@ -187,3 +187,64 @@ async def test_crm_flow(tmp_path, monkeypatch):
         crm_srv.should_exit = True
         await crm_task
         await pr.stop()
+
+
+async def test_crm_discover_and_add_printer(tmp_path, monkeypatch):
+    monkeypatch.setattr(crm_sync, "FAST_S", 0.2)
+    monkeypatch.setattr(crm_sync, "SLOW_S", 0.4)
+    pr = MoonrakerPrinter()
+    await pr.start()
+    crm = FakeCrm()
+    crm_srv, crm_task = await serve_app(crm.app, crm.port)
+    app = create_app(str(tmp_path / "data"))
+    port = free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.05)
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}/api", timeout=30) as c:
+            r = await c.post("/crm/connect", json={"url": f"http://127.0.0.1:{crm.port}", "key": "r3d_good"})
+            assert r.json()["state"] == "ok"
+
+            async def final(cid, timeout=25):
+                return await wait_until(lambda: asyncio.sleep(0, crm.ack(cid, "final")), timeout=timeout)
+
+            # поиск: ответ с подсетью и списком (в тесте сеть пустая)
+            crm.queue.append({"id": "d1", "printer_id": "", "action": "discover", "params": {"subnet": "127.0.0.1/32"}, "by": "Админ"})
+            a = await final("d1", 40)
+            assert a["ok"] is True and a["result"]["subnet"] == "127.0.0.1/32"
+            assert isinstance(a["result"]["printers"], list)
+
+            # недоступный принтер не сохраняется, причина понятна
+            crm.queue.append({"id": "a0", "printer_id": "", "action": "add_printer",
+                              "params": {"printer": {"kind": "moonraker", "host": "127.0.0.1", "port": free_port()}}})
+            a = await final("a0")
+            assert a["ok"] is False and a["error"]
+            assert (await c.get("/printers")).json() == []
+
+            # рабочий принтер добавляется и сразу уходит в CRM
+            crm.queue.append({"id": "a1", "printer_id": "", "action": "add_printer", "by": "Админ",
+                              "params": {"printer": {"kind": "moonraker", "host": "127.0.0.1", "port": pr.port, "name": "Neptune CRM"}}})
+            a = await final("a1")
+            assert a["ok"] is True, a
+            pid = a["result"]["id"]
+            assert a["result"]["name"] == "Neptune CRM"
+            assert [p["config"]["id"] for p in (await c.get("/printers")).json()] == [pid]
+            await wait_until(lambda: asyncio.sleep(0, any(p["id"] == pid for p in crm.last("printers") or [])))
+
+            # повтор того же адреса
+            crm.queue.append({"id": "a2", "printer_id": "", "action": "add_printer",
+                              "params": {"printer": {"kind": "moonraker", "host": "127.0.0.1", "port": pr.port}}})
+            a = await final("a2")
+            assert a == {"id": "a2", "ok": False, "error": "Принтер уже добавлен"}
+            # без адреса
+            crm.queue.append({"id": "a3", "printer_id": "", "action": "add_printer", "params": {"printer": {"kind": "moonraker"}}})
+            a = await final("a3")
+            assert a["ok"] is False and "IP" in a["error"]
+    finally:
+        server.should_exit = True
+        await task
+        crm_srv.should_exit = True
+        await crm_task
+        await pr.stop()

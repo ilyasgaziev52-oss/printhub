@@ -249,6 +249,9 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
 
     @app.get("/api/discover")
     async def discover(scan: bool = True, subnet: str = "") -> dict[str, Any]:
+        return await discover_printers(scan, subnet)
+
+    async def discover_printers(scan: bool = True, subnet: str = "") -> dict[str, Any]:
         s = subnet or db.get_settings().get("discovery_subnet") or None
         t = time.time()
         found = await discover_all(scan=scan, subnet=s)
@@ -1192,6 +1195,34 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
     # ------------------------------------------------------------------ REVER CRM
     crm = CrmSync(db, mgr, _production_summary, summarize_analysis)
     app.state.crm = crm
+
+    async def crm_add_printer(body: dict[str, Any]) -> dict[str, Any]:
+        """Команда CRM «добавить принтер»: проверить связь и только потом сохранить."""
+        known = {"kind", "host", "name", "model", "serial", "port", "technology", "access_code", "api_key", "extra"}
+        body = {k: v for k, v in (body or {}).items() if k in known and v not in (None, "")}
+        body.setdefault("name", body.get("host") or "")
+        if any(p.kind == body.get("kind") and p.host == str(body.get("host") or "").strip() for p in db.list_printers()):
+            raise ValueError("Принтер уже добавлен")
+        cfg = cfg_from_body(body)
+        drv = mgr.make_driver(cfg)
+        drv.on_update = None
+        try:
+            r = await asyncio.wait_for(drv.test_connection(), 20)
+        except asyncio.TimeoutError:
+            r = {"ok": False, "error": "Принтер не ответил за 20 секунд"}
+        except Exception as e:  # noqa: BLE001
+            r = {"ok": False, "error": str(e) or type(e).__name__}
+        finally:
+            await drv.close()
+        if not r.get("ok"):
+            raise ValueError(r.get("error") or "Принтер не отвечает")
+        db.save_printer(cfg)
+        await mgr.add_driver(cfg)
+        crm.kick()
+        return {"id": cfg.id, "name": cfg.name}
+
+    crm.discover = lambda subnet: discover_printers(True, subnet)
+    crm.add_printer = crm_add_printer
 
     @app.get("/api/crm")
     async def crm_info() -> dict[str, Any]:
