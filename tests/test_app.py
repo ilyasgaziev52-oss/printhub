@@ -147,6 +147,17 @@ async def test_full_flow(tmp_path):
             again = (await c.post(f"/printers/{pid}/files/previews", json=body)).json()["previews"]["cube.gcode"]
             assert again == card
             assert (await c.get("/previews/0123456789abcdef0123.png")).status_code == 404
+            # отчёт для поддержки: журнал, версии, принтеры без секретов
+            await c.put("/settings", json={"telegram_token": "123:SECRET"})
+            (tmp_path / "data" / "printhub.log").write_text("строка журнала\n", encoding="utf-8")
+            rep = await c.get("/support/report")
+            assert rep.status_code == 200 and rep.headers["content-type"] == "application/zip"
+            import json as _json
+            import zipfile as _zip
+            z = _zip.ZipFile(io.BytesIO(rep.content))
+            assert {"info.json", "printers.json", "diagnostics.json", "settings.json", "logs/printhub.log"} <= set(z.namelist())
+            assert _json.loads(z.read("info.json"))["printers_total"] == 1
+            assert "SECRET" not in z.read("settings.json").decode()
 
             # 3D-модель: битая → ремонт → оценка
             box = trimesh.creation.box((20, 20, 20))

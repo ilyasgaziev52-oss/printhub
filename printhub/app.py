@@ -1042,6 +1042,58 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         return dict(updater.state)
 
     # ------------------------------------------------------------------ настройки
+    @app.get("/api/support/report")
+    async def support_report() -> Response:
+        """Архив для разбора проблем: журнал, версии, принтеры (без паролей), диагностика тех, что не на связи.
+        Принтеры на связи не трогаем: у A1/P1 мало слотов подключения, лишнее может выбить Bambu Studio."""
+        import io
+        import platform
+        import zipfile
+        from datetime import datetime
+        secret = ("token", "password", "secret", "api_key", "access_code")
+
+        def mask(d: dict[str, Any]) -> dict[str, Any]:
+            return {k: ("••••" if v and any(w in k.lower() for w in secret) else v) for k, v in d.items()}
+
+        printers, offline = [], []
+        for cfg in db.list_printers():
+            entry: dict[str, Any] = {"config": mask(cfg.to_dict())}
+            drv = mgr.drivers.get(cfg.id)
+            if drv:
+                entry.update(status=drv.status.to_dict() if hasattr(drv.status, "to_dict") else str(drv.status),
+                             capabilities=drv.capabilities().to_dict(), last_error=drv.last_error)
+                if drv.status.state.value == "offline":
+                    offline.append(cfg)
+            printers.append(entry)
+
+        async def diag(cfg: PrinterConfig) -> dict[str, Any]:
+            d = mgr.make_driver(cfg)
+            d.on_update, d.on_config_changed = None, None
+            try:
+                steps = await asyncio.wait_for(d.diagnose(), 45)
+            except Exception as e:  # noqa: BLE001
+                steps = [{"step": "Диагностика", "ok": False, "detail": str(e) or type(e).__name__}]
+            finally:
+                await d.close()
+            return {"printer": cfg.name, "host": cfg.host, "steps": steps}
+
+        diags = await asyncio.gather(*(diag(c) for c in offline if c.enabled))
+        info = {"version": __version__, "python": platform.python_version(), "os": platform.platform(),
+                "created": datetime.now().isoformat(timespec="seconds"), "data_dir": str(data),
+                "printers_total": len(printers), "printers_offline": [c.name for c in offline]}
+        buf = io.BytesIO()
+        dump = lambda o: json.dumps(o, ensure_ascii=False, indent=1, default=str)
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("info.json", dump(info))
+            z.writestr("printers.json", dump(printers))
+            z.writestr("diagnostics.json", dump(diags))
+            z.writestr("settings.json", dump(mask(db.get_settings())))
+            for f in sorted(data.glob("printhub.log*")):
+                z.write(f, f"logs/{f.name}")
+        name = f"printhub-otchet-{datetime.now():%Y%m%d-%H%M}.zip"
+        return Response(buf.getvalue(), media_type="application/zip",
+                        headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
     @app.get("/api/settings")
     async def get_settings() -> dict[str, Any]:
         s = db.get_settings()

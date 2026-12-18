@@ -209,12 +209,30 @@ function renderSettingsPage() {
       <select id="ui-zoom">${[['auto', 'авто (по размеру экрана)'], ['1', '100%'], ['1.25', '125%'], ['1.5', '150%'], ['1.75', '175%'], ['2', '200%']]
         .map(([v, t]) => `<option value="${v}" ${v === zoomSetting() ? 'selected' : ''}>${t}</option>`).join('')}</select>
       <span class="muted small">сейчас ${Math.round(currentZoom() * 100)}% · также Ctrl + колесо мыши</span></div>
-    <div id="set-main"></div><div id="set-mat" style="margin-top:28px"></div>`;
+    <div id="set-main"></div><div id="set-mat" style="margin-top:28px"></div>
+    <div class="panel" style="margin-top:28px"><h3>Поддержка</h3>
+      <p class="small muted" style="margin:0 0 10px">Что-то не работает — соберите отчёт и пришлите файл. В нём журнал программы, версии,
+        список принтеров и проверка тех, что не на связи. Пароли и коды доступа в отчёт не попадают.</p>
+      <button class="btn" id="support-report">📦 Собрать отчёт для поддержки</button> <span class="small muted" id="support-msg"></span></div>`;
   $('#ui-zoom').onchange = (e) => { localStorageSet('zoom', e.target.value); applyZoom(); renderSettingsPage(); };
   const panel = $('#ui-zoom-panel');
   // блок масштаба — сразу под заголовком «Настройки»
   Promise.resolve(renderSettings()).then(() => { const h = $('#set-main h2'); if (h && panel) h.insertAdjacentElement('afterend', panel); });
   renderMaterials();
+  $('#support-report').onclick = async (e) => {
+    const b = e.currentTarget;
+    b.disabled = true; $('#support-msg').textContent = 'собираю… (до минуты: проверяю принтеры не на связи)';
+    try {
+      const r = await fetch('/api/support/report');
+      if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+      const name = (r.headers.get('content-disposition') || '').match(/filename="([^"]+)"/);
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(await r.blob()); a.download = name ? name[1] : 'printhub-otchet.zip';
+      document.body.appendChild(a); a.click(); a.remove();
+      $('#support-msg').textContent = `готово: ${a.download} — в папке загрузок`;
+    } catch (err) { $('#support-msg').textContent = `не получилось: ${err.message || err}`; }
+    b.disabled = false;
+  };
 }
 
 // ------------------------------------------------------------------ масштаб интерфейса

@@ -1,0 +1,43 @@
+# Проверка при каждом изменении: тесты на тех же библиотеках, что и в установщике.
+# Раз в неделю — ещё и на самых свежих версиях библиотек: если новая версия что-то сломает,
+# об этом станет известно заранее, а не в момент выпуска (как с manifold3d 4.0 в декабре 2026).
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"        # понедельник, 03:17 UTC
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Библиотеки
+        run: pip install -r requirements-dev.txt pillow
+      - name: Тесты
+        run: pytest -q
+
+  latest-libraries:
+    # только по расписанию и вручную: свежие версии без ограничений сверху
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Свежие библиотеки
+        run: |
+          sed -E 's/,<[0-9.]+//; s/ *#.*//' requirements.txt > /tmp/req-latest.txt
+          pip install -U -r /tmp/req-latest.txt pytest pytest-asyncio pillow
+          pip list | grep -i -E "manifold3d|trimesh|numpy|scipy|fastapi"
+      - name: Тесты
+        run: pytest -q
