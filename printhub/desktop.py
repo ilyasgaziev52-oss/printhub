@@ -421,6 +421,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     instance_file(d).write_text(json.dumps({"pid": os.getpid(), "port": port, "token": token,
                                             "version": __version__}), encoding="utf-8")
     url = f"http://127.0.0.1:{port}/"
+    app.state.local_url = f"http://127.0.0.1:{port}"   # для удалённого доступа через CRM
     lan_url = f"http://{local_ipv4() or '127.0.0.1'}:{port}/"
     log.info("REVER 3D %s запущен: %s (в сети: %s)", __version__, url, lan_url)
     if not args.no_browser:

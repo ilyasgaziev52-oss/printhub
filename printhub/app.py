@@ -36,6 +36,7 @@ from .analysis.lazy import mold as moldmod
 from .analysis.cost import calc_cost
 from .crm_sync import DEFAULT_URL as CRM_DEFAULT_URL, CrmSync
 from .db import Database
+from .tunnel import Tunnel
 from .discovery import default_subnet, discover_all
 from .drivers import all_driver_classes, get_driver_class
 from .drivers.base import DriverError, NotSupported
@@ -82,7 +83,9 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         if not demo:
             updater.start()
         await app.state.crm.start()
+        await app.state.tunnel.start()
         yield
+        await app.state.tunnel.stop()
         await app.state.crm.stop()
         await updater.stop()
         await mgr.stop()
@@ -749,7 +752,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         for old_pid in sorted(mold_previews, key=lambda k: mold_previews[k]["t"])[:-4]:   # держим последние 4
             mold_previews.pop(old_pid, None)
         out = {"preview_id": pid, **res.to_dict(),
-               "view": [{"name": v["name"], "role": v["role"], "pull": v["pull"], "url": f"/api/mold/preview/{pid}/{n}.stl"}
+               "view": [{"name": v["name"], "role": v["role"], "pull": v["pull"], "url": f"api/mold/preview/{pid}/{n}.stl"}
                         for n, v in enumerate(view_)],
                "cast_color": moldmod.CAST_COLORS.get(options.get("material") or "", "#efe4c8")}
         if repaired:
@@ -1195,6 +1198,10 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
     # ------------------------------------------------------------------ REVER CRM
     crm = CrmSync(db, mgr, _production_summary, summarize_analysis)
     app.state.crm = crm
+    # удалённый доступ через CRM: адрес этого сервера задаёт запуск (desktop.py / __main__.py)
+    app.state.local_url = None
+    tunnel = Tunnel(crm.config, lambda: app.state.local_url)
+    app.state.tunnel = tunnel
 
     async def crm_add_printer(body: dict[str, Any]) -> dict[str, Any]:
         """Команда CRM «добавить принтер»: проверить связь и только потом сохранить."""
@@ -1226,7 +1233,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
 
     @app.get("/api/crm")
     async def crm_info() -> dict[str, Any]:
-        return crm.info()
+        return {**crm.info(), "tunnel": tunnel.state}
 
     @app.post("/api/crm/connect")
     async def crm_connect(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -1241,14 +1248,16 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         except Exception:  # noqa: BLE001
             pass   # причина — в crm.info()["message"]
         crm.kick()
-        return crm.info()
+        tunnel.kick()
+        return await crm_info()
 
     @app.post("/api/crm/disconnect")
     async def crm_disconnect() -> dict[str, Any]:
         db.update_settings({"crm_key": ""})
         crm.state = {"state": "off", "message": "Связь с CRM выключена", "last_ok": crm.state.get("last_ok", 0.0)}
         crm.kick()
-        return crm.info()
+        tunnel.kick()
+        return await crm_info()
 
     @app.get("/api/settings")
     async def get_settings() -> dict[str, Any]:
@@ -1264,6 +1273,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         db.update_settings(body)
         if "crm_url" in body or "crm_key" in body:
             crm.kick()
+            tunnel.kick()
         return await get_settings()
 
     @app.post("/api/settings/test-telegram")

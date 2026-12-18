@@ -33,6 +33,7 @@ def main() -> None:
     app = create_app(data_dir, demo=args.demo)
     ip = local_ipv4() or "127.0.0.1"
     url = f"http://{'127.0.0.1' if args.host in ('0.0.0.0', '::') else args.host}:{args.port}"
+    app.state.local_url = url   # для удалённого доступа через CRM
     print(f"\n  REVER 3D запущен: {url}" + ("  (демо-режим)" if args.demo else ""))
     if args.host in ("0.0.0.0", "::"):
         print(f"  С телефона/других ПК в сети: http://{ip}:{args.port}\n")

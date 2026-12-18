@@ -40,7 +40,7 @@ async function api(path, opts = {}) {
     o.headers = { ...(o.headers || {}), 'Content-Type': 'application/json' };
     delete o.json;
   }
-  const r = await fetch('/api' + path, o);
+  const r = await fetch('api' + path, o);
   const ct = r.headers.get('content-type') || '';
   const data = ct.includes('json') ? await r.json() : await r.text();
   if (!r.ok) throw new Error((data && data.detail) || data || r.statusText);
@@ -105,8 +105,8 @@ function confirmBox(text) { return window.confirm(text); }
 // ------------------------------------------------------------------ WebSocket
 let ws;
 function connectWs() {
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${location.host}/api/ws`);
+  // относительный адрес: работает и напрямую, и через CRM по https://crm.rever.kz/r3d/
+  ws = new WebSocket(new URL('api/ws', location.href).href.replace(/^http/, 'ws'));
   ws.onopen = () => { $('#conn').className = 'conn ok'; $('#conn').textContent = 'онлайн'; };
   ws.onclose = () => {
     $('#conn').className = 'conn bad'; $('#conn').textContent = 'нет связи';
@@ -232,7 +232,7 @@ function renderSettingsPage() {
     const b = e.currentTarget;
     b.disabled = true; $('#support-msg').textContent = 'собираю… (до минуты: проверяю принтеры не на связи)';
     try {
-      const r = await fetch('/api/support/report');
+      const r = await fetch('api/support/report');
       if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
       const name = (r.headers.get('content-disposition') || '').match(/filename="([^"]+)"/);
       const a = document.createElement('a');
@@ -434,7 +434,7 @@ function showCamera(id, on) {
   if (!holder) return;
   if (on) {
     S.cameraOn.add(id);
-    holder.innerHTML = `<div class="camera"><img alt="Камера принтера" src="/api/printers/${id}/camera.mjpg?t=${Date.now()}"></div>`;
+    holder.innerHTML = `<div class="camera"><img alt="Камера принтера" src="api/printers/${id}/camera.mjpg?t=${Date.now()}"></div>`;
     $('img', holder).onerror = () => { holder.innerHTML = '<div class="msg err">Камера недоступна</div>'; };
   } else {
     S.cameraOn.delete(id);
@@ -522,7 +522,7 @@ async function downloadFromPrinter(id, f, btn) {
   btn.disabled = true; btn.textContent = '⏳';
   toast(`Забираю «${f.name}» с принтера (${fmtSize(f.size)})…`, 'info', 4000);
   try {
-    const r = await fetch(`/api/printers/${id}/files/download?path=${encodeURIComponent(f.path)}`);
+    const r = await fetch(`api/printers/${id}/files/download?path=${encodeURIComponent(f.path)}`);
     if (!r.ok) {
       let msg = `${r.status} ${r.statusText}`;
       try { msg = (await r.json()).detail || msg; } catch (e) { /* не JSON */ }
@@ -549,7 +549,7 @@ async function loadFilePreviews(id, files, card, root) {
     const wait = $('.pf-wait', img);
     if (pv && pv.thumb) {
       const el = document.createElement('img');
-      el.alt = ''; el.loading = 'lazy'; el.src = `/api/previews/${pv.key}.png`;
+      el.alt = ''; el.loading = 'lazy'; el.src = `api/previews/${pv.key}.png`;
       if (wait) wait.replaceWith(el); else img.prepend(el);
     } else if (wait) wait.outerHTML = `<span class="pf-icon" title="${esc((pv && pv.error) || 'В файле нет картинки')}">📄</span>`;
     if (pv && pv.error) { const er = $('.pf-err', c); er.textContent = `⚠ ${pv.error}`; er.classList.remove('hidden'); }
@@ -839,7 +839,7 @@ function catalogCard(it) {
   const mat = s.material_ml ? fmtNum(s.material_ml, 1) + ' мл' : s.material_g ? fmtNum(s.material_g, 1) + ' г' : '';
   const kind = isMold(it) ? 'Опалубка / форма' : (KIND_RU[it.kind] || it.kind);
   const meta = [kind, s.time_s ? fmtDur(s.time_s) + (it.kind === 'mesh' ? '*' : '') : '', mat, fmtSize(it.size)].filter(Boolean).join(' · ');
-  const thumb = it.has_thumb ? `<img loading="lazy" src="/api/library/${it.id}/thumbnail" alt="">`
+  const thumb = it.has_thumb ? `<img loading="lazy" src="api/library/${it.id}/thumbnail" alt="">`
     : `<div class="cthumb-ph">${it.kind === 'mesh' ? '⏳' : it.kind === 'resin' ? '🧪' : '🧾'}</div>`;
   const main = it.kind === 'mesh'
     ? `<button class="btn small primary" data-prep="${it.id}">🛠 Подготовка</button>${isMold(it) ? '' : `<button class="btn small" data-mold="${it.id}" title="Пластиковая форма для литья или опалубка под силикон">🫖 Форма</button>`}`
@@ -854,7 +854,7 @@ function catalogCard(it) {
       <div class="cicons">
         <button class="btn small" data-info="${it.id}" title="Подробности">ℹ</button>
         <button class="btn small" data-cost="${it.id}" title="Стоимость">₸</button>
-        <a class="btn small" href="/api/library/${it.id}/download" title="Скачать">⬇</a>
+        <a class="btn small" href="api/library/${it.id}/download" title="Скачать">⬇</a>
         <button class="btn small danger" data-del="${it.id}" title="Удалить">🗑</button></div>
     </div></div>`;
 }
@@ -884,7 +884,7 @@ async function runThumbs() {
     while (thumbQueue.length) {
       const id = thumbQueue.shift();
       try {
-        const data = await renderThumbnail(`/api/library/${id}/mesh.stl`);
+        const data = await renderThumbnail(`api/library/${id}/mesh.stl`);
         await api(`/library/${id}/thumbnail`, { method: 'POST', json: { data_url: data } });
         const slot = $(`[data-thumb="${id}"]`);
         if (slot) slot.innerHTML = `<img src="${data}" alt="">`;
@@ -902,7 +902,7 @@ function uploadFiles(files) {
     const fd = new FormData();
     fd.append('file', file);
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/library');
+    xhr.open('POST', 'api/library');
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) row.textContent = `⬆ ${file.name}: ${Math.round((e.loaded / e.total) * 100)}%${e.loaded === e.total ? ' — анализ…' : ''}`; };
     xhr.onload = () => {
       if (xhr.status < 300) { row.textContent = `✓ ${file.name}`; } else { row.textContent = `✗ ${file.name}: ${xhr.responseText}`; }
@@ -1202,7 +1202,7 @@ function moldResultHtml(r, kind) {
     <details class="small"><summary>Как пользоваться</summary><ol>${i.steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol></details>
     <div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap">
       <button class="btn primary" id="mo-save">💾 В каталог (3MF)</button>
-      <a class="btn" href="/api/mold/preview/${r.preview_id}/parts.zip">⬇ STL по деталям</a>
+      <a class="btn" href="api/mold/preview/${r.preview_id}/parts.zip">⬇ STL по деталям</a>
       ${kind === 'silicone_box' ? '<button class="btn" id="mo-to-prod" title="Завести силиконовую форму в «Гипс и силикон»: ресурс, заливки, себестоимость">＋ В учёт форм</button>' : ''}
       <button class="btn hidden" id="mo-prep">✨ Подготовить к печати</button></div>`;
 }
@@ -1461,7 +1461,7 @@ async function renderPrepare() {
   $('#show-over').onchange = (e) => viewer.setOverhangsVisible(e.target.checked);
   const id = S.prepare.id;
   const item = items.find((i) => i.id === id);
-  viewer.loadUrl(`/api/library/${id}/mesh.stl`).then(() => {
+  viewer.loadUrl(`api/library/${id}/mesh.stl`).then(() => {
     if (!item.has_thumb) setTimeout(() => api(`/library/${id}/thumbnail`, { method: 'POST', json: { data_url: viewer.snapshot() } }).catch(() => {}), 300);
   }).catch((e) => toast('Не удалось загрузить модель: ' + e.message, 'error'));
   api(`/library/${id}/mesh/analyze`, { method: 'POST', json: { printer_id: S.prepare.printer } })
@@ -1943,6 +1943,9 @@ async function renderCrmPanel() {
       оттуда можно поставить на паузу, остановить или запустить печать. Компьютер с REVER 3D должен быть включён.</p>
     ${c.state === 'error' ? `<p class="msg err" style="margin:0 0 10px">${esc(c.message)}</p>` : ''}
     ${c.state === 'ok' ? `<p class="small" style="margin:0 0 10px">✓ ${esc(c.message)} · последний обмен ${esc(crmAgo(c.last_ok))}</p>` : ''}
+    ${c.tunnel && c.tunnel.state === 'ok' ? `<p class="small" style="margin:0 0 10px">🌐 Удалённый доступ: вся программа открывается из CRM по адресу
+      <b>${esc((c.url || '').replace(/^https?:\/\//, ''))}/r3d/</b> (владелец и админ)</p>`
+      : c.tunnel && c.tunnel.state === 'error' && c.key_set ? `<p class="small muted" style="margin:0 0 10px">Удалённый доступ: ${esc(c.tunnel.message)}</p>` : ''}
     <div class="form" style="grid-template-columns:1fr">
       <label class="field">Адрес CRM<input id="crm-url" value="${esc(c.url || 'https://crm.rever.kz')}" placeholder="https://crm.rever.kz"></label>
       <label class="field">Ключ (CRM → Настройки → REVER 3D)<input id="crm-key" type="password" autocomplete="off"
