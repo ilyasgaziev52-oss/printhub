@@ -219,6 +219,13 @@ def run_tray(url: str, lan_url: str, server: Any, app: Any, stop_event: threadin
     ico = install_dir() / "printhub.ico"
     try:
         image = Image.open(ico) if ico.exists() else None
+        # в трее значок крошечный: берём слой 48 или 32 px (упрощённый знак «R 3D»), а не большой 256 px
+        if image is not None and getattr(image, "info", {}).get("sizes"):
+            for s in ((48, 48), (32, 32)):
+                if s in image.info["sizes"]:
+                    image.size = s
+                    image = image.convert("RGBA")
+                    break
     except Exception:  # noqa: BLE001
         image = None
     if image is None:

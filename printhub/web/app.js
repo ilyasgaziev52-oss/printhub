@@ -11,6 +11,8 @@ const KIND_RU = { gcode: 'G-code', '3mf': '3MF (нарезан)', mesh: '3D-мо
 const TEMP_RU = { nozzle: 'Сопло', nozzle1: 'Сопло 2', bed: 'Стол', chamber: 'Камера', uvled: 'УФ-LED', vat: 'Ванна', box: 'Корпус' };
 
 const S = {
+  moreOpen: new Set(),    // карточки принтеров с раскрытым «Подробнее»
+  menuOpen: null,         // у какой карточки открыто меню «Ещё»
   tab: localStorageGet('tab') || 'printers',
   sub: 'list',            // вкладка «Модели»: list | prepare | calc | mold
   addOpen: false,         // панель «Найти / добавить» на вкладке «Принтеры»
@@ -283,20 +285,40 @@ function renderPrinters() {
     <span class="muted small" id="summary"></span><span class="spacer"></span>
     ${S.order.length ? `<button class="btn ${open ? '' : 'primary'}" id="add-toggle">${open ? '✕ Скрыть поиск' : '🔍 Найти / ＋ добавить принтер'}</button>` : ''}</div>
     <div id="add-panel" class="${open ? '' : 'hidden'}" style="margin-bottom:16px"></div>
-    <div class="grid" id="cards"></div>`;
+    <div class="grid pc-grid" id="cards"></div>`;
   if ($('#add-toggle')) $('#add-toggle').onclick = () => { S.addOpen = !open; renderPrinters(); };
   if (open) renderDiscover();
   const cards = $('#cards');
   for (const id of S.order) {
     const card = document.createElement('div');
-    card.className = 'panel';
+    card.className = 'panel pc';
     card.id = 'card-' + id;
-    card.innerHTML = `<div class="body"></div><div class="transfer muted hidden" id="transfer-${id}"></div><div class="cam-holder"></div>`;
+    // части карточки обновляются по отдельности: раскрытые «Подробнее» и меню «Ещё» не схлопываются
+    // от каждого нового статуса, а кнопки не пересоздаются под курсором
+    card.innerHTML = `<div class="pc-top"></div><div class="pc-live"></div>
+      <details class="pc-more"><summary><span>Подробнее</span><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg></summary><div class="pc-kv"></div></details>
+      <div class="pc-actions"></div><div class="transfer muted hidden" id="transfer-${id}"></div><div class="cam-holder"></div>`;
+    const det = $('.pc-more', card);
+    det.open = S.moreOpen.has(id);
+    det.addEventListener('toggle', () => { if (det.open) S.moreOpen.add(id); else S.moreOpen.delete(id); });
     cards.appendChild(card);
     updatePrinterCard(id);
     if (S.cameraOn.has(id)) showCamera(id, true);
   }
 }
+
+/** Картинка принтера по модели: свои рисунки по типу устройства (не фото производителя). */
+function printerArt(cfg) {
+  const t = `${cfg.model || ''} ${cfg.name || ''}`.toLowerCase();
+  if (cfg.technology === 'resin' || /photon|saturn|mars|sonic|halot/.test(t)) return 'resin';
+  if (/a1 ?mini/.test(t)) return 'a1mini';
+  if (/p1p/.test(t)) return 'corexy-open';
+  if (/x1|p1s|p2s|h2d|h2s|centauri|kobra s1|k1|enclosed|qidi|voron/.test(t)) return 'enclosed';
+  return 'bedslinger';
+}
+
+/** Заменить разметку, только если она изменилась — DOM под курсором остаётся на месте. */
+function setHtml(el, html) { if (el && el.__html !== html) { el.innerHTML = html; el.__html = html; } }
 
 function updatePrinterCard(id) {
   const p = S.printers[id];
@@ -307,53 +329,81 @@ function updatePrinterCard(id) {
   const cfg = p.config;
   const state = st.state || 'offline';
   const active = ['printing', 'paused', 'preparing'].includes(state);
-  const temps = Object.entries(st.temps || {}).map(([k, t]) =>
-    `<span>${esc(TEMP_RU[k] || k)}: <b>${fmtNum(t.current, 0)}°</b>${t.target ? ` / ${fmtNum(t.target, 0)}°` : ''}</span>`).join('');
-  const slots = (st.materials || []).map((m) => `<span class="slot ${m.active ? 'active' : ''}" title="${esc(m.name)}">
-      <span class="swatch" style="background:${esc(m.color || '#888')}"></span>${esc(m.type || m.name || m.id)}${m.remain_pct != null && m.remain_pct >= 0 ? ` ${fmtNum(m.remain_pct, 0)}%` : ''}</span>`).join('');
   const progress = st.progress != null ? st.progress : null;
   const queueCount = (p.queue || []).filter((q) => q.status === 'queued').length;
-  card.querySelector('.body').innerHTML = `
-    <div class="card-head">
-      <div style="flex:1;min-width:0">
-        <div class="title">${esc(cfg.name)}</div>
-        <div class="sub">${esc(cfg.model || p.driver_title || cfg.kind)} · ${esc(cfg.host)}${cfg.technology === 'resin' ? ' · фотополимер' : ''}</div>
-      </div>
+  const t = st.temps || {};
+  const tchip = (k, icon) => t[k] ? `<span class="pc-chip" title="${esc(TEMP_RU[k] || k)}">${icon} ${fmtNum(t[k].current, 0)}°${t[k].target ? `<span class="muted">/${fmtNum(t[k].target, 0)}°</span>` : ''}</span>` : '';
+  const mats = (st.materials || []);
+  const activeMat = mats.find((m) => m.active) || (mats.length === 1 ? mats[0] : null);
+
+  setHtml($('.pc-top', card), `
+    <div class="pc-art pc-art-${state}"><img src="printers/${printerArt(cfg)}.svg" alt=""></div>
+    <div class="pc-head">
+      <div class="pc-name">${esc(cfg.name)}</div>
+      <div class="pc-sub">${esc(cfg.model || p.driver_title || cfg.kind)}${cfg.technology === 'resin' ? ' · фотополимер' : ''}</div>
       <span class="badge ${state}">${STATE_RU[state] || state}</span>
-    </div>
-    ${active || state === 'finished' ? `
+    </div>`);
+
+  const file = (st.filename || '').replace(/\.(gcode\.3mf|3mf|gcode|gco|g)$/i, '');
+  setHtml($('.pc-live', card), `
+    ${active || state === 'finished' ? `<div class="pc-prog">
+        <div class="pc-pct">${progress != null ? fmtNum(progress, 0) + '%' : '—'}</div>
+        <div class="pc-eta">${active && st.remaining_s ? `осталось <b>${fmtDur(st.remaining_s)}</b><br>готово в ${fmtEta(st.remaining_s)}`
+          : state === 'finished' ? 'печать завершена' : ''}</div></div>
       <div class="progress"><div style="width:${progress ?? 0}%"></div></div>
-      <div class="kv">
-        <span>Файл</span><span style="overflow-wrap:anywhere">${esc(st.filename || '—')}</span>
-        <span>Прогресс</span><span>${progress != null ? fmtNum(progress, 1) + '%' : '—'}${st.layer != null ? ` · слой ${st.layer}${st.total_layers ? ' / ' + st.total_layers : ''}` : ''}</span>
-        ${active ? `<span>Осталось</span><span>${fmtDur(st.remaining_s)}${st.remaining_s ? ` · будет готово в ${fmtEta(st.remaining_s)}` : ''}</span>` : ''}
-        ${st.elapsed_s ? `<span>Прошло</span><span>${fmtDur(st.elapsed_s)}</span>` : ''}
-        ${st.speed_level || st.speed_pct ? `<span>Скорость</span><span>${esc(st.speed_level || '')}${st.speed_pct ? ' ' + st.speed_pct + '%' : ''}</span>` : ''}
-      </div>` : ''}
-    ${temps ? `<div class="temps">${temps}</div>` : ''}
-    ${slots ? `<div class="slots">${slots}</div>` : ''}
+      ${file ? `<div class="pc-file" title="${esc(st.filename)}">${esc(file)}</div>` : ''}`
+      : state === 'offline' ? '' : `<div class="pc-idle muted">${state === 'idle' ? 'Свободен, можно печатать' : esc(STATE_RU[state] || state)}</div>`}
+    <div class="pc-chips">${tchip('nozzle', '🔥')}${tchip('bed', '▭')}${tchip('chamber', '◫')}
+      ${activeMat ? `<span class="pc-chip"><span class="swatch" style="background:${esc(activeMat.color || '#888')}"></span>${esc(activeMat.type || activeMat.name || '')}</span>` : ''}
+      ${queueCount ? `<span class="pc-chip">в очереди: ${queueCount}</span>` : ''}</div>
     ${st.error ? `<div class="msg err">⚠ ${esc(st.error)}</div>` : ''}
     ${st.message ? `<div class="msg">${esc(st.message)}</div>` : ''}
-    ${state === 'offline' && p.last_error ? `<div class="msg err small">${esc(p.last_error)}</div>` : ''}
-    <div class="actions">
-      ${state === 'printing' || state === 'preparing' ? `<button class="btn small" data-a="pause" ${caps.pause ? '' : 'disabled'}>⏸ Пауза</button>` : ''}
-      ${state === 'paused' ? `<button class="btn small primary" data-a="resume" ${caps.resume ? '' : 'disabled'}>▶ Продолжить</button>` : ''}
-      ${active ? `<button class="btn small danger" data-a="stop" ${caps.stop ? '' : 'disabled'}>⏹ Стоп</button>` : ''}
-      ${caps.light ? `<button class="btn small" data-a="light">💡 ${st.light ? 'Выкл. свет' : 'Вкл. свет'}</button>` : ''}
-      ${caps.camera ? `<button class="btn small" data-a="camera">📷 ${S.cameraOn.has(id) ? 'Скрыть камеру' : 'Камера'}</button>` : ''}
-      ${caps.files ? `<button class="btn small" data-a="files">📁 Файлы</button>` : ''}
-      ${caps.speed && active ? `<button class="btn small" data-a="speed">⚡ Скорость</button>` : ''}
-      ${caps.gcode ? `<button class="btn small" data-a="gcode">⌨ G-code</button>` : ''}
-      ${['finished', 'cancelled', 'idle'].includes(state) && queueCount ? `<button class="btn small ${p.ready_for_next ? '' : 'primary'}" data-a="ready">${p.ready_for_next ? '✓ Стол свободен' : 'Стол очищен → следующее'}</button>` : ''}
-      <span class="spacer"></span>
-      ${queueCount ? `<span class="muted small">в очереди: ${queueCount}</span>` : ''}
-      <button class="btn small" data-a="edit" title="Настройки принтера">⚙</button>
-    </div>`;
-  card.querySelectorAll('[data-a]').forEach((b) => { b.onclick = () => printerAction(id, b.dataset.a); });
+    ${state === 'offline' && p.last_error ? `<div class="msg err small">${esc(p.last_error)}</div>` : ''}`);
+
+  const kv = [];
+  if (st.filename) kv.push(['Файл', `<span style="overflow-wrap:anywhere">${esc(st.filename)}</span>`]);
+  if (st.layer != null) kv.push(['Слой', `${st.layer}${st.total_layers ? ' / ' + st.total_layers : ''}`]);
+  if (active && st.remaining_s) kv.push(['Осталось', `${fmtDur(st.remaining_s)} · будет готово в ${fmtEta(st.remaining_s)}`]);
+  if (st.elapsed_s) kv.push(['Прошло', fmtDur(st.elapsed_s)]);
+  if (st.speed_level || st.speed_pct) kv.push(['Скорость', `${esc(st.speed_level || '')}${st.speed_pct ? ' ' + st.speed_pct + '%' : ''}`]);
+  for (const [k, v] of Object.entries(t)) kv.push([esc(TEMP_RU[k] || k), `${fmtNum(v.current, 0)}°${v.target ? ` / ${fmtNum(v.target, 0)}°` : ''}`]);
+  for (const [k, v] of Object.entries(st.fans || {})) kv.push([`Вентилятор ${esc(k)}`, `${fmtNum(v, 0)}%`]);
+  if (mats.length) kv.push(['Материалы', `<span class="slots">${mats.map((m) => `<span class="slot ${m.active ? 'active' : ''}" title="${esc(m.name)}">
+      <span class="swatch" style="background:${esc(m.color || '#888')}"></span>${esc(m.type || m.name || m.id)}${m.remain_pct != null && m.remain_pct >= 0 ? ` ${fmtNum(m.remain_pct, 0)}%` : ''}</span>`).join('')}</span>`]);
+  kv.push(['Адрес', esc(cfg.host)]);
+  if (st.firmware) kv.push(['Прошивка', esc(st.firmware)]);
+  if (st.wifi_signal) kv.push(['Wi-Fi', esc(st.wifi_signal)]);
+  setHtml($('.pc-kv', card), `<div class="kv">${kv.map(([a, b]) => `<span>${a}</span><span>${b}</span>`).join('')}</div>`);
+
+  // главные действия на виду, остальное — в меню «Ещё»
+  const main = [];
+  if (state === 'printing' || state === 'preparing') main.push(`<button class="btn small" data-a="pause" ${caps.pause ? '' : 'disabled'}>⏸ Пауза</button>`);
+  if (state === 'paused') main.push(`<button class="btn small primary" data-a="resume" ${caps.resume ? '' : 'disabled'}>▶ Продолжить</button>`);
+  if (active) main.push(`<button class="btn small danger" data-a="stop" ${caps.stop ? '' : 'disabled'}>⏹ Стоп</button>`);
+  if (['finished', 'cancelled', 'idle'].includes(state) && queueCount) main.push(`<button class="btn small ${p.ready_for_next ? '' : 'primary'}" data-a="ready">${p.ready_for_next ? '✓ Стол свободен' : 'Стол очищен → следующее'}</button>`);
+  if (!active && caps.files && state !== 'offline') main.push('<button class="btn small" data-a="files">📁 Файлы</button>');
+  const more = [];
+  if (caps.camera) more.push(['camera', '📷', S.cameraOn.has(id) ? 'Скрыть камеру' : 'Камера']);
+  if (active && caps.files) more.push(['files', '📁', 'Файлы на принтере']);
+  if (caps.light) more.push(['light', '💡', st.light ? 'Выключить свет' : 'Включить свет']);
+  if (caps.speed && active) more.push(['speed', '⚡', 'Скорость печати']);
+  if (caps.gcode) more.push(['gcode', '⌨', 'Команда G-code']);
+  more.push(['edit', '⚙', 'Настройки принтера']);
+  const menuOpen = S.menuOpen === id;
+  card.classList.toggle('menu-open', menuOpen);         // карточка с открытым меню — поверх соседних
+  setHtml($('.pc-actions', card), `${main.join('')}<span class="spacer"></span>
+    <div class="dd ${menuOpen ? 'open' : ''}"><button class="btn small" data-a="menu" aria-expanded="${menuOpen}">Ещё <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg></button>
+      <div class="dd-menu">${more.map(([a, ic, label]) => `<button data-a="${a}"><span class="dd-ic">${ic}</span>${label}</button>`).join('')}</div></div>`);
+  $$('.pc-actions [data-a]', card).forEach((b) => { b.onclick = (e) => { e.stopPropagation(); printerAction(id, b.dataset.a); }; });
 }
+// меню «Ещё»: закрывается кликом мимо и клавишей Esc
+document.addEventListener('click', () => { if (S.menuOpen) { const id = S.menuOpen; S.menuOpen = null; updatePrinterCard(id); } });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && S.menuOpen) { const id = S.menuOpen; S.menuOpen = null; updatePrinterCard(id); } });
 
 async function printerAction(id, a) {
   const p = S.printers[id];
+  if (a === 'menu') { const prev = S.menuOpen; S.menuOpen = prev === id ? null : id; if (prev && prev !== id) updatePrinterCard(prev); updatePrinterCard(id); return; }
+  if (S.menuOpen === id) { S.menuOpen = null; updatePrinterCard(id); }
   if (a === 'pause') return guard(() => api(`/printers/${id}/action`, { method: 'POST', json: { action: 'pause' } }), 'Пауза отправлена');
   if (a === 'resume') return guard(() => api(`/printers/${id}/action`, { method: 'POST', json: { action: 'resume' } }), 'Продолжаем');
   if (a === 'stop') {

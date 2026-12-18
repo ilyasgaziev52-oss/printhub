@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
+  <defs>
+    <linearGradient id="f" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#55585f"/><stop offset="1" stop-color="#2b2d32"/></linearGradient>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#cfe2ff" stop-opacity=".55"/><stop offset=".55" stop-color="#9fbbe8" stop-opacity=".25"/><stop offset="1" stop-color="#e9d3ff" stop-opacity=".45"/></linearGradient>
+    <linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4f5f8"/><stop offset="1" stop-color="#c9ccd4"/></linearGradient>
+    <linearGradient id="p" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff7fc0"/><stop offset="1" stop-color="#6f9dff"/></linearGradient>
+  </defs>
+  <ellipse cx="60" cy="112" rx="48" ry="4" fill="#000" opacity=".14"/>
+  <rect x="12" y="10" width="96" height="98" rx="9" fill="url(#f)"/>
+  <rect x="12" y="10" width="96" height="10" rx="5" fill="#3a3d43"/>
+  <!-- внутри: портал, голова, стол, модель -->
+  <rect x="22" y="26" width="76" height="62" rx="3" fill="#1b1d21"/>
+  <rect x="24" y="38" width="72" height="4" rx="2" fill="#4a4d55"/>
+  <rect x="48" y="33" width="18" height="15" rx="3" fill="url(#b)"/>
+  <rect x="51" y="36" width="12" height="2.5" rx="1.2" fill="url(#p)"/>
+  <path d="M54 48h6l-3 5z" fill="#c9ccd4"/>
+  <path d="M51 78v-9l8-4 8 4v9z" fill="url(#p)" opacity=".9"/>
+  <rect x="28" y="78" width="64" height="4" rx="1.5" fill="#6b6f78"/>
+  <!-- стеклянная дверца -->
+  <rect x="20" y="24" width="80" height="66" rx="4" fill="url(#g)" stroke="#e7ecf5" stroke-opacity=".5"/>
+  <path d="M26 30l14 0-26 40z" fill="#fff" opacity=".12"/>
+  <!-- экран и низ -->
+  <rect x="20" y="94" width="18" height="9" rx="2" fill="#16181b"/>
+  <rect x="22" y="96" width="10" height="5" rx="1" fill="#6f9dff" opacity=".9"/>
+  <circle cx="98" cy="99" r="2" fill="#30d158"/>
+</svg>

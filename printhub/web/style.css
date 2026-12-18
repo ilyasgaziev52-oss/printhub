@@ -356,3 +356,57 @@ main.drag-over { outline: 2px dashed var(--accent); outline-offset: -8px; }
 .pf-actions .btn { padding: 4px 7px; }
 .pf-actions .pf-go { flex: 1; justify-content: center; }
 .pf-err { color: var(--warn); font-size: 11px; overflow-wrap: anywhere; line-height: 1.25; }
+
+/* ---------------------------------------------------------------- карточка принтера */
+.pc-grid { grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }
+.pc { display: flex; flex-direction: column; gap: 12px; position: relative; }
+.pc.menu-open { z-index: 30; }
+.pc-top { display: flex; gap: 16px; align-items: center; }
+.pc-art { width: 104px; height: 104px; flex-shrink: 0; border-radius: 22px; display: flex; align-items: center; justify-content: center;
+  background: radial-gradient(circle at 50% 35%, rgba(255, 255, 255, .85), rgba(255, 255, 255, .25) 70%);
+  border: 1px solid var(--glass-border); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .6); }
+:root[data-theme="dark"] .pc-art { background: radial-gradient(circle at 50% 35%, rgba(255, 255, 255, .16), rgba(255, 255, 255, .03) 70%); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .pc-art {
+  background: radial-gradient(circle at 50% 35%, rgba(255, 255, 255, .16), rgba(255, 255, 255, .03) 70%); } }
+.pc-art img { width: 92px; height: 92px; }
+.pc-art-offline img { filter: grayscale(1); opacity: .55; }
+.pc-art-printing { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent), 0 8px 24px color-mix(in srgb, var(--accent) 25%, transparent); }
+.pc-art-error { box-shadow: 0 0 0 2px color-mix(in srgb, var(--err) 50%, transparent); }
+.pc-head { min-width: 0; display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+.pc-name { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.15; overflow-wrap: anywhere; }
+.pc-sub { font-size: 13px; color: var(--muted); }
+.pc-prog { display: flex; align-items: flex-end; gap: 14px; }
+.pc-pct { font-size: 34px; font-weight: 700; letter-spacing: -0.03em; line-height: 1; font-variant-numeric: tabular-nums; }
+.pc-eta { font-size: 12px; color: var(--muted); line-height: 1.35; }
+.pc-eta b { color: var(--text); }
+.pc .progress { margin: 0; height: 10px; }
+.pc-file { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pc-idle { font-size: 13px; }
+.pc-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.pc-chips:empty { display: none; }
+.pc-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+  background: var(--panel-2); border: 1px solid var(--glass-border); font-variant-numeric: tabular-nums; }
+.pc-chip .muted { font-weight: 500; margin-left: 1px; }
+.pc-more { border-top: 1px solid var(--border); padding-top: 8px; }
+.pc-more summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; font-size: 13px;
+  font-weight: 600; color: var(--muted); user-select: none; }
+.pc-more summary::-webkit-details-marker { display: none; }
+.pc-more summary svg { transition: transform .2s var(--tap); }
+.pc-more[open] summary svg { transform: rotate(180deg); }
+.pc-more summary:hover { color: var(--text); }
+.pc-kv { margin-top: 10px; }
+.pc-kv .kv { gap: 6px 14px; }
+.pc-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.pc-actions .spacer { min-width: 4px; }
+/* выпадающее меню «Ещё» в стиле REVER: стеклянная панель с пунктами */
+.dd { position: relative; }
+.dd-menu { display: none; position: absolute; right: 0; top: calc(100% + 8px); z-index: 40; min-width: 220px; padding: 6px;
+  background: color-mix(in srgb, var(--surface) 96%, transparent); backdrop-filter: blur(30px) saturate(180%); -webkit-backdrop-filter: blur(30px) saturate(180%);
+  border: 1px solid var(--glass-border); border-radius: 16px; box-shadow: var(--shadow-lg); }
+.dd.open .dd-menu { display: flex; flex-direction: column; gap: 2px; animation: ddIn .16s var(--tap); }
+@keyframes ddIn { from { opacity: 0; transform: translateY(4px) scale(.98); } to { opacity: 1; transform: none; } }
+.dd-menu button { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border: 0; background: none; border-radius: 10px;
+  font: inherit; font-weight: 500; color: var(--text); cursor: pointer; text-align: left; white-space: nowrap; }
+.dd-menu button:hover { background: var(--hover); }
+.dd-ic { width: 20px; text-align: center; }
+.dd.open > .btn { background: var(--surface); }
