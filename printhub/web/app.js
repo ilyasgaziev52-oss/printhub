@@ -12,6 +12,7 @@ const TEMP_RU = { nozzle: 'Сопло', nozzle1: 'Сопло 2', bed: 'Стол'
 
 const S = {
   moreOpen: new Set(),    // карточки принтеров с раскрытым «Подробнее»
+  noteOpen: new Set(),    // карточки с раскрытой подсказкой («Только просмотр»)
   menuOpen: null,         // у какой карточки открыто меню «Ещё»
   tab: localStorageGet('tab') || 'printers',
   sub: 'list',            // вкладка «Модели»: list | prepare | calc | mold
@@ -337,6 +338,15 @@ function printerArt(cfg) {
   return 'bedslinger';
 }
 
+/** Подсказка принтера (например, «включите LAN Only…»): короткая метка рядом со статусом, полный текст
+ * по нажатию — чтобы длинная плашка не сдвигала данные и кнопки относительно соседних карточек. */
+function noteHtml(id, m) {
+  if (!m) return '';
+  if (m.length <= 34) return `<span class="pc-note-s">${esc(m)}</span>`;
+  const short = /LAN|разработчик|developer/i.test(m) ? 'Только просмотр' : 'Подсказка';
+  return `<details class="pc-note" ${S.noteOpen.has(id) ? 'open' : ''}><summary>⚠ ${short}</summary><div class="pc-note-pop">${esc(m)}</div></details>`;
+}
+
 /** Заменить разметку, только если она изменилась — DOM под курсором остаётся на месте. */
 function setHtml(el, html) { if (el && el.__html !== html) { el.innerHTML = html; el.__html = html; } }
 
@@ -361,8 +371,11 @@ function updatePrinterCard(id) {
     <div class="pc-head">
       <div class="pc-name">${esc(cfg.name)}</div>
       <div class="pc-sub">${esc(cfg.model || p.driver_title || cfg.kind)}${cfg.technology === 'resin' ? ' · фотополимер' : ''}</div>
-      <span class="badge ${state}">${STATE_RU[state] || state}</span>
+      <div class="pc-tags"><span class="badge ${state}">${STATE_RU[state] || state}</span>${noteHtml(id, st.message)}</div>
     </div>`);
+  const note = $('.pc-note', card);
+  card.classList.toggle('note-open', !!(note && note.open));
+  if (note) note.ontoggle = () => { if (note.open) S.noteOpen.add(id); else S.noteOpen.delete(id); card.classList.toggle('note-open', note.open); };
 
   const file = (st.filename || '').replace(/\.(gcode\.3mf|3mf|gcode|gco|g)$/i, '');
   setHtml($('.pc-live', card), `
@@ -377,7 +390,6 @@ function updatePrinterCard(id) {
       ${activeMat ? `<span class="pc-chip"><span class="swatch" style="background:${esc(activeMat.color || '#888')}"></span>${esc(activeMat.type || activeMat.name || '')}</span>` : ''}
       ${queueCount ? `<span class="pc-chip">в очереди: ${queueCount}</span>` : ''}</div>
     ${st.error ? `<div class="msg err">⚠ ${esc(st.error)}</div>` : ''}
-    ${st.message ? `<div class="msg">${esc(st.message)}</div>` : ''}
     ${state === 'offline' && p.last_error ? `<div class="msg err small">${esc(p.last_error)}</div>` : ''}`);
 
   const kv = [];

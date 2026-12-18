@@ -382,7 +382,21 @@ main.drag-over { outline: 2px dashed var(--accent); outline-offset: -8px; }
 /* ---------------------------------------------------------------- карточка принтера */
 .pc-grid { grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); }
 .pc { display: flex; flex-direction: column; gap: 12px; position: relative; }
-.pc.menu-open { z-index: 30; }
+.pc > * { min-width: 0; }
+.pc.menu-open, .pc.note-open { z-index: 30; }
+/* карточки в ряду одной высоты: «Подробнее» и кнопки прижаты к низу - у соседей на одной линии */
+.pc-grid { align-items: stretch; }
+.pc .pc-more { margin-top: auto; }
+.pc-tags { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.pc-note-s { font-size: 12px; color: var(--muted); }
+.pc-note { position: relative; }
+.pc-note summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px;
+  border-radius: 999px; font-size: 12px; font-weight: 600; background: color-mix(in srgb, var(--warn) 18%, transparent);
+  color: color-mix(in srgb, var(--warn) 78%, var(--text)); white-space: nowrap; }
+.pc-note summary::-webkit-details-marker { display: none; }
+.pc-note-pop { position: absolute; left: 0; top: calc(100% + 6px); width: min(300px, 70vw); z-index: 40; padding: 10px 12px;
+  border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--glass-border); box-shadow: var(--shadow-lg);
+  font-size: 12px; line-height: 1.45; color: var(--text); }
 .pc-top { display: flex; gap: 16px; align-items: center; }
 .pc-art { width: 104px; height: 104px; flex-shrink: 0; border-radius: 22px; display: flex; align-items: center; justify-content: center;
   background: radial-gradient(circle at 50% 35%, rgba(255, 255, 255, .85), rgba(255, 255, 255, .25) 70%);
@@ -417,7 +431,7 @@ main.drag-over { outline: 2px dashed var(--accent); outline-offset: -8px; }
 .pc-more[open] summary svg { transform: rotate(180deg); }
 .pc-more summary:hover { color: var(--text); }
 .pc-kv { margin-top: 10px; }
-.pc-kv .kv { gap: 6px 14px; }
+.pc-kv .kv { gap: 6px 14px; grid-template-columns: 104px minmax(0, 1fr); }   /* подписи одной ширины во всех карточках */
 .pc-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .pc-actions .spacer { min-width: 4px; }
 /* выпадающее меню «Ещё» в стиле REVER: стеклянная панель с пунктами */
