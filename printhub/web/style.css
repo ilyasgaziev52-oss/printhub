@@ -149,6 +149,28 @@ a { color: var(--accent); }
   .main { overflow: visible; }
 }
 
+/* ---------------------------------------------------------------- внутри REVER CRM
+   Вкладка «Программа REVER 3D» в CRM: без своего логотипа, бокового меню, фона и переключателя темы -
+   разделы строкой вкладок сверху, как в CRM. Признак ставит index.html (class="embedded"). */
+html.embedded body { background: transparent; }
+/* прозрачный фон во фрейме: браузер заливает его сплошным цветом, если color-scheme страницы и CRM разные -
+   поэтому на корне - как у CRM (index.html), а тёмные поля ввода и прокрутки - через body */
+html:root.embedded { background: transparent; }   /* color-scheme корня ставит index.html - такой же, как у CRM */
+html:root.embedded[data-theme="dark"] body { color-scheme: dark; }
+@media (prefers-color-scheme: dark) { html:root.embedded:not([data-theme="light"]) body { color-scheme: dark; } }
+html.embedded .orb, html.embedded .brand, html.embedded .nav-section-lbl, html.embedded .sidebar-footer { display: none; }
+html.embedded .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); gap: 12px; padding: 4px 6px 0; }
+html.embedded .sidebar { flex-direction: row; align-items: center; padding: 3px; gap: 0; border-radius: 999px;
+  justify-self: start; max-width: 100%; overflow-x: auto; scrollbar-width: none; box-shadow: none; }
+html.embedded .sidebar::-webkit-scrollbar { display: none; }
+html.embedded #nav { flex-direction: row; gap: 2px; }
+html.embedded #nav button { padding: 6px 14px; border-radius: 999px; white-space: nowrap; font-size: 13px; gap: 7px; }
+html.embedded #nav button svg { width: 16px; height: 16px; }
+html.embedded .main { padding: 0 4px 24px 0; }
+html.embedded h2 { font-size: 22px; }
+html.embedded #crm-panel { display: none; }
+@media (max-width: 860px) { html.embedded .app { padding: 2px; } html.embedded .sidebar { position: static; } }
+
 /* ---------------------------------------------------------------- заголовки и общие блоки */
 h2 { font-size: 26px; font-weight: 700; letter-spacing: -0.03em; margin: 4px 0 16px; line-height: 1.2; }
 h3 { font-size: 15px; font-weight: 700; margin: 0 0 10px; letter-spacing: -0.01em; }

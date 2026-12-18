@@ -10,8 +10,21 @@
   <link rel="apple-touch-icon" href="icon-256.png">
   <link rel="stylesheet" href="style.css">
   <script>
-    // тема до отрисовки страницы — без «вспышки» светлого фона
-    try { const t = localStorage.getItem('ph_theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t; } catch (e) {}
+    // Внутри REVER CRM (вкладка «Программа REVER 3D» или ?embed=1): без своей оболочки, тема как в CRM.
+    (function () {
+      var h = document.documentElement, q = location.search, inFrame = true;
+      try { inFrame = window.top !== window.self; } catch (e) {}
+      if (inFrame || /[?&]embed=1/.test(q)) h.classList.add('embedded');
+      var t = (q.match(/[?&]theme=(light|dark)/) || [])[1];
+      if (!t && h.classList.contains('embedded')) {
+        try { t = parent.document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light'; } catch (e) {}
+      }
+      if (!t && !h.classList.contains('embedded')) { try { t = localStorage.getItem('ph_theme'); } catch (e) {} }
+      if (t === 'light' || t === 'dark') h.dataset.theme = t;   // тема до отрисовки - без «вспышки»
+      if (h.classList.contains('embedded')) {   // фон фрейма прозрачный, только если color-scheme как у CRM
+        try { h.style.colorScheme = getComputedStyle(parent.document.documentElement).colorScheme || 'normal'; } catch (e) {}
+      }
+    })();
   </script>
   <script type="importmap">{"imports": {"three": "./vendor/three.module.min.js"}}</script>
 </head>

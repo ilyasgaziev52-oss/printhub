@@ -247,9 +247,13 @@ function renderSettingsPage() {
 // ------------------------------------------------------------------ масштаб интерфейса
 // На больших мониторах (ультраширокие, 4K при масштабе Windows 100%) всё выглядит мелко — увеличиваем сами.
 function zoomSetting() { return localStorageGet('zoom') || 'auto'; }
+// внутри REVER CRM (см. index.html): своей оболочки нет, тема и масштаб - как в CRM
+const EMBED = document.documentElement.classList.contains('embedded');
+
 function currentZoom() {
   const v = zoomSetting();
   if (v !== 'auto') return +v || 1;
+  if (EMBED) return 1;
   const w = window.innerWidth;
   return w >= 3200 ? 1.5 : w >= 2400 ? 1.25 : 1;
 }
@@ -269,7 +273,23 @@ function applyTheme(t) {
   else document.documentElement.removeAttribute('data-theme');
   $$('#theme-switch button').forEach((b) => b.classList.toggle('active', b.dataset.themeSet === (t || 'auto')));
 }
-applyTheme(localStorageGet('theme') || 'auto');
+if (EMBED) {
+  // тема CRM: сразу и при каждом переключении в CRM (вкладка открыта с того же адреса)
+  const forced = (location.search.match(/[?&]theme=(light|dark)/) || [])[1];
+  const fromCrm = () => { try { return parent.document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light'; } catch { return null; } };
+  applyTheme(forced || fromCrm() || 'auto');
+  if (!forced) {
+    try {
+      new MutationObserver(() => {
+        applyTheme(fromCrm() || 'auto');
+        try { document.documentElement.style.colorScheme = getComputedStyle(parent.document.documentElement).colorScheme || 'normal'; } catch { /* */ }
+      })
+        .observe(parent.document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    } catch { /* CRM на другом адресе (окно программы REVER CRM) - тема как в системе */ }
+  }
+} else {
+  applyTheme(localStorageGet('theme') || 'auto');
+}
 $('#theme-switch').addEventListener('click', (e) => {
   const b = e.target.closest('[data-theme-set]');
   if (!b) return;
@@ -1890,7 +1910,7 @@ async function renderSettings() {
     <div class="panel small muted">REVER 3D ${esc(S.info.version || '')} · данные: <code>${esc(S.info.data_dir || '')}</code></div>
   </div></div>
   <div class="row" style="margin-top:14px"><span class="spacer"></span><button class="btn primary" id="save">Сохранить</button></div>`;
-  renderCrmPanel();
+  if (!EMBED) renderCrmPanel();   // внутри CRM связь с ней настраивать незачем
   $('#save').onclick = async () => {
     const body = {};
     $$('#main [name]').forEach((el) => { body[el.name] = el.type === 'number' ? +el.value : el.type === 'checkbox' ? el.checked : el.value; });
