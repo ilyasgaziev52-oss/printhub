@@ -34,6 +34,7 @@ SLOW_S = 8.0
 ERROR_S = 30.0
 FULL_EVERY_S = 600.0  # каталог и производство - не реже раза в 10 минут
 PRINT_WAIT_S = 30 * 60
+THUMBS_BUDGET = 600_000   # байт base64 картинок в одном обмене
 
 
 class CrmError(Exception):
@@ -211,11 +212,14 @@ class CrmSync:
             if part in self._want or not last or last[0] != h or now - last[1] > FULL_EVERY_S:
                 body[part] = val
                 body.setdefault("_hashes", {})[part] = h
-        thumbs = {}
+        thumbs: dict[str, str] = {}
+        budget = THUMBS_BUDGET   # веб-сервер CRM может не принять большой запрос - картинки порциями
         for lid in self._need_thumbs[:6]:
             it = self.db.get_library_item(lid, with_thumb=True)
-            if it and it.get("thumbnail") and len(it["thumbnail"]) < 1_400_000:
-                thumbs[lid] = it["thumbnail"]
+            data = (it or {}).get("thumbnail") or ""
+            if data and (len(data) <= budget or not thumbs) and len(data) < 1_400_000:
+                thumbs[lid] = data
+                budget -= len(data)
         if thumbs:
             body["thumbs"] = thumbs
         if self._acks:
@@ -258,7 +262,9 @@ class CrmSync:
             sent = body.get("acks") or []
             # по самим записям, а не по id: пока шёл запрос, «выполняется» могло смениться итогом
             self._acks = [a for a in self._acks if not any(a is x for x in sent)]
-            self._need_thumbs = [str(x) for x in (d.get("need_thumbs") or [])][:8]
+            sent_thumbs = set(body.get("thumbs") or {})
+            left = [x for x in self._need_thumbs if x not in sent_thumbs]   # не влезли в этот обмен
+            self._need_thumbs = (left + [str(x) for x in (d.get("need_thumbs") or []) if str(x) not in left])[:12]
             if d.get("want_library"):
                 self._want.add("library")
             if d.get("want_production"):
