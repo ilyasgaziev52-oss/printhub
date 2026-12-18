@@ -192,9 +192,35 @@ def open_window(url: str) -> None:
     webbrowser.open(url)
 
 
+# ---------------------------------------------------------------- внутри REVER CRM
+# Программа REVER CRM для Windows (1.6.0+) сама ставит REVER 3D, запускает его без окна и значка
+# и показывает интерфейс у себя во вкладке. Перед стартом она пишет data/embedded.json.
+# Тогда у REVER 3D нет своего окна, значка в трее и своего автозапуска — даже после тихого
+# автообновления (installer.nsi запускает PrintHub.exe --no-browser) и запуска с ярлыка.
+EMBEDDED_FILE = "embedded.json"
+
+
+def embedded_mode(d: Optional[Path] = None) -> bool:
+    try:
+        return ((d or data_dir()) / EMBEDDED_FILE).is_file()
+    except OSError:
+        return False
+
+
+def apply_embedded(args: Any, d: Path) -> bool:
+    """В режиме «внутри REVER CRM» — как будто переданы --no-tray и --no-browser."""
+    if not embedded_mode(d):
+        return False
+    args.no_tray = True
+    args.no_browser = True
+    return True
+
+
 def set_autostart(on: bool) -> None:
     if sys.platform != "win32":
         return
+    if on and embedded_mode():
+        return   # запуском управляет REVER CRM
     import winreg
     exe = install_dir() / "PrintHub.exe"
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
@@ -316,6 +342,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     d.mkdir(parents=True, exist_ok=True)
     setup_logging(d)
     log = logging.getLogger("printhub.desktop")
+    if not args.shutdown and apply_embedded(args, d):
+        log.info("режим «внутри REVER CRM»: без окна, значка и своего автозапуска")
+        try:
+            set_autostart(False)   # установщик при первой установке мог прописать свой автозапуск
+        except OSError:
+            pass
 
     if args.shutdown:
         ok = shutdown_running(d)
