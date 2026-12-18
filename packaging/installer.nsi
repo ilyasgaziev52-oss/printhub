@@ -52,6 +52,7 @@ VIAddVersionKey /LANG=1049 "LegalCopyright" "REVER"
 !insertmacro MUI_LANGUAGE "Russian"
 
 Var IsUpdate
+Var Embedded   ; «1» - REVER 3D внутри программы REVER CRM: без своих ярлыков, автозапуска и строки в «Приложениях»
 
 Function StopRunning
   ; Аккуратно останавливаем запущенный PrintHub (файлы иначе заняты)
@@ -74,6 +75,15 @@ Section "REVER 3D" SecMain
   ${IfNot} ${Errors}
     StrCpy $IsUpdate "1"
   ${EndIf}
+  ; встроенный режим: ключ /EMBEDDED от REVER CRM или её отметка в папке данных (сохраняется при автообновлениях)
+  ClearErrors
+  ${GetOptions} $R0 "/EMBEDDED" $R1
+  ${IfNot} ${Errors}
+    StrCpy $Embedded "1"
+  ${EndIf}
+  ${If} ${FileExists} "$LOCALAPPDATA\PrintHub\data\embedded.json"
+    StrCpy $Embedded "1"
+  ${EndIf}
 
   Call StopRunning
 
@@ -93,6 +103,15 @@ Section "REVER 3D" SecMain
   ; ярлыки под новым названием; старые «PrintHub» убираем (ярлык на рабочем столе — переименовываем)
   RMDir /r "$SMPROGRAMS\PrintHub"
   RMDir /r "$SMPROGRAMS\SEBE 3D"
+  ${If} $Embedded == "1"
+    ; внутри REVER CRM: одна программа для пользователя - свои ярлыки и автозапуск убираем
+    RMDir /r "$SMPROGRAMS\REVER 3D"
+    Delete "$DESKTOP\PrintHub.lnk"
+    Delete "$DESKTOP\SEBE 3D.lnk"
+    Delete "$DESKTOP\REVER 3D.lnk"
+    DeleteRegValue HKCU "${RUN_KEY}" "PrintHub"
+    Goto shortcuts_done
+  ${EndIf}
   CreateDirectory "$SMPROGRAMS\REVER 3D"
   CreateShortcut "$SMPROGRAMS\REVER 3D\REVER 3D.lnk" "$INSTDIR\PrintHub.exe" "" "$INSTDIR\printhub.ico"
   CreateShortcut "$SMPROGRAMS\REVER 3D\Удалить REVER 3D.lnk" "$INSTDIR\Uninstall.exe"
@@ -110,6 +129,7 @@ Section "REVER 3D" SecMain
     ; автозапуск вместе с Windows (можно выключить в меню значка в трее)
     WriteRegStr HKCU "${RUN_KEY}" "PrintHub" '"$INSTDIR\PrintHub.exe" --no-browser'
   ${EndIf}
+  shortcuts_done:
 
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "REVER 3D"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
@@ -123,6 +143,12 @@ Section "REVER 3D" SecMain
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" "$0"
+  ; внутри REVER CRM строку «REVER 3D» в «Приложениях» не показываем: удаляется вместе с REVER CRM
+  ${If} $Embedded == "1"
+    WriteRegDWORD HKCU "${UNINST_KEY}" "SystemComponent" 1
+  ${Else}
+    DeleteRegValue HKCU "${UNINST_KEY}" "SystemComponent"
+  ${EndIf}
 
   ; попросить Windows перечитать значки (иначе ярлык может показывать старый из кэша)
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
