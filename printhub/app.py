@@ -1253,6 +1253,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         crm.kick()
         return {"id": cfg.id, "name": cfg.name}
 
+    crm.on_newer_version = lambda v: updater.kick(min_age=0)
     crm.discover = lambda subnet: discover_printers(True, subnet)
     crm.add_printer = crm_add_printer
 

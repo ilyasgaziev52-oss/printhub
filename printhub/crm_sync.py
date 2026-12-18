@@ -105,6 +105,9 @@ class CrmSync:
         # заполняет app.py: поиск в сети и добавление принтера (те же проверки, что в окне «Добавить»)
         self.discover: Optional[Callable[[str], Awaitable[dict[str, Any]]]] = None
         self.add_printer: Optional[Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]] = None
+        # CRM сообщает номер последнего выпуска - если он новее, сразу проверить обновление
+        self.on_newer_version: Optional[Callable[[str], None]] = None
+        self._newer_kick = 0.0
 
     # ------------------------------------------------------------------ настройки
     def config(self) -> tuple[str, str]:
@@ -272,11 +275,26 @@ class CrmSync:
                 self._want.add("library")
             if d.get("want_production"):
                 self._want.add("production")
+            self._check_latest(str(d.get("latest_version") or ""))
             for c in d.get("commands") or []:
                 self._accept(c)
             self.state = {"state": "ok", "message": "На связи с CRM", "last_ok": now}
             running = any(v is None for v in self._seen.values())
             return bool(d.get("fast")) or running or bool(self._acks) or bool(self._need_thumbs)
+
+    def _check_latest(self, latest: str) -> None:
+        """Вышла новая версия - не ждать часовой проверки (не чаще раза в 10 минут)."""
+        if not latest or not self.on_newer_version:
+            return
+        from .updater import parse_version
+        if parse_version(latest) <= parse_version(__version__) or time.monotonic() - self._newer_kick < 600:
+            return
+        self._newer_kick = time.monotonic()
+        log.info("CRM: вышла версия %s, проверяю обновление", latest)
+        try:
+            self.on_newer_version(latest)
+        except Exception:  # noqa: BLE001
+            log.exception("проверка обновления")
 
     def _fail(self, msg: str) -> None:
         if self.state.get("message") != msg:

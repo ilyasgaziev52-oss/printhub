@@ -248,3 +248,34 @@ async def test_crm_discover_and_add_printer(tmp_path, monkeypatch):
         crm_srv.should_exit = True
         await crm_task
         await pr.stop()
+
+
+async def test_crm_latest_version_kicks_update(tmp_path):
+    """CRM сообщила номер нового выпуска - программа сразу проверяет обновление, не чаще раза в 10 минут."""
+    from printhub import __version__
+    from printhub.db import Database
+    db = Database(tmp_path / "db.sqlite3")
+    db.update_settings({"crm_key": "r3d_good"})
+    latest = {"v": __version__}
+
+    def handler(request):
+        return httpx.Response(200, json={"ok": True, "commands": [], "latest_version": latest["v"]})
+
+    class Mgr:
+        def all_snapshots(self):
+            return []
+
+    s = crm_sync.CrmSync(db, Mgr(), lambda: {}, lambda a: {},
+                         client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    kicks = []
+    s.on_newer_version = kicks.append
+    await s.sync_once()
+    assert kicks == []                       # та же версия
+    latest["v"] = "99.0.0"
+    await s.sync_once()
+    await s.sync_once()
+    assert kicks == ["99.0.0"]               # один раз, а не на каждом обмене
+    latest["v"] = "0.1"
+    s._newer_kick = 0
+    await s.sync_once()
+    assert kicks == ["99.0.0"]               # старая версия - ничего
