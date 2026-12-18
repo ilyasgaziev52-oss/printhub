@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 APP_NAME = "PrintHub"        # внутреннее имя: папки данных и автозапуска не меняются
-TITLE = "SEBE 3D"           # то, что видит пользователь
+TITLE = "REVER 3D"           # то, что видит пользователь
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
@@ -176,7 +176,7 @@ def _browser_for_window() -> Optional[str]:
 
 
 def open_window(url: str) -> None:
-    """Открывает SEBE 3D отдельным окном программы — без вкладок и адресной строки.
+    """Открывает REVER 3D отдельным окном программы — без вкладок и адресной строки.
     Если Edge/Chrome не нашлись — обычным браузером."""
     exe = _browser_for_window()
     if exe:
@@ -297,7 +297,7 @@ async def _download_install(upd: Any) -> None:
 
 # ---------------------------------------------------------------- main
 def main(argv: Optional[list[str]] = None) -> int:
-    ap = argparse.ArgumentParser(prog="SEBE 3D")
+    ap = argparse.ArgumentParser(prog="REVER 3D")
     ap.add_argument("--shutdown", action="store_true", help="остановить запущенную программу")
     ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--no-tray", action="store_true")
@@ -383,7 +383,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                                             "version": __version__}), encoding="utf-8")
     url = f"http://127.0.0.1:{port}/"
     lan_url = f"http://{local_ipv4() or '127.0.0.1'}:{port}/"
-    log.info("SEBE 3D %s запущен: %s (в сети: %s)", __version__, url, lan_url)
+    log.info("REVER 3D %s запущен: %s (в сети: %s)", __version__, url, lan_url)
     if not args.no_browser:
         open_window(url)
 
@@ -404,7 +404,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 instance_file(d).unlink()
         except OSError:
             pass
-        log.info("SEBE 3D остановлен")
+        log.info("REVER 3D остановлен")
     return 0
 
 

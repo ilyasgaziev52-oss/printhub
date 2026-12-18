@@ -1,4 +1,4 @@
-// SEBE 3D — интерфейс (без сборки, чистый JS-модуль)
+// REVER 3D — интерфейс (без сборки, чистый JS-модуль)
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1832,7 +1832,7 @@ async function renderSettings() {
       <details style="margin-top:8px"><summary class="small muted">Источник обновлений</summary><div class="form" style="grid-template-columns:1fr;margin-top:8px">
         <label class="field">Репозиторий GitHub (владелец/имя)<input name="update_repo" value="${esc(s.update_repo || '')}" placeholder="из сборки"></label>
         <label class="field">или адрес JSON-манифеста<input name="update_url" value="${esc(s.update_url || '')}"></label></div></details></div>
-    <div class="panel small muted">SEBE 3D ${esc(S.info.version || '')} · данные: <code>${esc(S.info.data_dir || '')}</code></div>
+    <div class="panel small muted">REVER 3D ${esc(S.info.version || '')} · данные: <code>${esc(S.info.data_dir || '')}</code></div>
   </div></div>
   <div class="row" style="margin-top:14px"><span class="spacer"></span><button class="btn primary" id="save">Сохранить</button></div>`;
   $('#save').onclick = async () => {

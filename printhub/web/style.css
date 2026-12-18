@@ -102,9 +102,10 @@ a { color: var(--accent); }
 }
 .brand { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 4px 8px 16px;
   border-bottom: 1px solid var(--border); margin-bottom: 8px; }
-.brand-mark { display: flex; align-items: center; gap: 2px; font-weight: 700; font-size: 18px; letter-spacing: .02em; }
-.brand-mark img { width: 26px; height: 26px; margin-right: 6px; }
-.brand-mark img.logo3d { width: auto; height: 22px; margin: 0 0 0 6px; }
+.brand-mark { display: flex; align-items: center; gap: 10px; }
+.brand-word { width: 112px; height: auto; display: block; }
+.brand-3d { font-size: 25px; font-weight: 300; letter-spacing: .08em; line-height: 1; background: var(--logo-grad);
+  -webkit-background-clip: text; background-clip: text; color: transparent; }
 .brand-sub { font-size: 11px; color: var(--muted); letter-spacing: .02em; }
 .nav-section-lbl { font-size: 10px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--muted-2);
   padding: 12px 12px 4px; }
