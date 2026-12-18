@@ -11,6 +11,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import logging
 import re
 import zipfile
@@ -301,7 +302,8 @@ def preview_3mf_stream(read: Callable[[int], bytes], budget: int = 24 << 20) -> 
                                filaments=[{"type": f.type, "color": f.color, "g": f.used_g} for f in p.filaments],
                                objects=p.objects[:20])
     except (_Budget, EOFError):
-        pass
+        if not done():
+            res["incomplete"] = True                             # дочитать не дали - в кэш не класть
     if pngs:
         big = sorted(pngs, key=lambda n: ("_small" in n, n))[0]
         res["png"] = _thumb(pngs[big])
@@ -325,11 +327,17 @@ def preview_gcode_stream(read: Callable[[int], bytes]) -> dict[str, Any]:
     return res
 
 
-def make_preview_stream(name: str, read: Callable[[int], bytes]) -> dict[str, Any]:
-    """Как make_preview, но файл читается только с начала (сервер не умеет отдавать кусок с середины)."""
+STREAM_3MF_MAX = 400 << 20     # .gcode.3mf читаем подряд целиком, если он не больше этого
+
+
+def make_preview_stream(name: str, read: Callable[[int], bytes], size: Optional[int] = None) -> dict[str, Any]:
+    """Как make_preview, но файл читается только с начала (сервер не умеет отдавать кусок с середины).
+    В .gcode.3mf от Bambu Studio картинка и slice_info лежат в конце, после моделей и G-кода, -
+    поэтому такой файл при известном размере дочитываем до конца."""
     low = name.lower()
     if low.endswith(".3mf"):
-        return preview_3mf_stream(read)
+        budget = (size + (1 << 16)) if size and size <= STREAM_3MF_MAX else 24 << 20
+        return preview_3mf_stream(read, max(budget, 24 << 20))
     if low.endswith((".gcode", ".gco", ".g")):
         return preview_gcode_stream(read)
     return {}
@@ -347,6 +355,16 @@ def make_preview(name: str, size: int, fetch: Fetch) -> dict[str, Any]:
         res = {}
     res["fetched"] = reader.fetched
     return res
+
+
+def stem_plate(name: str) -> tuple[str, int]:
+    """«Основа» имени и номер стола: A_plate_2.gcode → (a, 2); A.gcode.gcode.3mf → (a, 0)."""
+    n = os.path.basename(name).lower()
+    n = re.sub(r"(\.gcode)*\.3mf$", "", n)
+    m = re.fullmatch(r"(.+?)_plate_(\d+)\.gcode", n)
+    if m:
+        return m.group(1), int(m.group(2))
+    return re.sub(r"(\.gcode)+$", "", n), 0
 
 
 class PreviewCache:
@@ -380,6 +398,24 @@ class PreviewCache:
         res.pop("fetched", None)
         (self.root / f"{key}.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
         return res
+
+    def _alias(self, printer_id: str, stem: str) -> Path:
+        return self.root / ("alias_" + hashlib.sha1(f"{printer_id}|{stem}".encode()).hexdigest()[:20] + ".json")
+
+    def remember_3mf(self, printer_id: str, name: str, key: str, plate: Optional[int]) -> None:
+        """Картинка .gcode.3mf пригодится его plate_N.gcode из /cache (там картинки нет)."""
+        stem, _ = stem_plate(name)
+        self._alias(printer_id, stem).write_text(json.dumps({"key": key, "plate": plate or 1}), encoding="utf-8")
+
+    def png_for_plate(self, printer_id: str, name: str) -> Optional[str]:
+        stem, plate = stem_plate(name)
+        if not plate:
+            return None
+        try:
+            d = json.loads(self._alias(printer_id, stem).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return d["key"] if d.get("plate") == plate and self.png_path(d.get("key", "")) else None
 
     def png_path(self, key: str) -> Optional[Path]:
         if not re.fullmatch(r"[0-9a-f]{20}", key):

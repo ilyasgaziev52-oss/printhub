@@ -829,13 +829,16 @@ class BambuDriver(PrinterDriver):
         if self._rest_ok is None and size > 4096:
             self._rest_ok = self._rest_probe(fe.path, size)
             self.log.info("FTP принтера %s файл с середины", "отдаёт" if self._rest_ok else "не отдаёт")
-        f = _FtpFile(self._ftp_connect, fe.path, size, time.monotonic() + self.PREVIEW_FILE_S)
+        limit = self.PREVIEW_FILE_S
+        if self._rest_ok is False and fe.name.lower().endswith(".3mf") and size:
+            limit += min(size / (2 << 20), 240.0)     # подряд до конца: ~2 МБ/с по FTPS, не дольше 4 минут сверху
+        f = _FtpFile(self._ftp_connect, fe.path, size, time.monotonic() + limit)
         try:
             if self._rest_ok is not False and size:
                 return make_preview(fe.name, size, f.fetch)
             read, finish = f.stream()
             try:
-                return make_preview_stream(fe.name, read)
+                return make_preview_stream(fe.name, read, size)
             finally:
                 finish()
         finally:

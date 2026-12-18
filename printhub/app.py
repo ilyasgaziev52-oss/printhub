@@ -361,6 +361,8 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
                 continue
             k = PreviewCache.key(pid, path, f.get("size"), f.get("modified"))
             hit = previews.get(k)
+            if hit is not None and not hit.get("thumb") and hit.get("time_s") is None:
+                hit = None          # пустая карточка (старые версии кэшировали недочитанные) - пересчитать
             if hit is not None:
                 out[path] = {**hit, "key": k}
             else:
@@ -368,7 +370,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
                                           size=f.get("size"), modified=f.get("modified"))))
         if todo:
             try:
-                res = await asyncio.wait_for(mgr.get(pid).file_previews([e for _, e in todo]), 180)
+                res = await asyncio.wait_for(mgr.get(pid).file_previews([e for _, e in todo]), 900)
             except NotSupported:
                 return {"supported": False, "previews": out}
             except asyncio.TimeoutError as e:
@@ -379,8 +381,21 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
                 r = res.get(e.path)
                 if r is None:
                     continue
-                out[e.path] = ({"error": r["error"], "key": k} if r.get("error")
-                               else {**await asyncio.to_thread(previews.put, k, r), "key": k})
+                if r.get("error"):
+                    out[e.path] = {"error": r["error"], "key": k}
+                elif r.get("incomplete") and not r.get("png") and r.get("time_s") is None:
+                    out[e.path] = {"error": "Файл не дочитался — попробуйте открыть список ещё раз", "key": k}
+                else:
+                    r.pop("incomplete", None)
+                    out[e.path] = {**await asyncio.to_thread(previews.put, k, r), "key": k}
+                    if out[e.path].get("thumb") and e.name.lower().endswith(".3mf"):
+                        previews.remember_3mf(pid, e.name, k, r.get("plate"))
+        # plate_N.gcode из /cache: картинки в нём нет - берём у его .gcode.3mf
+        for path, card in out.items():
+            if not card.get("error") and not card.get("thumb"):
+                alt = previews.png_for_plate(pid, path)
+                if alt:
+                    card.update(thumb=True, key=alt)
         return {"supported": True, "previews": out}
 
     @app.get("/api/previews/{key}.png")

@@ -189,3 +189,58 @@ def test_bambu_previews_back_off_when_printer_fails():
     res = asyncio.run(drv.file_previews(files))
     assert all("error" in r for r in res.values())
     assert "отложены" in res["/5.gcode.3mf"]["error"]               # после 3 неудач подряд не мучаем принтер
+
+
+def _bambu_order_3mf() -> bytes:
+    """Как у Bambu Studio: модели и G-код первыми (30 МБ), картинка и slice_info - в самом конце."""
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("3D/3dmodel.model", "<model/>")
+        z.writestr("Metadata/plate_1.gcode", b"; no header\n" + os.urandom(30 << 20))
+        z.writestr("Metadata/slice_info.config", SLICE_INFO)
+        z.writestr("Metadata/plate_1.png", _png())
+    return b.getvalue()
+
+
+def test_preview_3mf_stream_reads_to_the_end_when_png_is_last():
+    from printhub.previews import make_preview_stream
+    data = _bambu_order_3mf()
+
+    def reader():
+        pos = [0]
+
+        def read(n):
+            chunk = data[pos[0]:pos[0] + n]
+            pos[0] += len(chunk)
+            return chunk
+        return read
+    # размер известен: дочитываем до конца - картинка и время есть
+    res = make_preview_stream("A2L_OSNOVA.gcode.gcode.3mf", reader(), len(data))
+    assert res["time_s"] == 21180 and res.get("png") and not res.get("incomplete")
+    # размер неизвестен: старый предел 24 МБ - честно «не дочитано», чтобы такую карточку не кэшировать
+    res = make_preview_stream("A2L_OSNOVA.gcode.gcode.3mf", reader())
+    assert res.get("incomplete") and not res.get("png")
+
+
+def test_preview_cache_plate_gcode_takes_png_of_its_3mf(tmp_path):
+    from printhub.previews import stem_plate
+    assert stem_plate("/cache/A2L_OSNOVA_chernaya_44sht_012mm_plate_1.gcode") == ("a2l_osnova_chernaya_44sht_012mm", 1)
+    assert stem_plate("/A2L_OSNOVA_chernaya_44sht_012mm.gcode.gcode.3mf") == ("a2l_osnova_chernaya_44sht_012mm", 0)
+    c = PreviewCache(tmp_path)
+    k = c.key("p1", "/A2L_OSNOVA_chernaya_44sht_012mm.gcode.gcode.3mf", 100, 1)
+    c.put(k, {"time_s": 1, "png": _png()})
+    c.remember_3mf("p1", "A2L_OSNOVA_chernaya_44sht_012mm.gcode.gcode.3mf", k, 1)
+    assert c.png_for_plate("p1", "/cache/A2L_OSNOVA_chernaya_44sht_012mm_plate_1.gcode") == k
+    assert c.png_for_plate("p1", "/cache/A2L_OSNOVA_chernaya_44sht_012mm_plate_2.gcode") is None
+    assert c.png_for_plate("p2", "/cache/A2L_OSNOVA_chernaya_44sht_012mm_plate_1.gcode") is None
+
+
+def test_bambu_previews_big_3mf_without_rest():
+    """A2L: FTP не отдаёт файл с середины, а картинка в 3MF лежит после 30 МБ G-кода."""
+    data = _bambu_order_3mf()
+    for mode in ("502", "ignore", "ok"):
+        srv = _FakeFtpServer({"/A2L.gcode.gcode.3mf": data}, rest=mode)
+        drv = _bambu(srv)
+        res = asyncio.run(drv.file_previews([FileEntry(name="A2L.gcode.gcode.3mf", path="/A2L.gcode.gcode.3mf", size=len(data))]))
+        r = res["/A2L.gcode.gcode.3mf"]
+        assert r.get("png") and r["time_s"] == 21180, (mode, r.get("error"))
