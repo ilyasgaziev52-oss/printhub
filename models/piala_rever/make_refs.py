@@ -21,18 +21,25 @@ except ImportError:      # Python внутри Blender: доступен тол�
 OUT = Path(__file__).resolve().parent
 
 # ---------------------------------------------------------------- размеры пиалы, мм (r — радиус, z — высота)
-FOOT_R, FOOT_H = 24.0, 4.0                  # ножка Ø48 × 4
-BODY = [(24.0, 4.0), (37.0, 8.5), (48.3, 26.0), (49.0, 50.0)]   # внешний профиль, кубическая Безье
-RIM_R, RIM_T, H = 49.0, 4.0, 52.0           # кромка Ø98, толщина 4, полное скругление R2, верх z=52
-WALL = 5.0                                  # стенка, к кромке плавно 4
-FLOOR_Z, FLOOR_FLAT_R = 10.0, 20.0          # дно внутри на z=10, плоская зона Ø40
-LOGO_W, LOGO_TOP = 31.0, 49.0               # логотип 31 мм по дуге (с утолщением), верх на z=49
+# v2: ниже и шире, стенка 6, толстая круглая кромка, низкий широкий подстав. v1 (Ø98 × 52, стенка 5, ножка Ø48 × 4,
+# кромка 4) — в истории git, коммит 7410ca8.
+VERSION = "v2"
+FOOT_R, FOOT_H = 28.0, 3.0                  # подстав Ø56 × 3, низ плоский (лицо заливки)
+BODY = [(28.0, 3.0), (39.0, 4.2), (47.2, 12.8), (48.0, 41.0)]   # внешний профиль, кубическая Безье
+RIM_R, RIM_T, RIM_Z = 48.0, 6.0, 41.0       # кромка Ø96, толщина 6, полное скругление R3 (центр на z=41)
+H = RIM_Z + RIM_T / 2                       # верх кромки z=44
+WALL = 6.0                                  # стенка по нормали (у кромки = RIM_T)
+FLOOR_Z, FLOOR_FLAT_R = 8.0, 24.0           # дно внутри на z=8, плоская зона Ø48
+FILLET_Z = 15.0                             # от этой высоты стенка плавно (G1) переходит в дно
+LOGO_W, LOGO_TOP = 31.0, 38.8               # логотип 31 мм по дуге (с утолщением), верх на z=38,8
 LOGO_STROKE = 0.85                          # толщина линий логотипа на изделии (в файле 151,89 ед.)
 # рисунок в logo_rever.svg: x 30,7…10970,9; y 453,6…3580,7; линии утолщаются контуром на (STROKE − штрих)/2
 LOGO_K = (LOGO_W - LOGO_STROKE) / (10940.2 - 151.89)        # мм на единицу SVG
 LOGO_H = 3127.05 * LOGO_K + (LOGO_STROKE - 151.89 * LOGO_K)
-WAX_MAX = 34.0                              # максимальный уровень воска
-ORN_W, ORN_ZC = 26.0, 28.0                  # орнамент 26 мм по ширине, центр на z=28
+LOGO_DEPTH, CROSS_DEPTH = 0.5, 0.3          # гравировка логотипа и крестика
+ORN_RELIEF = 0.8                            # высота рельефа орнамента
+WAX_MAX = 27.5                              # максимальный уровень воска (ниже логотипа)
+ORN_W, ORN_ZC = 34.0, 24.0                  # орнамент 34 мм по ширине, центр на z=24
 
 
 # ---------------------------------------------------------------- 2D-примитивы
@@ -217,31 +224,33 @@ def outer_profile(n=PROFILE_N) -> np.ndarray:
 
 
 def wall_at(z):
-    """Толщина стенки: 5 мм до z=36, к кромке плавно (smoothstep, без излома) до 4 мм на z=50."""
-    t = np.clip((np.asarray(z, float) - 36.0) / (50.0 - 36.0), 0.0, 1.0)
+    """Толщина стенки по нормали: WALL, у кромки плавно (smoothstep, без излома) переходит в RIM_T."""
+    t = np.clip((np.asarray(z, float) - (RIM_Z - 14.0)) / 14.0, 0.0, 1.0)
     return WALL - (WALL - RIM_T) * t * t * (3 - 2 * t)
 
 
 def inner_profile() -> np.ndarray:
-    """Внутренняя поверхность сверху вниз: от кромки до плоского дна (включая скругление R≈6 и дно до оси)."""
+    """Внутренняя поверхность сверху вниз: от кромки до плоского дна (включая скругление и дно до оси)."""
     outer = outer_profile()
     d = np.gradient(outer, axis=0)
     d /= np.linalg.norm(d, axis=1)[:, None]
     nrm = np.stack([-d[:, 1], d[:, 0]], 1)                      # внутрь чаши
     inner = outer + nrm * wall_at(outer[:, 1])[:, None]
-    inner = inner[inner[:, 1] >= 14.0][::-1]                    # ниже z=14 — скругление в плоское дно
+    inner = inner[inner[:, 1] >= FILLET_Z][::-1]                # ниже — скругление в плоское дно
     p = inner[-1]
     tan = (inner[-1] - inner[-2]) / np.linalg.norm(inner[-1] - inner[-2])   # касательная стенки: без излома
-    fillet = bez(p, p + tan * 3.6, (FLOOR_FLAT_R + 3.0, FLOOR_Z), (FLOOR_FLAT_R, FLOOR_Z), 40)
+    span = p[0] - FLOOR_FLAT_R
+    fillet = bez(p, p + tan * (p[1] - FLOOR_Z) * 0.55, (FLOOR_FLAT_R + span * 0.45, FLOOR_Z), (FLOOR_FLAT_R, FLOOR_Z), 48)
     return np.vstack([inner, fillet[1:], [(0, FLOOR_Z)]])
 
 
 def section_polygon() -> np.ndarray:
-    """Замкнутое сечение стенки (r ≥ 0): низ ножки → ножка → скругление R1 → корпус → кромка R2 → внутри → дно."""
-    a = np.linspace(0, math.pi, 48)
-    rim = np.stack([RIM_R - 2 + 2 * np.cos(a), 50 + 2 * np.sin(a)], 1)
+    """Замкнутое сечение стенки (r ≥ 0): низ подстава → подстав → скругление R1 → корпус → кромка → внутри → дно."""
+    rr = RIM_T / 2
+    a = np.linspace(0, math.pi, 64)
+    rim = np.stack([RIM_R - rr + rr * np.cos(a), RIM_Z + rr * np.sin(a)], 1)
     outer = outer_profile()
-    # скругление R≈1 во внутреннем углу ножка/корпус: от вертикали ножки к касательной корпуса
+    # скругление R≈1 во внутреннем углу подстав/корпус: от вертикали подстава к касательной корпуса
     k = int(np.searchsorted(np.cumsum(np.linalg.norm(np.diff(outer, axis=0), axis=1)), 1.0)) + 1
     corner = bez((FOOT_R, FOOT_H - 1.0), (FOOT_R, FOOT_H - 0.45), outer[0] + (outer[k] - outer[0]) * 0.45, outer[k], 12)
     return np.vstack([[(0, 0), (FOOT_R, 0)], corner[:-1], outer[k:], rim[1:-1], inner_profile()])
@@ -259,6 +268,11 @@ def wax_volume(z_top=WAX_MAX) -> float:
 
 
 # ---------------------------------------------------------------- чертёж
+def dec(x) -> str:
+    """Число для подписи: 27.5 → «27,5»."""
+    return f"{x:g}".replace(".", ",")
+
+
 def profile_svg(path: Path):
     S = 5.0                                                     # px на мм
     cx1, base = 370, 380                                        # разрез: ось и стол
@@ -288,27 +302,30 @@ def profile_svg(path: Path):
     a('<text x="40" y="54" fill="#666">слева −Y: сторона к зрителю; справа +Y: логотип внутри. Орнамент снаружи с обеих сторон, друг напротив друга</text>')
     for p in (left, right):
         a(f'<polygon points="{p}" fill="url(#h)" stroke="#222" stroke-width="1.6"/>')
-    a(f'<line x1="{cx1}" y1="{Y(-4)}" x2="{cx1}" y2="{Y(58)}" stroke="#888" stroke-dasharray="10 4 2 4"/>')
+    a(f'<line x1="{cx1}" y1="{Y(-4)}" x2="{cx1}" y2="{Y(H + 6)}" stroke="#888" stroke-dasharray="10 4 2 4"/>')
     a(f'<line x1="{X(-62)}" y1="{base}" x2="{X(62)}" y2="{base}" stroke="#bbb"/>')
     # уровень воска
     rw = inner_r(WAX_MAX)
     a(f'<line x1="{X(-rw)}" y1="{Y(WAX_MAX)}" x2="{X(rw)}" y2="{Y(WAX_MAX)}" stroke="#d08a2c" stroke-width="1.4" stroke-dasharray="6 4"/>')
-    a(f'<text x="{X(-30)}" y="{Y(WAX_MAX) + 17}" fill="#b0701a">макс. уровень воска z={WAX_MAX:g} (≈{vol:.0f} см³)</text>')
+    a(f'<text x="{X(-30)}" y="{Y(WAX_MAX) + 17}" fill="#b0701a">макс. уровень воска z={dec(WAX_MAX)} (≈{vol:.0f} см³)</text>')
     # логотип на внутренней стенке +Y
     a(f'<line x1="{X(ri_bot) - 2}" y1="{Y(zl0)}" x2="{X(ri_top) - 2}" y2="{Y(LOGO_TOP)}" stroke="#c0392b" stroke-width="5" stroke-linecap="butt"/>')
-    a(f'<text x="{X(10)}" y="{Y(45.5)}" fill="#c0392b" text-anchor="start">логотип REVER {LOGO_W:g}×{LOGO_H:.1f}</text>')
-    a(f'<text x="{X(10)}" y="{Y(45.5) + 16}" fill="#c0392b">линия 0,85, гравировка 0,5,</text>')
-    a(f'<text x="{X(10)}" y="{Y(45.5) + 32}" fill="#c0392b">верх на z={LOGO_TOP:g}, низ z={zl0:.1f}</text>')
+    ty = Y(H) + 40
+    a(f'<text x="{X(4)}" y="{ty}" fill="#c0392b" text-anchor="start">логотип REVER {dec(LOGO_W)}×{dec(round(LOGO_H, 1))}</text>')
+    a(f'<text x="{X(4)}" y="{ty + 16}" fill="#c0392b">линия {dec(LOGO_STROKE)}, гравировка {dec(LOGO_DEPTH)},</text>')
+    a(f'<text x="{X(4)}" y="{ty + 32}" fill="#c0392b">верх на z={dec(LOGO_TOP)}, низ z={dec(round(zl0, 1))}</text>')
     # два орнамента снаружи: −Y и +Y
     for sg in (-1, 1):
         a(f'<line x1="{X(sg * ro(oz0)) + 3 * sg}" y1="{Y(oz0)}" x2="{X(sg * ro(oz1)) + 3 * sg}" y2="{Y(oz1)}" stroke="#1f6f8b" stroke-width="5"/>')
-    a(f'<text x="{X(-ro(ORN_ZC)) - 12}" y="{Y(ORN_ZC) - 4}" fill="#1f6f8b" text-anchor="end">орнамент ×2</text>')
-    a(f'<text x="{X(-ro(ORN_ZC)) - 12}" y="{Y(ORN_ZC) + 12}" fill="#1f6f8b" text-anchor="end">{ORN_W:g}×{oh:.1f}, на −Y и +Y,</text>')
-    a(f'<text x="{X(-ro(ORN_ZC)) - 12}" y="{Y(ORN_ZC) + 28}" fill="#1f6f8b" text-anchor="end">рельеф +0,6</text>')
-    a(f'<text x="{X(-ro(ORN_ZC)) - 12}" y="{Y(ORN_ZC) + 44}" fill="#1f6f8b" text-anchor="end">центр z={ORN_ZC:g}</text>')
+    lx, ly = 40, base + 34                                      # подпись орнамента — слева внизу, с выноской
+    a(f'<line x1="{lx + 70}" y1="{ly - 15}" x2="{X(-ro(ORN_ZC)) - 6}" y2="{Y(ORN_ZC)}" stroke="#1f6f8b" stroke-width="0.8"/>')
+    a(f'<text x="{lx}" y="{ly}" fill="#1f6f8b">орнамент ×2, на −Y и +Y</text>')
+    a(f'<text x="{lx}" y="{ly + 16}" fill="#1f6f8b">{dec(ORN_W)} × {dec(round(oh, 1))}, рельеф +{dec(ORN_RELIEF)}</text>')
+    a(f'<text x="{lx}" y="{ly + 32}" fill="#1f6f8b">центр z={dec(ORN_ZC)}</text>')
+
     # крестик на дне
     a(f'<line x1="{X(-14)}" y1="{Y(FLOOR_Z) - 1}" x2="{X(14)}" y2="{Y(FLOOR_Z) - 1}" stroke="#6c3483" stroke-width="3"/>')
-    a(f'<text x="{cx1}" y="{Y(FLOOR_Z) - 8}" fill="#6c3483" text-anchor="middle">крестик 28×28, гравировка 0,3</text>')
+    a(f'<text x="{cx1}" y="{Y(FLOOR_Z) - 8}" fill="#6c3483" text-anchor="middle">крестик 28×28, гравировка {dec(CROSS_DEPTH)}</text>')
     # размеры
     def dim_h(x1, x2, y, txt, dy=-6):
         a(f'<line x1="{x1}" y1="{y}" x2="{x2}" y2="{y}" stroke="#333" marker-start="url(#ar)" marker-end="url(#ar)"/>')
@@ -320,11 +337,11 @@ def profile_svg(path: Path):
 
     dim_h(X(-RIM_R), X(RIM_R), Y(H) - 18, f"Ø{2 * RIM_R:g} (габарит, ≤ 100)")
     dim_h(X(-(RIM_R - RIM_T)), X(RIM_R - RIM_T), Y(H) + 14, f"Ø{2 * (RIM_R - RIM_T):g} внутри", dy=14)
-    dim_h(X(-FOOT_R), X(FOOT_R), base + 22, f"ножка Ø{2 * FOOT_R:g} × {FOOT_H:g}", dy=16)
+    dim_h(X(-FOOT_R), X(FOOT_R), base + 22, f"подстав Ø{2 * FOOT_R:g} × {FOOT_H:g}", dy=16)
     dim_v(X(RIM_R) + 30, Y(H), Y(0), f"H {H:g}")
     dim_v(X(-FOOT_R) - 40, Y(FLOOR_Z), Y(0), f"дно {FLOOR_Z:g}", dx=-58)
-    a(f'<text x="{X(RIM_R) + 40}" y="{Y(H) + 4}" fill="#444">кромка 4, R2</text>')
-    a(f'<text x="{X(RIM_R) - 8}" y="{Y(18)}" fill="#444" text-anchor="end">стенка 5</text>')
+    a(f'<text x="{X(RIM_R) + 40}" y="{Y(H) + 4}" fill="#444">кромка {RIM_T:g}, R{RIM_T / 2:g}</text>')
+    a(f'<text x="{X(RIM_R) + 40}" y="{Y(H) + 22}" fill="#444">стенка {dec(WALL)}</text>')
     a(f'<text x="{cx1}" y="{Y(FLOOR_Z) + 22}" fill="#444" text-anchor="middle">плоское дно Ø{2 * FLOOR_FLAT_R:g}</text>')
     # вид сверху
     a(f'<text x="{cx2 - 210}" y="34" font-size="17" font-weight="bold">Вид сверху</text>')
@@ -350,8 +367,8 @@ def profile_svg(path: Path):
     a('<text x="{:.0f}" y="{:.0f}" fill="#1f6f8b" text-anchor="middle">орнамент снаружи на +Y (напротив)</text>'.format(*T(0, RIM_R + 6)))
     a('<text x="{:.0f}" y="{:.0f}" fill="#666" text-anchor="middle">↓ к зрителю (−Y)</text>'.format(*T(0, -RIM_R - 17)))
     a('<text x="{:.0f}" y="{:.0f}" fill="#666" text-anchor="start">+X</text>'.format(*T(RIM_R + 3, -1)))
-    a(f'<text x="40" y="505" fill="#666">Все размеры в мм. z — от стола (низ ножки z=0). Профиль: Безье '
-      f'{" → ".join(f"({r:g}; {z:g})" for r, z in BODY)}; затем кромка R2 до z=52.</text>')
+    a(f'<text x="40" y="505" fill="#666">Все размеры в мм. z — от стола (низ подстава z=0). Профиль: Безье '
+      f'{" → ".join(f"({r:g}; {z:g})" for r, z in BODY)}; затем кромка R{RIM_T / 2:g} до z={H:g}.</text>')
     a('</svg>')
     path.write_text("\n".join(e) + "\n", encoding="utf-8")
     return vol, ri_top, ri_bot

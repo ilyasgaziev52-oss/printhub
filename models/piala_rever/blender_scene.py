@@ -3,7 +3,7 @@
 Сначала соберите модель:   python3 models/piala_rever/build_piala.py
 Потом в Blender (4.2+):
     blender -b --factory-startup -P models/piala_rever/blender_scene.py -- [--res 2048] [--samples 160] [--only 01,04]
-Результат в dist/piala_rever/: piala_rever_v1.blend и render_01…07.png (07 — со свечой: воск до z=34 и фитиль).
+Результат в dist/piala_rever_v2/: piala_rever_v2.blend и render_01…07.png (07 — со свечой: воск до WAX_MAX и фитиль).
 """
 from __future__ import annotations
 
@@ -18,7 +18,10 @@ from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
 HERE = Path(__file__).resolve().parent
-OUT = HERE.parent.parent / "dist" / "piala_rever"
+sys.path.insert(0, str(HERE))
+import make_refs as R  # noqa: E402  (размеры, профиль, логотип/орнамент — для камер и свечи)
+
+OUT = HERE.parent.parent / "dist" / f"piala_rever_{R.VERSION}"
 
 GYPSUM = "#EDE9E2"      # тёплый белый гипс
 BACKDROP = "#D9CFC1"    # тёплый серо-бежевый камень/лён
@@ -115,7 +118,7 @@ def backdrop_material():
 def import_piala(path: Path, col):
     bpy.ops.wm.ply_import(filepath=str(path), forward_axis="Y", up_axis="Z")
     obj = bpy.context.selected_objects[0]
-    obj.name = obj.data.name = "Piala_REVER_v1"
+    obj.name = obj.data.name = f"Piala_REVER_{R.VERSION}"
     link(obj, col)
     bpy.context.view_layer.objects.active = obj
     bpy.ops.object.select_all(action="DESELECT")
@@ -205,8 +208,6 @@ def revolve(name, prof, col, seg=256):
 
 def make_candle(col):
     """Воск до z = WAX_MAX (с мениском у стенки) и хлопковый фитиль по центру."""
-    sys.path.insert(0, str(HERE))
-    import make_refs as R
     zs = [R.FLOOR_Z + 0.02 + (R.WAX_MAX - R.FLOOR_Z - 0.4) * k / 60 for k in range(61)]
     side = [(R.inner_r(z) - 0.03, z) for z in zs]
     rt = side[-1][0]
@@ -277,11 +278,12 @@ def add_camera(name, col, loc, target, lens=85.0, ortho=None):
     return obj
 
 
-def add_sun(name, col, az_deg, el_deg, strength=3.2, angle_deg=7.0):
-    """Солнце светит С направления (az, el) к центру сцены."""
+def add_sun(name, col, az_deg, el_deg, strength=3.2, angle_deg=12.0):
+    """Солнце светит С направления (az, el) к центру сцены. Угол 12° — мягкая тень, как от софтбокса."""
     sun = bpy.data.lights.new(name, "SUN")
     sun.energy = strength
     sun.angle = math.radians(angle_deg)
+    sun.color = lin("#FFF3E4")[:3]                            # тёплый дневной свет
     obj = bpy.data.objects.new(name, sun)
     col.objects.link(obj)
     obj.location = sph(az_deg, el_deg, 300)
@@ -290,29 +292,34 @@ def add_sun(name, col, az_deg, el_deg, strength=3.2, angle_deg=7.0):
 
 
 # ---------------------------------------------------------------- кадры (см. TZ.md, раздел 9)
+_LOGO_Z = R.LOGO_TOP - R.LOGO_H / 2                     # середина логотипа по высоте
+_LOGO_T = (0, R.inner_r(_LOGO_Z) - 0.3, _LOGO_Z)         # логотип на внутренней стенке +Y
+_ORN_R = float(R.np.interp(R.ORN_ZC, R.outer_profile()[:, 1], R.outer_profile()[:, 0]))
+_ORN_T = (0, -_ORN_R, R.ORN_ZC)                         # передний орнамент на −Y
+
 SHOTS = [
     # имя, камера (az, el, dist, target), lens/ortho, солнце (az, el, сила), поворот циклорамы, подпись
-    dict(name="01_front_34", cam=(-90, 28, 370, (0, 0, 22)), lens=85, sun=(-140, 48, 3.0), bd=0,
+    dict(name="01_front_34", cam=(-90, 27, 330, (0, 0, R.H * 0.45)), lens=85, sun=(-140, 48, 3.0), bd=0,
          note="3/4 спереди: орнамент снаружи и логотип внутри на одной оси"),
-    dict(name="02_top", cam=(-90, 62, 360, (0, 6, 22)), lens=85, sun=(-150, 64, 3.0), bd=0,
+    dict(name="02_top", cam=(-90, 62, 330, (0, 6, R.H * 0.45)), lens=85, sun=(-150, 64, 3.0), bd=0,
          note="сверху: логотип, крестик, кромка"),
-    dict(name="03_side_ortho", cam=(0, 3, 3000, (0, 0, 27)), ortho=132, sun=(-35, 38, 3.0), bd=90,
+    dict(name="03_side_ortho", cam=(0, 3, 3000, (0, 0, R.H * 0.5 + 4)), ortho=124, sun=(-35, 38, 3.0), bd=90,
          note="сбоку, ортогонально: силуэт и пропорции"),
-    dict(name="04_logo_macro", cam=None, loc=(0, -62, 98), target=(0, 44.2, 44.4), lens=90,
+    dict(name="04_logo_macro", cam=None, loc=(0, _LOGO_T[1] - 100, _LOGO_Z + 62), target=_LOGO_T, lens=75,
          sun=(-20, 35, 3.6), bd=0, note="макро: логотип, скользящий свет"),
-    dict(name="05_ornament_macro", cam=None, loc=(0, -138, 31), target=(0, -46, 28), lens=85,
+    dict(name="05_ornament_macro", cam=None, loc=(0, -_ORN_R - 92, R.ORN_ZC + 3), target=_ORN_T, lens=85,
          sun=(-32, 26, 3.6), bd=0, note="макро: орнамент, скользящий свет"),
-    dict(name="06_back", cam=(90, 24, 370, (0, 0, 22)), lens=85, sun=(40, 46, 3.0), bd=180,
+    dict(name="06_back", cam=(90, 24, 330, (0, 0, R.H * 0.45)), lens=85, sun=(40, 46, 3.0), bd=180,
          note="сзади: второй орнамент"),
-    dict(name="07_candle", cam=(-90, 30, 370, (0, 0, 24)), lens=85, sun=(-140, 48, 3.0), bd=0, candle=True,
-         note="со свечой: воск до z=34, логотип остаётся над воском"),
+    dict(name="07_candle", cam=(-90, 30, 330, (0, 0, R.H * 0.5)), lens=85, sun=(-140, 48, 3.0), bd=0, candle=True,
+         note=f"со свечой: воск до z={R.WAX_MAX:g}, логотип остаётся над воском"),
 ]
 
 
 def main():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ply", type=Path, default=OUT / "piala_rever_v1.ply")
+    ap.add_argument("--ply", type=Path, default=OUT / f"piala_rever_{R.VERSION}.ply")
     ap.add_argument("--out", type=Path, default=OUT)
     ap.add_argument("--res", type=int, default=2048)
     ap.add_argument("--samples", type=int, default=160)
@@ -368,8 +375,9 @@ def main():
             bpy.ops.render.render(write_still=True)
 
     activate(*shots[0])                                   # в .blend активен первый кадр
-    bpy.ops.wm.save_as_mainfile(filepath=str(a.out / "piala_rever_v1.blend"), compress=True)
-    print("saved", a.out / "piala_rever_v1.blend", "tris:", len(piala.data.polygons))
+    blend = a.out / f"piala_rever_{R.VERSION}.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=str(blend), compress=True)
+    print("saved", blend, "tris:", len(piala.data.polygons))
 
 
 if __name__ == "__main__":

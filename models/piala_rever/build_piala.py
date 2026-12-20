@@ -1,6 +1,6 @@
 """Гипсовая пиала-подсвечник REVER: цельная модель по TZ.md (мастер-модель под силиконовую форму).
 
-    python3 models/piala_rever/build_piala.py              # dist/piala_rever/piala_rever_v1.stl (+ .ply для Blender)
+    python3 models/piala_rever/build_piala.py              # dist/piala_rever_v2/piala_rever_v2.stl (+ .ply для Blender)
     python3 models/piala_rever/build_piala.py --seg 720    # гуще по окружности
 
 Тело — сечение из make_refs.section_polygon(), повёрнутое вокруг Z. Логотип и крестик вырезаются,
@@ -26,13 +26,13 @@ sys.path.insert(0, str(HERE))
 import make_refs as R  # noqa: E402
 
 ROOT = HERE.parent.parent
-OUT = ROOT / "dist" / "piala_rever"
+OUT = ROOT / "dist" / f"piala_rever_{R.VERSION}"
 
-LOGO_DEPTH = 0.50      # гравировка логотипа
-CROSS_DEPTH = 0.30     # гравировка крестика
-ORN_H = 0.60           # высота рельефа орнамента
-ORN_ROUND = 0.28       # скругление верхней кромки рельефа («подушка»)
-ORN_SINK = 0.30        # насколько основание рельефа уходит в стенку
+LOGO_DEPTH = R.LOGO_DEPTH      # гравировка логотипа
+CROSS_DEPTH = R.CROSS_DEPTH    # гравировка крестика
+ORN_H = R.ORN_RELIEF           # высота рельефа орнамента
+ORN_ROUND = 0.35               # скругление верхней кромки рельефа («подушка»)
+ORN_SINK = 0.30                # насколько основание рельефа уходит в стенку
 
 
 # ---------------------------------------------------------------- логотип из SVG
@@ -154,7 +154,7 @@ def build(seg: int = 512, refine: float = 0.5, ornament: str | None = None) -> t
     body = Manifold.revolve(CrossSection([sec], FillRule.NonZero), circular_segments=seg)
 
     ri = R.inner_profile()[:-1]
-    inner = Meridian(ri[ri[:, 1] >= 14.0], -1.0)
+    inner = Meridian(ri[ri[:, 1] >= R.FILLET_Z], -1.0)
     outer = Meridian(R.outer_profile(), +1.0)
 
     # логотип: гравировка в внутреннюю стенку на +Y, верх на z = LOGO_TOP
@@ -172,14 +172,14 @@ def build(seg: int = 512, refine: float = 0.5, ornament: str | None = None) -> t
     relief = pillow(orn, ORN_H, ORN_ROUND, ORN_SINK).refine_to_length(refine)
     s_c = outer.s_at_z(R.ORN_ZC)
     orn_front = wrap(relief, outer, s_c, 0.0, -1.0, +1.0)
-    orn_back = wrap(relief, outer, s_c, 0.0, +1.0, -1.0)    # = передний, повёрнутый на 180° вокруг Z
+    orn_back = orn_front.rotate((0.0, 0.0, 180.0))           # второй — тот же, повёрнутый на 180° вокруг Z (точно)
 
     # крестик: гравировка на плоском дне, лучи по X и Y
     cross = Manifold.extrude(R.center_cross(), CROSS_DEPTH + 1.0).translate((0, 0, R.FLOOR_Z - CROSS_DEPTH))
 
     piala = Manifold.batch_boolean([body, orn_front, orn_back], OpType.Add)
     piala = Manifold.batch_boolean([piala, logo_cut, cross], OpType.Subtract)
-    piala = piala.simplify(0.0015)      # убрать «щепки» от булевых операций (≤ 1,5 мкм, на форму не влияет)
+    piala = piala.simplify(0.003)       # убрать «щепки» от булевых операций (≤ 3 мкм, на форму не влияет)
     info = {"logo_h": lh, "logo_w": logo.bounds()[2] - logo.bounds()[0], "orn_scale": k, "orn_size": ((x1 - x0) * k, (y1 - y0) * k)}
     return piala, info
 
@@ -198,12 +198,12 @@ def main():
     piala, info = build(a.seg, ornament=a.ornament)
     tm = to_trimesh(piala)
     a.out.mkdir(parents=True, exist_ok=True)
-    stl = a.out / "piala_rever_v1.stl"
+    stl = a.out / f"piala_rever_{R.VERSION}.stl"
     tm.export(stl)
-    tm.export(a.out / "piala_rever_v1.ply")                     # с общими вершинами — для Blender
+    tm.export(a.out / f"piala_rever_{R.VERSION}.ply")                     # с общими вершинами — для Blender
     lo, hi = tm.bounds
     report = [
-        "Пиала REVER v1 — проверка модели",
+        f"Пиала REVER {R.VERSION} — проверка модели",
         f"Габарит X × Y × Z: {hi[0] - lo[0]:.2f} × {hi[1] - lo[1]:.2f} × {hi[2] - lo[2]:.2f} мм (низ z = {lo[2]:.2f})",
         f"Замкнутая (watertight): {tm.is_watertight}; ориентация согласована: {tm.is_winding_consistent}",
         f"Тел: {len(piala.decompose())}; род (genus): {piala.genus()}; ошибки manifold3d: {'нет' if str(piala.status()).endswith('NoError') else piala.status()}",
