@@ -26,8 +26,11 @@ BODY = [(24.0, 4.0), (37.0, 8.5), (48.3, 26.0), (49.0, 50.0)]   # внешний
 RIM_R, RIM_T, H = 49.0, 4.0, 52.0           # кромка Ø98, толщина 4, полное скругление R2, верх z=52
 WALL = 5.0                                  # стенка, к кромке плавно 4
 FLOOR_Z, FLOOR_FLAT_R = 10.0, 20.0          # дно внутри на z=10, плоская зона Ø40
-LOGO_W, LOGO_TOP = 40.0, 49.0               # логотип 40 мм по дуге, верх на z=49
-LOGO_H = LOGO_W * 3127.05 / 10634.0         # пропорции из Rever_Logo.svg
+LOGO_W, LOGO_TOP = 31.0, 49.0               # логотип 31 мм по дуге (с утолщением), верх на z=49
+LOGO_STROKE = 0.85                          # толщина линий логотипа на изделии (в файле 151,89 ед.)
+# рисунок в logo_rever.svg: x 30,7…10970,9; y 453,6…3580,7; линии утолщаются контуром на (STROKE − штрих)/2
+LOGO_K = (LOGO_W - LOGO_STROKE) / (10940.2 - 151.89)        # мм на единицу SVG
+LOGO_H = 3127.05 * LOGO_K + (LOGO_STROKE - 151.89 * LOGO_K)
 WAX_MAX = 34.0                              # максимальный уровень воска
 ORN_W, ORN_ZC = 26.0, 28.0                  # орнамент 26 мм по ширине, центр на z=28
 
@@ -84,6 +87,104 @@ def koshkar_muyiz(lw=1.15) -> CrossSection:
     return cs + poly([(0, 9.55), (0.8, 10.95), (0, 12.35), (-0.8, 10.95)])
 
 
+# ---------------------------------------------------------------- варианты орнамента (на выбор)
+def logspiral(c, r0, r1, a0, turns, n=200):
+    t = np.linspace(0, 1, n)
+    a = math.radians(a0) + 2 * math.pi * turns * t
+    r = r0 * (r1 / r0) ** t
+    return np.stack([c[0] + r * np.cos(a), c[1] + r * np.sin(a)], 1)
+
+def lead_spiral(p_start, t_start, c, r0, r1, a0, turns, k1=0.35, k2=0.35, nb=60):
+    """Подводка Безье из p_start (касательная t_start) в начало логарифмической спирали с совпадением касательной."""
+    sp = logspiral(c, r0, r1, a0, turns)
+    P, T = sp[0], sp[1] - sp[0]
+    T = T / np.linalg.norm(T)
+    L = np.linalg.norm(P - np.asarray(p_start))
+    t0 = np.asarray(t_start, float) / np.linalg.norm(t_start)
+    b = bez(p_start, np.asarray(p_start) + t0 * L * k1, P - T * L * k2, P, nb)
+    return np.vstack([b, sp[1:]])
+
+def smooth(y, k=9):
+    if len(y) < k: return y
+    ker = np.ones(k) / k
+    pad = np.concatenate([np.full(k // 2, y[0]), y, np.full(k // 2, y[-1])])
+    return np.convolve(pad, ker, 'valid')
+
+def taper(pts, prof, cap0=True, cap1=True):
+    """Штрих переменной толщины: prof — [(u, ширина)], u — доля длины 0..1."""
+    pts = np.asarray(pts, float)
+    d = np.gradient(pts, axis=0); d /= np.linalg.norm(d, axis=1)[:, None]
+    nrm = np.stack([-d[:, 1], d[:, 0]], 1)
+    s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))]); u = s / s[-1]
+    pu, pw = zip(*prof)
+    w = smooth(np.interp(u, pu, pw), 15)[:, None] / 2
+    cs = poly(np.vstack([pts + nrm * w, (pts - nrm * w)[::-1]]))
+    if cap0: cs = cs + disc(pts[0], w[0, 0], 32)
+    if cap1: cs = cs + disc(pts[-1], w[-1, 0], 32)
+    return cs
+
+def leaf(y0, y1, wmax, at=0.4, n=60):
+    """Заострённый лист/почка по оси x=0 от y0 до y1."""
+    t = np.linspace(0, 1, n)
+    w = wmax / 2 * np.sin(math.pi * t) ** 0.9 * (1 + 0.35 * np.cos(math.pi * (t - at)))
+    w = w / w.max() * wmax / 2
+    y = y0 + (y1 - y0) * t
+    return poly(np.vstack([np.stack([w, y], 1), np.stack([-w, y], 1)[::-1]]))
+
+def mirror(cs): return cs + cs.scale((-1, 1))
+
+def ornament_a() -> CrossSection:
+    """Классика с растяжкой штриха: стебель, рога-полумесяцы (толще в дуге, к спирали тоньше), малые завитки, почка."""
+    top = (0.0, 5.4)
+    horn = lead_spiral(top, (0.5, 1.0), (9.0, 8.6), 4.6, 1.05, 100, -1.16, k1=0.45, k2=0.42)
+    h = taper(horn, [(0, 1.05), (0.14, 1.45), (0.33, 1.9), (0.55, 1.5), (0.8, 0.95), (1, 0.6)], cap0=False)
+    foot = lead_spiral((0.0, 1.9), (0.8, -1.0), (3.0, 0.75), 1.25, 0.66, -110, 0.72, k1=0.4, k2=0.45)
+    f = taper(foot, [(0, 1.0), (0.4, 0.95), (1, 0.58)], cap0=False)
+    stem = taper(np.array([(0, 0.4), (0, 5.6)]), [(0, 1.15), (1, 1.15)], cap1=False)
+    cs = mirror(h + f) + stem + leaf(8.6, 12.6, 1.1, at=0.4) + leaf(-1.6, 0.6, 0.95, at=0.8)
+    return cs
+
+def ornament_b() -> CrossSection:
+    """Аппликация (как на текемете): лента постоянной ширины, концы рогов острые «крючком», ромб и стрелка."""
+    W = 1.2
+    top = (0.0, 5.2)
+    horn = lead_spiral(top, (0.45, 1.0), (8.6, 8.3), 4.3, 1.25, 98, -1.08, k1=0.5, k2=0.45)
+    h = taper(horn, [(0, W), (0.86, W), (1, 0.5)], cap0=False, cap1=False)
+    foot = lead_spiral((0.0, 1.8), (0.9, -1.0), (3.0, 0.8), 1.3, 0.7, -110, 0.74)
+    f = taper(foot, [(0, 1.0), (0.8, 1.0), (1, 0.5)], cap0=False, cap1=False)
+    stem = taper(np.array([(0, 0.2), (0, 5.4)]), [(0, W), (1, W)], cap0=False, cap1=False)
+    cs = mirror(h + f) + stem
+    cs = cs + poly([(0, 8.5), (1.15, 10.3), (0, 12.1), (-1.15, 10.3)]) - poly([(0, 9.45), (0.5, 10.3), (0, 11.15), (-0.5, 10.3)])
+    cs = cs + poly([(0, -1.4), (0.6, 0.25), (-0.6, 0.25)])
+    return cs
+
+def ornament_c() -> CrossSection:
+    """Қос мүйіз: две пары рогов из центрального ромба — верхние завиваются вниз, нижние вверх. Спокойно и уравновешенно."""
+    horn = lead_spiral((0.0, 1.45), (0.55, 1.0), (8.9, 3.15), 3.05, 0.8, 100, -1.12, k1=0.5, k2=0.45)
+    h = taper(horn, [(0, 1.15), (0.3, 1.55), (0.6, 1.15), (1, 0.6)], cap0=False)
+    q = h + h.scale((1, -1))
+    cs = mirror(q)
+    cs = cs + poly([(0, -1.9), (1.25, 0), (0, 1.9), (-1.25, 0)]) - poly([(0, -0.98), (0.64, 0), (0, 0.98), (-0.64, 0)])
+    cs = cs + mirror(poly([(3.0, 0), (4.3, 0.7), (5.6, 0), (4.3, -0.7)]))
+    return cs
+
+ORNAMENTS = {
+    "v1": ("Первый вариант: тонкий штрих, ромб", koshkar_muyiz),
+    "a": ("A — классика, штрих с растяжкой", ornament_a),
+    "b": ("B — аппликация, как на текемете", ornament_b),
+    "c": ("C — қос мүйіз, две пары рогов", ornament_c),
+}
+ORNAMENT = "v1"          # выбранный вариант
+
+
+def ornament(key: str = None) -> CrossSection:
+    """Выбранный орнамент, отцентрованный, шириной ORN_W мм."""
+    cs = ORNAMENTS[key or ORNAMENT][1]()
+    x0, y0, x1, y1 = cs.bounds()
+    k = ORN_W / (x1 - x0)
+    return cs.translate((-(x0 + x1) / 2, -(y0 + y1) / 2)).scale((k, k))
+
+
 def center_cross(arm=14.0, w=1.0) -> CrossSection:
     """Четыре луча-ланцета (острие на 14 мм от центра) и кольцо Ø2,6 (линия 0,5) в центре."""
     r_in, r_mw = 2.2, 4.0
@@ -108,8 +209,17 @@ def write_shape_svg(cs: CrossSection, path: Path, note: str, pad=1.0):
 
 
 # ---------------------------------------------------------------- профиль (сечение одной стенки, r ≥ 0)
-def outer_profile(n=120) -> np.ndarray:
+PROFILE_N = 400            # точек на внешней кривой: шаг ≈ 0,15 мм, огранка профиля не видна
+
+
+def outer_profile(n=PROFILE_N) -> np.ndarray:
     return bez(*BODY, n=n)
+
+
+def wall_at(z):
+    """Толщина стенки: 5 мм до z=36, к кромке плавно (smoothstep, без излома) до 4 мм на z=50."""
+    t = np.clip((np.asarray(z, float) - 36.0) / (50.0 - 36.0), 0.0, 1.0)
+    return WALL - (WALL - RIM_T) * t * t * (3 - 2 * t)
 
 
 def inner_profile() -> np.ndarray:
@@ -118,18 +228,23 @@ def inner_profile() -> np.ndarray:
     d = np.gradient(outer, axis=0)
     d /= np.linalg.norm(d, axis=1)[:, None]
     nrm = np.stack([-d[:, 1], d[:, 0]], 1)                      # внутрь чаши
-    wall = np.interp(outer[:, 1], [4, 36, 50], [WALL, WALL, RIM_T])
-    inner = outer + nrm * wall[:, None]
+    inner = outer + nrm * wall_at(outer[:, 1])[:, None]
     inner = inner[inner[:, 1] >= 14.0][::-1]                    # ниже z=14 — скругление в плоское дно
     p = inner[-1]
-    fillet = bez(p, (p[0] - 3.2, p[1] - 3.0), (FLOOR_FLAT_R + 3.0, FLOOR_Z), (FLOOR_FLAT_R, FLOOR_Z), 20)
+    tan = (inner[-1] - inner[-2]) / np.linalg.norm(inner[-1] - inner[-2])   # касательная стенки: без излома
+    fillet = bez(p, p + tan * 3.6, (FLOOR_FLAT_R + 3.0, FLOOR_Z), (FLOOR_FLAT_R, FLOOR_Z), 40)
     return np.vstack([inner, fillet[1:], [(0, FLOOR_Z)]])
 
 
 def section_polygon() -> np.ndarray:
-    a = np.linspace(0, math.pi, 24)
+    """Замкнутое сечение стенки (r ≥ 0): низ ножки → ножка → скругление R1 → корпус → кромка R2 → внутри → дно."""
+    a = np.linspace(0, math.pi, 48)
     rim = np.stack([RIM_R - 2 + 2 * np.cos(a), 50 + 2 * np.sin(a)], 1)
-    return np.vstack([[(0, 0), (FOOT_R, 0)], outer_profile(), rim[1:-1], inner_profile()])
+    outer = outer_profile()
+    # скругление R≈1 во внутреннем углу ножка/корпус: от вертикали ножки к касательной корпуса
+    k = int(np.searchsorted(np.cumsum(np.linalg.norm(np.diff(outer, axis=0), axis=1)), 1.0)) + 1
+    corner = bez((FOOT_R, FOOT_H - 1.0), (FOOT_R, FOOT_H - 0.45), outer[0] + (outer[k] - outer[0]) * 0.45, outer[k], 12)
+    return np.vstack([[(0, 0), (FOOT_R, 0)], corner[:-1], outer[k:], rim[1:-1], inner_profile()])
 
 
 def inner_r(z: float) -> float:
@@ -181,7 +296,7 @@ def profile_svg(path: Path):
     # логотип на внутренней стенке +Y
     a(f'<line x1="{X(ri_bot) - 2}" y1="{Y(zl0)}" x2="{X(ri_top) - 2}" y2="{Y(LOGO_TOP)}" stroke="#c0392b" stroke-width="5" stroke-linecap="butt"/>')
     a(f'<text x="{X(10)}" y="{Y(45.5)}" fill="#c0392b" text-anchor="start">логотип REVER {LOGO_W:g}×{LOGO_H:.1f}</text>')
-    a(f'<text x="{X(10)}" y="{Y(45.5) + 16}" fill="#c0392b">гравировка 0,45 мм,</text>')
+    a(f'<text x="{X(10)}" y="{Y(45.5) + 16}" fill="#c0392b">линия 0,85, гравировка 0,5,</text>')
     a(f'<text x="{X(10)}" y="{Y(45.5) + 32}" fill="#c0392b">верх на z={LOGO_TOP:g}, низ z={zl0:.1f}</text>')
     # два орнамента снаружи: −Y и +Y
     for sg in (-1, 1):
@@ -247,6 +362,6 @@ if __name__ == "__main__":
     w, h = write_shape_svg(center_cross(), OUT / "cross_center.svg", "Крестик разметки центра под фитиль")
     print(f"крестик {w:.2f} × {h:.2f} мм")
     vol, rt, rb = profile_svg(OUT / "profile.svg")
-    print(f"логотип {LOGO_W:g} × {LOGO_H:.2f} мм, штрих {LOGO_W * 151.89 / 10634:.2f} мм; "
+    print(f"логотип {LOGO_W:g} × {LOGO_H:.2f} мм, штрих {LOGO_STROKE:g} мм; "
           f"внутр. Ø на высоте логотипа {2 * rb:.1f}–{2 * rt:.1f} мм")
     print(f"воск до z={WAX_MAX:g}: {vol:.1f} см³ ≈ {vol * 0.9:.0f} г")
