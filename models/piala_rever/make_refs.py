@@ -2,7 +2,7 @@
 
     python3 models/piala_rever/make_refs.py        # пишет SVG рядом со скриптом
 
-ornament_koshkar_muyiz.svg — мотив «қошқар мүйіз» (бараний рог), зеркально-симметричный.
+ornament_koshkar_muyiz.svg — выбранный мотив «қошқар мүйіз» (бараний рог) в размер изделия, 1:1.
 cross_center.svg           — крестик разметки центра под фитиль (гравировка на дне).
 profile.svg                — разрез по оси Y и вид сверху с размерами.
 Размеры пиалы — в константах ниже; они же записаны в TZ.md.
@@ -174,7 +174,7 @@ ORNAMENTS = {
     "b": ("B — аппликация, как на текемете", ornament_b),
     "c": ("C — қос мүйіз, две пары рогов", ornament_c),
 }
-ORNAMENT = "v1"          # выбранный вариант
+ORNAMENT = "a"           # выбранный вариант (A — классика, штрих с растяжкой)
 
 
 def ornament(key: str = None) -> CrossSection:
@@ -272,7 +272,8 @@ def profile_svg(path: Path):
     zl0 = LOGO_TOP - LOGO_H
     ri_top, ri_bot = inner_r(LOGO_TOP), inner_r(zl0)
     ro = lambda z: float(np.interp(z, outer_profile(200)[:, 1], outer_profile(200)[:, 0]))
-    oz0, oz1 = ORN_ZC - 7.5, ORN_ZC + 7.5
+    oh = ornament().bounds()[3] - ornament().bounds()[1]
+    oz0, oz1 = ORN_ZC - oh / 2, ORN_ZC + oh / 2
     vol = wax_volume()
     e = []
     a = e.append
@@ -302,7 +303,7 @@ def profile_svg(path: Path):
     for sg in (-1, 1):
         a(f'<line x1="{X(sg * ro(oz0)) + 3 * sg}" y1="{Y(oz0)}" x2="{X(sg * ro(oz1)) + 3 * sg}" y2="{Y(oz1)}" stroke="#1f6f8b" stroke-width="5"/>')
     a(f'<text x="{X(-ro(ORN_ZC)) - 12}" y="{Y(ORN_ZC) - 4}" fill="#1f6f8b" text-anchor="end">орнамент ×2</text>')
-    a(f'<text x="{X(-ro(ORN_ZC)) - 12}" y="{Y(ORN_ZC) + 12}" fill="#1f6f8b" text-anchor="end">{ORN_W:g}×15, на −Y и +Y,</text>')
+    a(f'<text x="{X(-ro(ORN_ZC)) - 12}" y="{Y(ORN_ZC) + 12}" fill="#1f6f8b" text-anchor="end">{ORN_W:g}×{oh:.1f}, на −Y и +Y,</text>')
     a(f'<text x="{X(-ro(ORN_ZC)) - 12}" y="{Y(ORN_ZC) + 28}" fill="#1f6f8b" text-anchor="end">рельеф +0,6</text>')
     a(f'<text x="{X(-ro(ORN_ZC)) - 12}" y="{Y(ORN_ZC) + 44}" fill="#1f6f8b" text-anchor="end">центр z={ORN_ZC:g}</text>')
     # крестик на дне
@@ -357,8 +358,9 @@ def profile_svg(path: Path):
 
 
 if __name__ == "__main__":
-    w, h = write_shape_svg(koshkar_muyiz(), OUT / "ornament_koshkar_muyiz.svg", "Орнамент «қошқар мүйіз» для пиалы REVER")
-    print(f"орнамент {w:.2f} × {h:.2f} мм → масштаб ×{ORN_W / w:.3f} до {ORN_W:g} мм")
+    w, h = write_shape_svg(ornament(), OUT / "ornament_koshkar_muyiz.svg",
+                           f"Орнамент «қошқар мүйіз» для пиалы REVER, {ORNAMENTS[ORNAMENT][0]}, в размер изделия")
+    print(f"орнамент {ORNAMENTS[ORNAMENT][0]}: {w:.2f} × {h:.2f} мм (1:1)")
     w, h = write_shape_svg(center_cross(), OUT / "cross_center.svg", "Крестик разметки центра под фитиль")
     print(f"крестик {w:.2f} × {h:.2f} мм")
     vol, rt, rb = profile_svg(OUT / "profile.svg")
