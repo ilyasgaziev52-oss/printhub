@@ -8,6 +8,7 @@
 встроенный в Blender (4.4+, проверено на 4.5 и 5.2), дальше обычные объекты Blender.
 
     python models/kazakh_keychains.py [папка]                 # по умолчанию dist/keychains; сам запускает Blender
+    ... --one-plate                                           # все шесть на одной пластине, а не по одной
     blender -b -P models/kazakh_keychains.py -- папка         # только Blender: STL, .blend, картинка
     ... --draft                                               # грубо и быстро, --only=asyq,qoshqar — часть набора
 
@@ -664,7 +665,8 @@ def main() -> None:
     if any(f.startswith("--only") for f in flags):
         return
     assemblies, objs = [], []
-    for name, title in TITLES.items():
+    together = "--one-plate" in flags                                    # все на одной пластине; обычно — каждому своя
+    for i, (name, title) in enumerate(TITLES.items(), 1):
         b, g = (trimesh.load(out / "stl" / f"{name}_{s}.stl") for s in ("1_telo", "2_uzor"))
         line, top = check(name, b, g)
         print(line)
@@ -674,18 +676,18 @@ def main() -> None:
             m.apply_translation([-c[0], -c[1], 0])
         x, y = LAYOUT[name]
         assemblies.append((title, [("Тело — цвет 1", b), ("Узор — цвет 2", g)], (x, y)))
-        objs.append({"name": title, "plate": 1, "offset": (x - 128, y - 128), "height": top,
+        objs.append({"name": title, "plate": 1 if together else i, "offset": (x - 128, y - 128) if together else (0, 0), "height": top,
                      "parts": [{"name": "Тело — цвет 1", "filament": 1}, {"name": "Узор — цвет 2", "filament": 2}]})
     generic = out / "kazakh_keychains.3mf"
     write_3mf(generic, assemblies, "Казахские брелоки")
     if os.environ.get("BAMBU_CLI"):
         from bambu_project import build
-        spec = {"colors": [BLUE, GOLD], "plate_names": {"1": "Брелоки"}, "objects": objs}
-        rep = build(generic, out / "kazakh_keychains_A1.3mf", spec, os.environ["BAMBU_CLI"].split(),
+        spec = {"colors": [BLUE, GOLD], "plate_names": {"1": "Брелоки"} if together else {str(i): t for i, t in enumerate(TITLES.values(), 1)}, "objects": objs}
+        rep = build(generic, out / f"kazakh_keychains_A1{'' if together else '_po_odnomu'}.3mf", spec, os.environ["BAMBU_CLI"].split(),
                     "Bambu Lab A1 0.4 nozzle", "0.16mm Optimal @BBL A1", "Bambu PLA Basic @BBL A1")
         (out / "slice_report.json").write_text(json.dumps(rep, ensure_ascii=False, indent=1))
         for p in rep:
-            print(f"A1: {p['time_s'] // 3600} ч {p['time_s'] % 3600 // 60} мин, {p['weight_g']} г,", p["filaments"])
+            print(f"A1, пластина {p['plate']}: {p['time_s'] // 3600} ч {p['time_s'] % 3600 // 60} мин, {p['weight_g']} г,", p["filaments"])
 
 
 if __name__ == "__main__":
