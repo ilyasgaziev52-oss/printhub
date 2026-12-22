@@ -1,7 +1,7 @@
 """Брелок «Казахская юрта»: две детали из PLA двух цветов, собирается без клея.
 
-  * ядро (цветное) — пол с витым кантом, двустворчатая дверь, три объёмных панно (қошқар мүйіз слева
-    и справа, солнце с беркутом сзади), орнаменты крыши и шанырак; дуги шанырака — ушко для кольца;
+  * ядро (цветное) — пол с витым кантом, двустворчатая дверь, три объёмных панно (орнаменты слева и справа,
+    солнце с беркутом сзади), птицы на скатах крыши и шанырак; дуги шанырака — ушко для кольца;
   * войлок (светлый) — стены с решёткой-кереге, купол с верёвками, кошма над дверью.
 
 Войлок надевается на ядро сверху. Всё цветное на стенах выходит через прорези, открытые снизу,
@@ -9,11 +9,15 @@
 у пола; кольцо, продетое под дуги шанырака, не даёт войлоку сойти, а нагрузка идёт только через ядро.
 Обе детали печатаются стоя, без поддержек.
 
+Орнаменты взяты из каталога REVER (контуры — yurt_ornaments.json, ширина рисунка = 1): 0114 — левое панно,
+0095 — правое, 0181 — птица на крыше, 0096 — дверь, 0026 — дно.
+
     python3 models/yurt_keychain.py            # dist/yurt_*.stl + проверки
 """
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import sys
@@ -46,6 +50,7 @@ LIFT = 0.65             # насколько орнамент крыши выш�
 BEAD = 0.5              # выступ защёлки над ядром (натяг = BEAD - GAP)
 Z_BEAD = 3.7
 DOOR_W, DOOR_Z, DOOR_Y = 9.2, 11.4, 19.2
+ORNAMENTS = json.loads((Path(__file__).resolve().parent / "yurt_ornaments.json").read_text())
 CLIPS = (40, 135, 225, 320)                     # углы защёлок (в простенках), 0 — дверь
 
 
@@ -83,18 +88,18 @@ def bez(*p, n=16) -> np.ndarray:
     return p[0]
 
 
-def horn(x0, y0, cx, cy, r, turns, w0, w1, r_end=0.4, ball=0.0) -> CrossSection:
-    """Рог: из точки ствола вверх, через верх завитка наружу, вниз и внутрь (правая половина)."""
-    a = math.pi - np.linspace(0, 2 * math.pi * turns, 46)
-    rr = np.linspace(r, r * r_end, 46)
-    sp = np.stack([cx + rr * np.cos(a), cy + rr * np.sin(a)], 1)
-    lead = bez((x0, y0), (x0 + 0.15, cy - r * 0.5), (cx - r, cy - r * 0.9), (cx - r, cy))
-    s = stroke(np.concatenate([lead, sp[1:]]), w0, w1)
-    return s + disc(*sp[-1], ball) if ball else s
-
-
 def both(cs: CrossSection) -> CrossSection:
     return cs + cs.mirror((1, 0))
+
+
+def catalog(name: str, w: float, h: float, y0: float = 0.0, bold: float = 0.05, line: float = 0.42, gap: float = 0.4) -> CrossSection:
+    """Орнамент каталога w × h мм, низ на y0. bold — прибавка толщины по контуру; острые кончики тоньше line скругляются,
+    щели уже gap заливаются: сопло их не возьмёт."""
+    cs = CrossSection([np.array(p) for p in ORNAMENTS[name]], FillRule.EvenOdd)
+    b = cs.bounds()
+    rnd = JoinType.Round
+    cs = cs.scale((w - 2 * bold, (h - 2 * bold) / (b[3] - b[1]))).translate((0, y0 + bold)).offset(bold, rnd)
+    return cs.offset(-line / 2, rnd).offset(line / 2 + gap / 2, rnd).offset(-gap / 2, rnd)
 
 
 def rhomb(x, y, a, b) -> CrossSection:
@@ -195,14 +200,6 @@ def bell() -> CrossSection:
     return poly(h + [(-x, y) for x, y in h[::-1]][1:]).offset(-0.6, JoinType.Round).offset(0.6, JoinType.Round)
 
 
-def panel_horns() -> CrossSection:
-    """Қошқар мүйіз в два яруса: «дерево» из бараньих рогов."""
-    lo = horn(0.2, 2.6, 5.15, 5.25, 2.25, 1.02, 1.25, 0.95, 0.38, 0.75)
-    hi = horn(0.2, 6.6, 2.75, 9.15, 1.6, 0.86, 1.15, 0.9, 0.5, 0.62)
-    stem = stroke([(0, 2.4), (0, 11.0)], 1.3, 1.1)
-    return union2([both(lo), both(hi), stem, rhomb(0, 11.9, 1.05, 1.35), both(rhomb(1.75, 3.35, 0.8, 0.9))])
-
-
 def panel_eagle() -> CrossSection:
     """Солнце с лучами над парящим беркутом."""
     sun = disc(0, 9.7, 1.55)
@@ -223,11 +220,9 @@ def panel_eagle() -> CrossSection:
 
 
 def roof_ornament() -> CrossSection:
-    """Крупный қошқар мүйіз на скате. Завитки раскрыты к карнизу: войлок входит в них снизу и печатается с опорой."""
-    big = horn(0.1, 1.2, 4.25, 3.7, 2.65, 0.70, 1.7, 1.35, 0.80)
-    stem = stroke([(0, 0.9), (0, 5.8)], 1.9, 1.4)
-    foot = poly([(-1.7, 0.35), (1.7, 0.35), (0.5, 2.6), (-0.5, 2.6)])
-    return union2([both(big), stem, foot, rhomb(0, 7.0, 1.3, 1.6)])
+    """Птица головой к шаныраку. Просветы между крылом и хвостом раскрыты к карнизу: войлок входит в них снизу,
+    с опорой."""
+    return catalog("0181", 13.0, 8.9, 0.3, bold=0.2, line=0.6)
 
 
 # ================================================================ детали
@@ -254,10 +249,10 @@ def door() -> tuple[Manifold, CrossSection]:
     z0, z1 = Z_FLOOR + 0.6, DOOR_Z - 1.1
     zc = (z0 + z1) / 2
     leaf = poly([(cx - leaf_w / 2, z0), (cx + leaf_w / 2 - 0.35, z0), (cx + leaf_w / 2 - 0.35, z1 - 0.35), (cx - leaf_w / 2, z1 - 0.35)])
-    carve = rhomb(cx - 0.17, zc, 1.0, 2.1) - rhomb(cx - 0.17, zc, 0.42, 1.0)
-    tri = poly([(cx - 1.0, z0 + 0.5), (cx + 0.66, z0 + 0.5), (cx - 0.17, z0 + 1.5)]) + \
-        poly([(cx - 1.0, z1 - 0.85), (cx + 0.66, z1 - 0.85), (cx - 0.17, z1 - 1.85)])
-    body += slab(both(leaf), 12, DOOR_Y - 0.65) + slab(both(carve + tri), 12, DOOR_Y - 0.1)
+    # рисунок делится пополам между створками
+    lo = catalog("0096", 2 * leaf_w - 0.1, 3.55, 0.08, bold=0.03, line=0.4, gap=0.3)
+    carve = (lo + lo.mirror((0, 1))).translate((0, zc - 0.17)) - poly([(-0.17, 0), (0.17, 0), (0.17, 20), (-0.17, 20)])
+    body += slab(both(leaf), 12, DOOR_Y - 0.65) + slab(carve, 12, DOOR_Y - 0.1)
     slot = poly([(-w - 0.25, 0), (w + 0.25, 0), (w + 0.25, DOOR_Z + 0.4), (-w - 0.25, DOOR_Z + 0.4)])
     return body, slot
 
@@ -285,7 +280,7 @@ def shanyrak() -> Manifold:
 
 
 def build() -> tuple[Manifold, Manifold]:
-    panels = [(90, panel_horns()), (180, panel_eagle()), (270, panel_horns())]
+    panels = [(270, catalog("0114", 15.8, 11.2, 2.3, bold=0.0)), (180, panel_eagle()), (90, catalog("0095", 14.2, 9.9, 2.3))]
     slot = bell()
     door_body, door_slot = door()
     roof_o = [on_roof(roof_ornament(), a) for a in (0, 90, 180, 270)]
@@ -316,10 +311,8 @@ def build() -> tuple[Manifold, Manifold]:
         (roof_bg.extrude(30).translate((0, 0, 8)) ^ dome_solid(-0.5))
     core += prisms ^ ring_solid([(0, 0), (R_CORE, 0), (R_CORE, 40), (0, 40)])
     core += shanyrak() + snap(BEAD, 7.0, 0.0)
-    # тамга-шанырак на дне
-    ring = disc(0, 0, 11, 90) - disc(0, 0, 9.6, 90)
-    bars = union2([poly([(-10.3, y - 0.55), (10.3, y - 0.55), (10.3, y + 0.55), (-10.3, y + 0.55)]) for y in (-2.6, 0, 2.6)])
-    mark = ring + (bars + bars.rotate(90) ^ disc(0, 0, 10.3, 90))
+    # орнамент на дне
+    mark = catalog("0026", 22.0, 22.0, -11.0, line=0.6, gap=0.8)
     core -= mark.extrude(1.6).translate((0, 0, -1.0))
 
     # ---------------------------------------------------- войлок
