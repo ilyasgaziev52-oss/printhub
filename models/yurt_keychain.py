@@ -1,14 +1,13 @@
 """Брелок «Казахская юрта»: две детали из PLA двух цветов, собирается без клея.
 
   * ядро (цветное) — пол с витым кантом, двустворчатая дверь, три объёмных панно (орнаменты слева и справа,
-    солнце с беркутом сзади), покрывало-түндік с птицами на четырёх углах и шанырак — он же ушко для кольца;
-  * войлок (светлый) — стены с решёткой-кереге, скаты крыши с верёвками, кайма вокруг проёмов.
+    солнце с беркутом сзади), птицы на скатах крыши и шанырак; дуги шанырака — ушко для кольца;
+  * войлок (светлый) — стены с решёткой-кереге, купол с верёвками, кошма над дверью.
 
-Войлок надевается на ядро сверху. Всё цветное на стенах выходит через прорези, открытые снизу, а түндік —
-вертикальная призма, поэтому рельеф не мешает сборке. Держат четыре защёлки у пола; кольцо, продетое
-под шанырак, не даёт войлоку сойти, а нагрузка идёт только через ядро.
-Обе детали печатаются стоя, без поддержек: все нависания не положе 45°, мостов нет. Рельеф поэтому сделан косыми
-брусками (relief), проёмы — стрельчатые, верёвки — каплевидные в сечении, канавки на дне — с двускатным сводом.
+Войлок надевается на ядро сверху. Всё цветное на стенах выходит через прорези, открытые снизу,
+а орнаменты крыши — вертикальные призмы, поэтому рельеф не мешает сборке. Держат четыре защёлки
+у пола; кольцо, продетое под дуги шанырака, не даёт войлоку сойти, а нагрузка идёт только через ядро.
+Обе детали печатаются стоя, без поддержек.
 
 Орнаменты взяты из каталога REVER (контуры — yurt_ornaments.json, ширина рисунка = 1): 0114 — левое панно,
 0095 — правое, 0181 — птица на крыше, 0096 — дверь, 0026 — дно.
@@ -44,17 +43,13 @@ Z_FLOOR = 2.0           # толщина пола
 R_FLOOR = 19.3
 Z_EAVE = 15.0           # карниз
 Z_COLLAR = 25.2         # верх войлока у шанырака
-R_NECK = 7.9            # шейка шанырака
-Z_RIM = 26.5            # верх обода
-Z_TOP = 35.0            # верх дуг
-BAR_W, BAR_P, BAR_T = 1.25, 2.3, 2.2    # прутья шанырака: ширина, шаг, толщина в вершине
-SADDLE = 1.7            # глубина сёдел обода под заводное кольцо
-SINK = 0.35             # поле түндіка чуть ниже войлока
-LIFT = 0.65             # птицы выше войлока
-R_COLLAR = 9.8          # верх войлока открыт до этого радиуса, внутри — ядро с верёвкой у шанырака
+R_NECK = 7.6            # шейка шанырака
+Z_RIM = 26.2            # верх обода
+Z_TOP = 32.6            # верх дуг
+LIFT = 0.65             # насколько орнамент крыши выше войлока
 BEAD = 0.5              # выступ защёлки над ядром (натяг = BEAD - GAP)
 Z_BEAD = 3.7
-DOOR_W, DOOR_Z, DOOR_Y = 9.2, 13.7, 19.2
+DOOR_W, DOOR_Z, DOOR_Y = 9.2, 11.4, 19.2
 ORNAMENTS = json.loads((Path(__file__).resolve().parent / "yurt_ornaments.json").read_text())
 CLIPS = (40, 135, 225, 320)                     # углы защёлок (в простенках), 0 — дверь
 
@@ -127,28 +122,26 @@ def warp_cyl(m: Manifold, r: float, ang: float) -> Manifold:
     return m.refine_to_length(1.0).warp_batch(f)
 
 
-def relief(cs: CrossSection, r0: float, r1: float) -> Manifold:
-    """Рельеф глубиной r0…r1: чем глубже, тем ниже сдвинут контур, поэтому нижние грани идут под 45° и опоры не нужны.
-    Снаружи (на r1) рисунок ровно такой, как задан."""
-    k = 1.08                                                # чуть круче 45°
-    m = cs.extrude(r1 - r0)
-    return m.transform(np.array([[1, 0, 0, 0], [0, 1, k, -k * (r1 - r0)], [0, 0, 1, r0]], float))
-
-
-def on_wall(cs: CrossSection, r0: float, r1: float, ang: float) -> Manifold:
-    return warp_cyl(cs.extrude(r1 - r0).translate((0, 0, r0)), R_OUT, ang)
+def on_wall(cs: CrossSection, r0: float, r1: float, ang: float, draft: float = 0.0, steps: int = 4) -> Manifold:
+    """Рельеф на стене от радиуса r0 до r1; draft — на сколько контур сужается к верху (фаска без нависаний)."""
+    if draft <= 0:
+        return warp_cyl(cs.extrude(r1 - r0).translate((0, 0, r0)), R_OUT, ang)
+    out = []
+    h0 = (r1 - r0) * 0.45
+    for i in range(steps):
+        c = cs.offset(-draft * i / (steps - 1), JoinType.Round)
+        if not c.is_empty():
+            out.append(warp_cyl(c.extrude(h0 + (r1 - r0 - h0) * (i + 1) / steps).translate((0, 0, r0)), R_OUT, ang))
+    return Manifold.batch_boolean(out, OpType.Add)
 
 
 def rope(r: float, z: float, t: float, n: int) -> Manifold:
     """Витая верёвка-кольцо: радиус кольца r, толщина t, n витков."""
-    nu, nv = n * 8, 16
+    nu, nv = n * 8, 14
     u = np.arange(nu) * 2 * math.pi / nu
     v = np.arange(nv) * 2 * math.pi / nv
     U, V = np.meshgrid(u, v, indexing="ij")
-    low = np.abs((V - 1.5 * math.pi + math.pi) % (2 * math.pi) - math.pi)          # угол от нижней точки
-    drop = np.where(low < math.pi / 4, 1 / np.cos(math.pi / 4 - np.minimum(low, math.pi / 4)), 1)      # капля: книзу острая, 45°
-    twist = np.clip((low - 0.9) / 0.7, 0, 1)                                       # витки только на видимой части
-    rr = t * drop * (1 + 0.16 * twist * np.cos(n * U + 2 * V))
+    rr = t * (1 + 0.16 * np.cos(n * U + 2 * V))
     p = np.stack([(r + rr * np.cos(V)) * np.cos(U), (r + rr * np.cos(V)) * np.sin(U), z + rr * np.sin(V)], -1).reshape(-1, 3)
     i, j = np.meshgrid(np.arange(nu), np.arange(nv), indexing="ij")
     k = lambda a, b: ((a % nu) * nv + b % nv).ravel()  # noqa: E731
@@ -201,29 +194,10 @@ def on_roof(cs: CrossSection, ang: float) -> CrossSection:
 
 
 # ================================================================ рисунки
-def gable(w: float, top: float) -> CrossSection:
-    """Стрельчатый проём полушириной w: плечо скругляется, вершина вытянута, но скат нигде не положе 46° —
-    свод печатается без моста. Книзу проём только шире: ядро входит снизу."""
-    x = np.linspace(0, w, 40)
-    a, b = 0.16 * w, 0.09 * w                                # вытянутая вершина и скруглённое плечо
-    ang = 46 + 20 * np.clip(1 - x / a, 0, 1) + 34 * np.clip((x - w + b) / b, 0, 1) ** 1.5
-    t = np.tan(np.radians(ang))
-    z = top - np.concatenate([[0], np.cumsum((t[1:] + t[:-1]) / 2 * np.diff(x))])
-    h = list(zip(x, z))
-    return poly([(-w, 0), (w, 0)] + h[::-1] + [(-p, q) for p, q in h[1:]])
-
-
 def bell() -> CrossSection:
-    return gable(8.9, 14.1)
-
-
-def fit(cs: CrossSection, room: CrossSection, y0: float, edge: float = 0.45) -> CrossSection:
-    """Наибольший размер рисунка, при котором до края проёма остаётся edge мм; низ рисунка на высоте y0."""
-    room = room.offset(-edge, JoinType.Miter) ^ poly([(-30, 1), (30, 1), (30, 30), (-30, 30)])
-    k = 1.3
-    while (cs.translate((0, -y0)).scale((k, k)).translate((0, y0)) - room).area() > 0.01:
-        k -= 0.01
-    return cs.translate((0, -y0)).scale((k, k)).translate((0, y0))
+    """Контур прорези под панно: книзу только шире — ядро входит снизу."""
+    h = [(8.9, 0), (8.9, 5.9), (8.3, 7.4), (6.1, 9.2), (5.4, 10.6), (0, 14.0)]
+    return poly(h + [(-x, y) for x, y in h[::-1]][1:]).offset(-0.6, JoinType.Round).offset(0.6, JoinType.Round)
 
 
 def panel_eagle() -> CrossSection:
@@ -242,22 +216,13 @@ def panel_eagle() -> CrossSection:
     body = CrossSection.batch_hull([disc(0, 5.2, 0.95), disc(0, 3.9, 0.7)])
     head = CrossSection.batch_hull([disc(0.25, 6.15, 0.7), poly([(0.6, 6.4), (1.55, 5.95), (0.7, 5.7)])])
     w = poly(wing)
-    bird = union2([w, w.mirror((1, 0)), tail, body, head]).translate((0, -2.25)).scale((0.84, 0.84)).translate((0, 2.25))
-    return bird + union2([sun, *rays]).translate((0, -9.7)).scale((0.76, 0.76)).translate((0, 9.0))
+    return union2([sun, *rays, w, w.mirror((1, 0)), tail, body, head])
 
 
-def tunduk() -> tuple[CrossSection, CrossSection]:
-    """Бирюзовое покрывало у шанырака (түндік) в плане: поле с четырьмя углами и птицы на углах, головой к шаныраку.
-    Контур птицы протянут к центру, поэтому вырез в войлоке открыт до самого верха: над ним нет ни одной перемычки,
-    и войлок печатается без поддержек."""
-    rnd = JoinType.Round
-    bird = on_roof(catalog("0181", 12.6, 8.9, 0.35, bold=0.2, line=0.6), 0)
-    birds = union2([bird.rotate(a) for a in (0, 90, 180, 270)])
-
-    def sweep(cs):
-        return union2([cs.scale((k, k)) for k in np.geomspace(1, 0.5, 70)]).simplify(0.01)
-    field = sweep(sweep(birds).offset(0.5, rnd).offset(-0.5, rnd)) + disc(0, 0, R_COLLAR, 160)
-    return field, birds
+def roof_ornament() -> CrossSection:
+    """Птица головой к шаныраку. Просветы между крылом и хвостом раскрыты к карнизу: войлок входит в них снизу,
+    с опорой."""
+    return catalog("0181", 13.0, 8.9, 0.3, bold=0.2, line=0.6)
 
 
 # ================================================================ детали
@@ -271,60 +236,57 @@ def snap(extra: float, half_deg: float, grow_z: float) -> Manifold:
 
 
 def door() -> tuple[Manifold, CrossSection]:
-    """Двустворчатая резная дверь (сықырлауық) со стрельчатым верхом — плоская, выступает вперёд. Тело и прорезь."""
+    """Двустворчатая резная дверь (сықырлауық) — плоская, выступает вперёд. Возвращает тело и прорезь."""
     w = DOOR_W / 2
 
     def slab(cs, y0, y1):                       # контур (x, z) → плита по −Y от y0 до y1
         return cs.extrude(y1 - y0).rotate((90, 0, 0)).translate((0, -y0, 0))
-
-    def carve(cs, y0, y1):                      # то же, с нижними гранями под 45°
-        return relief(cs, y0, y1).rotate((90, 0, 0))
-    up = poly([(-20, 0.5), (20, 0.5), (20, 30), (-20, 30)])
-    frame = gable(w, DOOR_Z)
-    z0, z1 = Z_FLOOR + 0.6, DOOR_Z - 1.33 * w - 0.05                                 # низ и верх створок
-    hole = (frame.offset(-1.0, JoinType.Miter) ^ poly([(-20, z0), (20, z0), (20, 30), (-20, 30)]))
-    back = DOOR_Y - 1.0
-    body = slab(frame ^ up, 12, DOOR_Y) - (slab(hole, back, DOOR_Y + 1) ^ carve(hole, back, DOOR_Y))
-    lw = w - 1.0
-    # створки, над ними — притолока; рисунок делится пополам между створками
-    leaf = poly([(0.2, z0 - 1), (lw, z0 - 1), (lw, z1), (0.2, z1)])
-    seam = poly([(-0.2, 0), (0.2, 0), (0.2, z1), (-0.2, z1)])
-    inner = slab(hole, 12, DOOR_Y)
-    body += slab(both(leaf), 12, DOOR_Y - 0.65) ^ inner
-    pic = catalog("0096", 2 * lw - 0.5, z1 - z0 - 0.5, z0 + 0.25, bold=0.0, line=0.4, gap=0.35) - seam
-    body += carve(pic, DOOR_Y - 1.0, DOOR_Y - 0.1) ^ inner
-    crown = fit(catalog("0181", 3.6, 3.0, z1 + 0.1, bold=0.12, line=0.45, gap=0.3), hole, z1 + 0.1, 0.2)
-    body += carve(crown, DOOR_Y - 1.2, DOOR_Y - 0.1) ^ inner
-    return body, gable(w + 0.25, DOOR_Z + 0.36)
+    frame2 = poly([(-w, 0.5), (w, 0.5), (w, DOOR_Z), (-w, DOOR_Z)])
+    hole = poly([(-w + 1.1, Z_FLOOR + 0.6), (w - 1.1, Z_FLOOR + 0.6), (w - 1.1, DOOR_Z - 1.1), (-w + 1.1, DOOR_Z - 1.1)])
+    body = slab(frame2, 12, DOOR_Y - 1.0) + slab(frame2 - hole, 12, DOOR_Y)
+    leaf_w = w - 1.1 - 0.25
+    cx = 0.25 + leaf_w / 2
+    z0, z1 = Z_FLOOR + 0.6, DOOR_Z - 1.1
+    zc = (z0 + z1) / 2
+    leaf = poly([(cx - leaf_w / 2, z0), (cx + leaf_w / 2 - 0.35, z0), (cx + leaf_w / 2 - 0.35, z1 - 0.35), (cx - leaf_w / 2, z1 - 0.35)])
+    # рисунок делится пополам между створками
+    lo = catalog("0096", 2 * leaf_w - 0.1, 3.55, 0.08, bold=0.03, line=0.4, gap=0.3)
+    carve = (lo + lo.mirror((0, 1))).translate((0, zc - 0.17)) - poly([(-0.17, 0), (0.17, 0), (0.17, 20), (-0.17, 20)])
+    body += slab(both(leaf), 12, DOOR_Y - 0.65) + slab(carve, 12, DOOR_Y - 0.1)
+    slot = poly([(-w - 0.25, 0), (w + 0.25, 0), (w + 0.25, DOOR_Z + 0.4), (-w - 0.25, DOOR_Z + 0.4)])
+    return body, slot
 
 
 def shanyrak() -> Manifold:
-    """Шанырак: гладкий обод и круглый купол из гнутых прутьев-кульдиреуш, по три крест-накрест, со сквозными просветами.
-    Заводное кольцо проходит под перекрестьем по диагонали и ложится в сёдла на ободе; нагрузку делят двенадцать ножек."""
-    r_in, pit = 5.6, 24.3
-    c = np.linspace(0, math.pi / 2, 40)
-    round_ = [(R_NECK - 0.6 + 0.6 * math.cos(t), Z_RIM - 0.6 + 0.6 * math.sin(t)) for t in c[::4]]
-    rim = ring_solid([(0, 20), (R_NECK, 20)] + round_ + [(r_in + 0.4, Z_RIM), (r_in, Z_RIM - 0.4), (r_in, pit), (0, pit)])
-    # сёдла под кольцо
-    dip = (CrossSection.batch_hull([disc(0, Z_RIM - SADDLE + 1.9, 1.9), disc(0, Z_RIM + 6, 4.5)]).extrude(20).translate((0, 0, -10)).rotate((90, 0, 0))
-           ^ Manifold.cube((20, 40, 4)).translate((-10, -20, Z_RIM - 2.9)))
-    rim -= dip.rotate((0, 0, 45)) + dip.rotate((0, 0, 135))
-    # купол: снаружи круглый, изнутри под каждым прутом свой двускатный свод под 46° — без поддержек
-    rx, ri, z0 = R_NECK - 0.1, R_NECK - 2.0, Z_RIM - 0.7
-    dome_ = ring_solid([(0, 23), (rx, 23)] + [(rx * math.cos(t), z0 + (Z_TOP - z0) * math.sin(t)) for t in c])
-    apex = Z_TOP - BAR_T
-    prof = poly([(-20, 0), (20, 0), (20, 60), (-20, 60)]) - \
-        poly([(-ri, -1), (ri, -1), (ri, apex - ri * 1.036), (0, apex), (-ri, apex - ri * 1.036)])
-    bars = Manifold.batch_boolean([prof.extrude(BAR_W).rotate((90, 0, 0)).translate((0, q * BAR_P + BAR_W / 2, 0)) for q in (-1, 0, 1)], OpType.Add)
-    return rim + (dome_ ^ (bars + bars.rotate((0, 0, 90))))
+    """Обод и крест из дуг-кульдиреуш (по три прута); под дугами проходит кольцо брелока."""
+    rim = ring_solid([(0, 20), (R_NECK, 20), (R_NECK, Z_RIM - 0.4), (R_NECK - 0.4, Z_RIM), (R_NECK - 1.7, Z_RIM),
+                      (R_NECK - 2.5, Z_RIM - 0.9), (0, Z_RIM - 0.9)])
+    a = np.linspace(0, math.pi, 60)
+    zb = Z_RIM - 1.0
+    def arc(rx, top):
+        return poly(np.concatenate([np.stack([rx * np.cos(a), zb + (top - zb) * np.sin(a) ** 0.8], 1), [(-rx, zb - 1), (rx, zb - 1)]]))
+    # просвет стрельчатый: свод печатается без поддержек
+    inner = poly([(5.0, zb - 2), (5.0, zb + 1.4), (4.3, zb + 2.6), (0, zb + 5.3), (-4.3, zb + 2.6), (-5.0, zb + 1.4), (-5.0, zb - 2)])
+    bars = (arc(R_NECK - 0.15, Z_TOP) - inner)
+    groove = arc(R_NECK - 0.15, Z_TOP) - arc(R_NECK - 0.8, Z_TOP - 0.65)
+    band = bars.extrude(4.2).translate((0, 0, -2.1))
+    for s in (-0.8, 0.8):
+        band -= groove.extrude(0.6).translate((0, 0, s - 0.3))
+    band = band.rotate((90, 0, 0))
+    # пересечение дуг: канавки одной дуги не режут другую
+    m = rim + band + band.rotate((0, 0, 90))
+    notch = [Manifold.cube((0.7, 1.4, 3)).translate((-0.35, R_NECK - 0.45, Z_COLLAR + 0.1)).rotate((0, 0, i * 15 + 7.5)) for i in range(24)]
+    return (m ^ ring_solid([(0, 0), (R_NECK, 0), (R_NECK, 50), (0, 50)])) - Manifold.batch_boolean(notch, OpType.Add)
 
 
 def build() -> tuple[Manifold, Manifold]:
-    panels = [(270, catalog("0114", 14.6, 10.6, 2.2, bold=0.0)), (180, panel_eagle()), (90, catalog("0095", 12.8, 9.2, 2.2))]
+    panels = [(270, catalog("0114", 15.8, 11.2, 2.3, bold=0.0)), (180, panel_eagle()), (90, catalog("0095", 14.2, 9.9, 2.3))]
     slot = bell()
-    panels = [(ang, fit(pic, slot.offset(-GAP, JoinType.Miter), 2.2)) for ang, pic in panels]
     door_body, door_slot = door()
-    field, birds = tunduk()
+    roof_o = [on_roof(roof_ornament(), a) for a in (0, 90, 180, 270)]
+    roof_all = union2(roof_o)
+    # узкие просветы орнамента войлок не заполняет (вышла бы плёнка) — там фон ядра чуть ниже кошмы
+    roof_bg = roof_all.offset(0.7, JoinType.Round).offset(-0.7, JoinType.Round) + roof_all
 
     # ---------------------------------------------------- ядро
     zc = 14.6 - 0.4                                            # запас под нависающий свод войлока: где стена переходит в конус 45°
@@ -339,32 +301,27 @@ def build() -> tuple[Manifold, Manifold]:
     step = poly([(-DOOR_W / 2 - 0.6, 0), (DOOR_W / 2 + 0.6, 0), (DOOR_W / 2 + 0.6, Z_FLOOR), (-DOOR_W / 2 - 0.6, Z_FLOOR)])
     core += (step.extrude(5.9).rotate((90, 0, 0)).translate((0, -14.6, 0)))                     # порог
     # панно
-    inside = slot.offset(-GAP - 0.05, JoinType.Miter) ^ poly([(-30, 1), (30, 1), (30, 30), (-30, 30)])
+    inside = slot.offset(-GAP - 0.05, JoinType.Round) ^ poly([(-30, 1), (30, 1), (30, 30), (-30, 30)])
     for ang, pic in panels:
         core += on_wall(inside, R_CORE - 1, R_BG, ang)
-        core += warp_cyl(relief(pic ^ inside, R_BG - 0.3, R_REL), R_OUT, ang)
+        core += on_wall(pic ^ inside, R_CORE - 1, R_REL, ang, draft=0.22)
     core += door_body
-    # түндік: вертикальные призмы, срезанные по куполу; птицы выше поля, у шанырака — верёвка
-    body = field.offset(-GAP, JoinType.Round)
-    top = (body.extrude(30) ^ dome_solid(-SINK)) + ((birds ^ body).extrude(30) ^ dome_solid(LIFT))
-    core += top ^ ring_solid([(0, 8), (R_CORE, 8), (R_CORE, 40), (0, 40)])
-    core += rope(8.95, Z_COLLAR - 0.25, 0.6, 22)
+    # орнаменты крыши: вертикальные призмы, срезанные по куполу
+    prisms = (roof_all.extrude(30).translate((0, 0, 8)) ^ dome_solid(LIFT)) + \
+        (roof_bg.extrude(30).translate((0, 0, 8)) ^ dome_solid(-0.5))
+    core += prisms ^ ring_solid([(0, 0), (R_CORE, 0), (R_CORE, 40), (0, 40)])
     core += shanyrak() + snap(BEAD, 7.0, 0.0)
     # орнамент на дне
     mark = catalog("0026", 22.0, 22.0, -11.0, line=0.6, gap=0.8)
-    # первый слой 0,2 мм, дальше по 0,12: на каждом слое канавка сужается на толщину слоя с каждой стороны — свод 45°, без моста
-    core -= mark.extrude(1.32).translate((0, 0, -1.0))
-    for i in range(1, 22):
-        c = mark.offset(-0.115 * i, JoinType.Round).simplify(0.01)
-        if c.area() < 0.05:
-            break
-        core -= c.extrude(0.14).translate((0, 0, 0.3 + 0.12 * (i - 1)))
+    core -= mark.extrude(1.6).translate((0, 0, -1.0))
 
     # ---------------------------------------------------- войлок
     d = dome()
     shell = ring_solid([(R_IN, Z_FLOOR), (R_OUT, Z_FLOOR), (R_OUT, Z_EAVE - 0.7)] + d +
-                       [(9.0, Z_COLLAR), (9.0, 14.6 + R_IN - 9.0), (R_IN, 14.6)])
+                       [(9.0, Z_COLLAR), (8.6, Z_COLLAR + 0.4), (R_NECK + GAP + 0.3, Z_COLLAR + 0.4), (R_NECK + GAP, Z_COLLAR + 0.1),
+                        (R_NECK + GAP, 14.6 + R_IN - R_NECK - GAP), (R_IN, 14.6)])
     shell += rope(R_OUT + 0.05, 14.15, 0.62, 44)                                                # верёвка под карнизом
+    shell += rope(9.0, Z_COLLAR - 0.15, 0.62, 22)                                               # верёвка у шанырака
     # верёвки, прижимающие кошму: по две на каждом углу крыши, сходятся к шаныраку
     straps = []
     for q in (45, 135, 225, 315):
@@ -386,8 +343,8 @@ def build() -> tuple[Manifold, Manifold]:
         for j in range(12):
             if (i + j) % 2:
                 continue
-            u, v = (i * px / 2), 5.75 + j * px * 0.56
-            c = rhomb(0, v, px / 2 - bar * 0.707, (px / 2 - bar * 0.707) * 1.15)
+            u, v = (i * px / 2), 5.75 + j * px / 2
+            c = rhomb(0, v, px / 2 - bar * 0.707, px / 2 - bar * 0.707)
             if v + px / 2 > 13.5:
                 continue
             free = True
@@ -400,19 +357,30 @@ def build() -> tuple[Manifold, Manifold]:
     shell -= Manifold.batch_boolean(cells, OpType.Add)
     # прорези под панно, дверь, орнаменты крыши
     for ang in (90, 180, 270):
-        shell += on_wall(slot.offset(0.95, JoinType.Miter) ^ poly([(-30, Z_FLOOR), (30, Z_FLOOR), (30, 13.9), (-30, 13.9)]), R_OUT - 0.8, R_OUT + 0.35, ang)
+        shell += on_wall(slot.offset(0.95, JoinType.Round) ^ poly([(-30, Z_FLOOR), (30, Z_FLOOR), (30, 13.9), (-30, 13.9)]), R_OUT - 0.8, R_OUT + 0.35, ang, draft=0.25)
         shell -= on_wall(slot, R_IN - 2, R_OUT + 4, ang)
-    shell += slab_front(door_slot.offset(0.95, JoinType.Miter) ^ poly([(-30, Z_FLOOR), (30, Z_FLOOR), (30, 14.4), (-30, 14.4)]))
+    shell += door_roll()
     shell -= door_slot.extrude(14).rotate((90, 0, 0)).translate((0, -10, 0))
-    shell -= field.extrude(40).translate((0, 0, 14.0))
+    shell -= roof_bg.offset(GAP, JoinType.Round).extrude(40).translate((0, 0, 2)) - \
+        ring_solid([(0, 0), (40, 0), (40, 14.0), (0, 14.0)])
     shell -= snap(BEAD + 0.12, 8.5, 0.12)
     shell -= ring_solid([(R_IN - 1, 1), (R_IN + 0.9, 1), (R_IN + 0.45, Z_FLOOR), (R_IN, Z_FLOOR + 0.55), (R_IN - 1, Z_FLOOR + 0.55)])
     return tidy(core), tidy(shell)
 
 
-def slab_front(cs: CrossSection) -> Manifold:
-    """Войлочная кайма вокруг двери: повторяет стену, выступает на 0,35 мм."""
-    return on_wall(cs, R_OUT - 0.8, R_OUT + 0.35, 0)
+def door_roll() -> Manifold:
+    """Скатанная кошма над дверью (киіз есік) с двумя завязками; низ скошен под 45°."""
+    z, y, r = DOOR_Z + 1.75, 18.3, 1.35
+    a = np.radians(np.arange(-45, 226, 9))
+    prof = [(r * math.cos(t), r * math.sin(t)) for t in a] + [(0, -r * 1.414)]
+    big = [(1.22 * p, 1.22 * q) for p, q in prof]
+    roll = poly(prof).extrude(11.4).translate((0, 0, -5.7))
+    for s in (-3.2, 3.2):
+        roll += poly(big).extrude(1.0).translate((0, 0, s - 0.5))
+    roll -= Manifold.cube((8, 4, 20), True).translate((0, DOOR_Z + 0.4 - z - 2, 0))              # плоский низ — мост над дверью
+    # сечение (x, y) → (−Y, Z), длина → X
+    m = roll.transform(np.array([[0, 0, 1, 0], [-1, 0, 0, -y], [0, 1, 0, z]], float))
+    return m if m.volume() > 0 else Manifold()
 
 
 def tidy(m: Manifold) -> Manifold:
