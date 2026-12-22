@@ -288,9 +288,8 @@ def d_tumar():
         drops.append(d)
         dots += [circle((x, y), 2.0, 40), stroke([(x, y + 3.4), (x, yb - 0.6)], 1.3)]
     orn = [tf(p, dy=yb + 6.6) for p in horns(w=1.35, s=0.86, stem=3.2)] + [diamond((0, 6.0), 2.6, 4.4)]
-    tri = [[(sx * 10.9 - 1.5, yb + 6.3), (sx * 10.9 + 1.5, yb + 6.3), (sx * 10.2, yb + 9.4)] for sx in (-1, 1)]
     return dict(base=[out] + drops, lug=(0, apex[1] - 0.6), add=[out], cut=[inset(out, 1.5)],
-                groups=[dict(add=[inner], cut=[inset(inner, 1.15)])], add2=orn + tri + dots)
+                groups=[dict(add=[inner], cut=[inset(inner, 1.15)])], add2=orn + dots)
 
 
 DESIGNS = {"muiz": d_muiz, "shanyraq": d_shanyraq, "kiiz_ui": d_kiiz_ui, "tu": d_tu, "dombyra": d_dombyra, "tumar": d_tumar}
@@ -403,7 +402,16 @@ def blender_main(out: Path, samples: int, res: float) -> None:
             bm = bmesh.new()
             bm.from_mesh(me)
             bm.normal_update()
-            bmesh.ops.triangulate(bm, faces=bm.faces)
+            bmesh.ops.triangulate(bm, faces=bm.faces, ngon_method="EAR_CLIP")
+            bm.normal_update()
+            # версии Blender по-разному режут грани с дырками: проверяем результат, а не верим ему
+            z0, z1 = (0, BASE_H) if kind == "base" else (BASE_H, TOP)
+            assert all(e.is_manifold for e in bm.edges), f"{key}_{kind}: сетка не замкнута"
+            top = [f for f in bm.faces if all(abs(v.co.z - z1) < 1e-4 for v in f.verts)]
+            assert all(f.normal.z > 0 for f in top if f.calc_area() > 1e-3), f"{key}_{kind}: вывернутые грани"
+            if kind == "relief":
+                area, vol = sum(f.calc_area() for f in top), bm.calc_volume(signed=True)
+                assert abs(area * (z1 - z0) - vol) < 0.05, f"{key}_{kind}: перекрытые грани, {area:.2f} мм² / {vol:.2f} мм³"
             bm.to_mesh(me)
             bm.free()
             ob.name = me.name = f"{key}_{kind}"
