@@ -11,7 +11,8 @@
 у пола; кольцо, продетое под дуги шанырака, не даёт войлоку сойти, а нагрузка идёт только через ядро.
 Обе детали печатаются стоя, без поддержек, соплом 0,4 мм. Рельеф снизу скошен (relief), своды и канавки на дне
 двускатные, верёвки каплевидные. Войлок между птицами и шаныраком стоит на скрытых ножках до самого стола
-(roof_legs), в ядре под них карманы. Единственный мост — 9 мм под рулоном над дверью, концы на кронштейнах.
+(roof_legs), в ядре под них карманы. Арки, рулон над дверью и купол держат съёмные вставки (felt_supports): стоят
+отдельно, детали не касаются, после печати вынимаются. Поддержки в слайсере не включать.
 
 Орнаменты взяты из каталога REVER (контуры — yurt_ornaments.json, ширина рисунка = 1): 0114 — левое панно,
 0095 — правое, 0181 — птица на крыше, 0096 — дверь, 0026 — дно.
@@ -436,6 +437,39 @@ def door_roll() -> Manifold:
     return m if m.volume() > 0 else Manifold()
 
 
+def felt_supports(shell: Manifold) -> Manifold:
+    """Съёмные вставки под войлок: тонкие гармошки, стоят на столе отдельно и нигде не касаются детали.
+    Две пустые прослойки по 0,12 мм под потолком и 0,35 мм по бокам — после печати вынимаются пальцами."""
+    def fold(pts, w=0.85):
+        return stroke(np.asarray(pts, float), w)
+
+    def polar(ang, th, rad):                                 # угол от двери в градусах, смещение по дуге, радиус
+        t = math.radians(ang - 90) + th / R_OUT
+        return rad * math.cos(t), rad * math.sin(t)
+    plans, area = [], []
+    arch = bell().offset(-0.3, JoinType.Miter).translate((0, -0.1))
+    for ang in (90, 180, 270):                               # арки панно
+        area.append(on_wall(arch, 14.5, 19.5, ang))
+        plans.append(fold([polar(ang, u, 15.9 if i % 2 else 18.15) for i, u in enumerate(np.arange(-8.2, 8.3, 1.64))]))
+    plans.append(fold([(u, -16.0 if i % 2 else -19.45) for i, u in enumerate(np.arange(-4.2, 4.3, 1.4))]))      # дверь и рулон
+    area.append(Manifold.cube((9.0, 5.0, 30)).translate((-4.5, -20.0, 0)) ^ Manifold.cube((60, 60, DOOR_Z + 0.3), True).translate((0, 0, (DOOR_Z + 0.3) / 2)))
+    for ang in (45, 135, 225, 315):                          # под куполом, между ножками
+        area.append(ring_solid([(0, 0), (15.95, 0), (15.95, 15.0), (7.6, 23.4), (0, 23.4)]))
+        a = math.radians(ang)
+        c = [(q, (min(2.6, 0.24 * q) if i % 2 else -min(2.6, 0.24 * q))) for i, q in enumerate(np.arange(8.6, 15.9, 1.4))]
+        plans.append(fold([(q * math.cos(a) - t * math.sin(a), q * math.sin(a) + t * math.cos(a)) for q, t in c]))
+    keep = [shell.translate((0, 0, -d)) for d in (0.0, 0.08, 0.16, 0.24)]
+    for i in range(8):
+        a = i * math.pi / 4
+        keep += [shell.translate((0.35 * math.cos(a), 0.35 * math.sin(a), -d)) for d in (0.0, 0.12)]
+    block = Manifold.batch_boolean(keep, OpType.Add)
+    out = []
+    for cs, room in zip(plans, area):
+        body = (cs.extrude(30).translate((0, 0, Z_FLOOR)) ^ room) - block
+        out += [q for q in body.decompose() if q.bounding_box()[2] < Z_FLOOR + 0.01 and q.volume() > 2]
+    return Manifold.batch_boolean(out, OpType.Add)
+
+
 def tidy(m: Manifold) -> Manifold:
     m = m.as_original().simplify(0.012)
     parts = [p for p in m.decompose() if p.volume() > 0.05]
@@ -493,28 +527,35 @@ def main() -> None:
     to_trimesh(core).export(out / "yurt_core.stl")
     to_trimesh(shell).export(out / "yurt_felt.stl")
     check(core, shell)
+    props = felt_supports(shell)
+    print(f"съёмных вставок {len(props.decompose())}, пересечение с войлоком {(props ^ shell).volume():.3f} мм³")
+    loose = trimesh.util.concatenate([to_trimesh(q) for q in props.decompose()])
+    trimesh.util.concatenate([to_trimesh(shell), loose]).export(out / "yurt_felt_with_supports.stl")
     if os.environ.get("BAMBU_CLI"):
-        bambu(out, to_trimesh(core), to_trimesh(shell))
+        bambu(out, to_trimesh(core), to_trimesh(shell), loose)
 
 
-def bambu(out: Path, core: trimesh.Trimesh, felt: trimesh.Trimesh) -> None:
+def bambu(out: Path, core: trimesh.Trimesh, felt: trimesh.Trimesh, loose: trimesh.Trimesh) -> None:
     """Проект Bambu Studio на двух пластинах — по одному цвету на пластину, AMS не нужен. Нарезка — проверка."""
     from bambu_project import build as build_project
     from sulzer_pump import write_3mf
     # поворот на 45°: шов («сзади») ложится на решётку, а не на панно
     turn = trimesh.transformations.rotation_matrix(math.pi / 4, (0, 0, 1))
-    core, felt = core.copy(), felt.copy()
+    core, felt, loose = core.copy(), felt.copy(), loose.copy()
+    loose.apply_transform(turn)
     core.apply_transform(turn)
     felt.apply_transform(turn)
-    felt.apply_translation((0, 0, -felt.bounds[0][2]))
+    drop = (0, 0, -felt.bounds[0][2])
+    felt.apply_translation(drop)
+    loose.apply_translation(drop)
     parts = [("Юрта — ядро", "Ядро — золотой", core, "#FEC50C"), ("Юрта — войлок", "Войлок — голубой", felt, "#00AFCA")]
     generic = out / "yurt_parts.3mf"
-    write_3mf(generic, [(o, [(p, t)], (60.0 * i, 0.0)) for i, (o, p, t, _) in enumerate(parts)], "Yurt")
+    write_3mf(generic, [(o, [(p, t)] + ([("Съёмные вставки", loose)] if i else []), (60.0 * i, 0.0)) for i, (o, p, t, _) in enumerate(parts)], "Yurt")
     spec = {"colors": [c for *_, c in parts], "bed": (256, 256), "bed_type": "Textured PEI Plate",
             "plate_names": {"1": "Ядро", "2": "Войлок"},
             "process_overrides": {"wall_loops": "4", "sparse_infill_density": "25%", "seam_position": "back",
                                   "wall_generator": "arachne", "outer_wall_speed": "80"},
-            "objects": [{"name": o, "plate": i + 1, "height": float(np.ptp(t.bounds[:, 2])), "parts": [{"name": p, "filament": i + 1}]}
+            "objects": [{"name": o, "plate": i + 1, "height": float(np.ptp(t.bounds[:, 2])), "parts": [{"name": p, "filament": i + 1}] + ([{"name": "Съёмные вставки", "filament": 2}] if i else [])}
                         for i, (o, p, t, _) in enumerate(parts)]}
     rep = build_project(generic, out / "yurt_bambu_A1.3mf", spec, os.environ["BAMBU_CLI"].split(), "Bambu Lab A1 0.4 nozzle",
                         "0.12mm Fine @BBL A1", "Bambu PLA Basic @BBL A1", sliced_dst=out / "yurt_bambu_A1.gcode.3mf")
