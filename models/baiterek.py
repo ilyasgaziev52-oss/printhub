@@ -1,4 +1,4 @@
-"""Статуэтка «Байтерек», 200 мм, PLA (FDM). Две детали без клея: башня и шар со шпилем, чтобы красить отдельно.
+"""Статуэтка «Байтерек», 180 мм, PLA (FDM). Две детали без клея: башня и шар со шпилем, чтобы красить отдельно.
 Шар надевается на штырь башни сверху и защёлкивается. Обе детали печатаются стоя, без поддержек.
 
 Пропорции сняты с фото башни (шар 22 м, верх шара 97 м). Детали рассчитаны на сопло 0,4: ни одного элемента и ни одной
@@ -26,15 +26,16 @@ from yurt_keychain import ROOT, catalog, disc, poly, ring_solid, rope, stroke, t
 RND = JoinType.Round
 N = 16                  # рёбер по кругу
 P = 2 * math.pi / N
-BASE = 10.0             # высота постамента
-STEP1, STEP2 = 4.2, 7.2 # верх нижней и средней ступени
-K = 176 / 1175          # мм на пиксель снимка: от земли (1255) до верха шара (80)
-T = 2.6                 # толщина решётки
+TOP = 180.0             # высота со шпилем: меняются пропорции, а стенки, канавки и защёлка остаются под сопло 0,4
+S = TOP / 200
+BASE = 10.0 * S         # высота постамента
+STEP1, STEP2 = 4.2 * S, 7.2 * S  # верх нижней и средней ступени
+K = 176 * S / 1175          # мм на пиксель снимка: от земли (1255) до верха шара (80)
+T = 2.4                 # толщина решётки
 PROUD = 0.7             # главные рёбра выступают над остальной решёткой
-SHAFT = 6.8             # внутренний ствол
-R_BALL = 22 / 97 * 176 / 2                               # шар 22 м при высоте 97 м
-Z_BALL = BASE + 176 - R_BALL
-TOP = 200.0
+SHAFT = 6.8 * S             # внутренний ствол
+R_BALL = 22 / 97 * 176 * S / 2                               # шар 22 м при высоте 97 м
+Z_BALL = BASE + 176 * S - R_BALL
 PROFILE = [(1255, 86), (1180, 80), (1000, 72), (900, 66), (800, 62), (700, 67), (600, 79), (500, 101), (400, 134), (300, 166), (250, 199), (206, 233), (195, 240)]
 
 
@@ -129,20 +130,20 @@ def ball() -> Manifold:
                       + [(R_BALL * math.cos(a1), R_BALL * math.sin(a1)), (R_BALL - 1, R_BALL * math.sin(a1))], 150)
     slots = [Manifold.cube((0.8, 3 * R_BALL, 3 * R_BALL), True).rotate((0, 0, 24 * i)) for i in range(15)]
     belt -= Manifold.batch_boolean(slots, OpType.Add) - Manifold.sphere(R_BALL + 0.05, 150)
-    pole = Manifold.cylinder(R_BALL, 6.4, 6.4, 64).translate((0, 0, R_BALL * 0.5))
+    pole = Manifold.cylinder(R_BALL, 6.4 * S, 6.4 * S, 64).translate((0, 0, R_BALL * 0.5))
     return (m - (grid - pole) + belt).translate((0, 0, Z_BALL))
 
 
 def spire() -> Manifold:
     z = Z_BALL + R_BALL
-    m = ring_solid([(0, z - 2), (5.0, z - 1.4), (5.0, z + 0.4), (4.4, z + 1.0), (3.2, z + 1.0), (3.2, z + 2.2), (2.4, z + 3.0), (1.7, z + 3.8), (1.4, z + 6.2),
-                    (2.0, z + 6.8), (2.0, z + 7.2), (1.3, z + 7.9), (0.8, TOP - 0.6), (0.45, TOP), (0, TOP)], 48)
-    notch = Manifold.cube((0.9, 1.2, 3), True).translate((0, -5.0, z - 0.2))
+    m = ring_solid([(0, z - 2)] + [(q, z + h * S) for q, h in ((5 * S, -1.6), (5 * S, 0.4), (4.4 * S, 1.0), (2.9, 1.0), (2.9, 2.2), (2.2, 3.0), (1.6, 3.8), (1.4, 6.2),
+                    (1.9, 6.8), (1.9, 7.2), (1.3, 7.9))] + [(0.8, TOP - 0.6), (0.45, TOP), (0, TOP)], 48)
+    notch = Manifold.cube((0.9, 1.2, 3), True).translate((0, -5.0 * S, z - 0.2))
     return m - around(notch, 0, 12)
 
 
 # ================================================================ разъём: шар снимается, его красят отдельно
-SEAT_R = 10.0                                                # площадка, на которой стоит шар
+SEAT_R = 10.0 * S                                                # площадка, на которой стоит шар
 _K = R_BALL / math.sqrt(2)
 SEAT = Z_BALL - _K - (_K - SEAT_R) * 1.05
 PEG, SOCKET, CATCH = 4.5, 4.75, 17.6                         # радиусы штыря и гнезда, высота защёлки над площадкой
@@ -179,10 +180,11 @@ def envelope(gap: float) -> Manifold:
 
 # ================================================================ постамент
 def base() -> Manifold:
-    m = ring_solid([(0, 0), (35.2, 0), (36, 0.8), (36, 1.5), (35.5, 2.0), (35.5, 2.5), (36, 3.0), (36, 3.6), (35.4, STEP1), (0, STEP1)], 240)
-    m += ring_solid([(0, 0), (25, 0), (25, STEP2 - 0.6), (24.4, STEP2), (0, STEP2)], 200)
-    m += ring_solid([(0, 0), (18.6, 0), (18.6, BASE - 0.6), (18, BASE), (0, BASE)], 200)
-    m += rope(25.3, STEP1 + 0.75, 0.85, 76) + rope(18.9, STEP2 + 0.75, 0.85, 58)          # витой кант, как у юрты
+    ring = lambda pts, n: ring_solid([(q * S, z * S) for q, z in pts], n)  # noqa: E731
+    m = ring([(0, 0), (35.2, 0), (36, 0.8), (36, 1.5), (35.5, 2.0), (35.5, 2.5), (36, 3.0), (36, 3.6), (35.4, 4.2), (0, 4.2)], 240)
+    m += ring([(0, 0), (25, 0), (25, 6.6), (24.4, 7.2), (0, 7.2)], 200)
+    m += ring([(0, 0), (18.6, 0), (18.6, 9.4), (18, 10), (0, 10)], 200)
+    m += rope(25 * S + 0.3, STEP1 + 0.75, 0.85, round(76 * S)) + rope(18.6 * S + 0.3, STEP2 + 0.75, 0.85, round(58 * S))          # витой кант, как у юрты
     # спереди по кругу надпись, сзади орнаменты каталога REVER: птица 0181 (Самұрық) и 0096; рельеф 0,9 мм
     def raise_(o, a):
         rel = o.extrude(0.75).translate((0, 0, STEP1 - 0.01)) + o.offset(-0.18, RND).extrude(0.17).translate((0, 0, STEP1 + 0.73))
@@ -190,18 +192,18 @@ def base() -> Manifold:
     marks = []
     for word, mid, step in (("БӘЙТЕРЕК", -58, 10.8), ("АСТАНА", 58, 13.2)):
         for i, c in enumerate(word):
-            marks.append(raise_(letters(c, 5.3, 3.9, 0.95, 0).translate((0, -34.1)), mid + step * (i - (len(word) - 1) / 2)))
+            marks.append(raise_(letters(c, 5.3 * S, 3.9 * S, 0.9, 0).translate((0, -34.1 * S)), mid + step * (i - (len(word) - 1) / 2)))
     for a, n in ((120, "0181"), (150, "0096"), (180, "0181"), (210, "0096"), (240, "0181")):
-        marks.append(raise_(catalog(n, 12.2, 7.6, 0, bold=0.05, line=0.75, gap=0.65).translate((0, -34.7)), a))
+        marks.append(raise_(catalog(n, 12.2 * S, 7.6 * S, 0, bold=0.05, line=0.75, gap=0.65).translate((0, -34.7 * S)), a))
     m += Manifold.batch_boolean(marks, OpType.Add)
     # лестница ко входу
-    n, y0, y1 = 6, -34.4, -17.5
+    n, y0, y1, w = 6, -34.4 * S, -17.5 * S, 4.2 * S
     for i in range(n):
         z = STEP1 + (BASE - STEP1) * (i + 1) / n
-        m += Manifold.cube((8.4, y1 - y0 - 1.7 * i, z)).translate((-4.2, y0 + 1.7 * i, 0))
+        m += Manifold.cube((2 * w, y1 - y0 - 1.7 * S * i, z)).translate((-w, y0 + 1.7 * S * i, 0))
     for s in (1, -1):
-        side = poly([(-35.0, 0), (-17.5, 0), (-17.5, BASE + 0.9), (-24.6, BASE + 0.9), (-33.6, STEP1 + 1.7), (-35.0, STEP1 + 1.7)])
-        m += side.extrude(1.3).rotate((90, 0, 90)).translate((4.2 if s > 0 else -5.5, 0, 0))
+        side = poly([(-35.0 * S, 0), (y1, 0), (y1, BASE + 0.9), (-24.6 * S, BASE + 0.9), (-33.6 * S, STEP1 + 1.7), (-35.0 * S, STEP1 + 1.7)])
+        m += side.extrude(1.3).rotate((90, 0, 90)).translate((w if s > 0 else -w - 1.3, 0, 0))
     return m
 
 
@@ -241,7 +243,7 @@ def bottom() -> Manifold:
     cs += logo(h / (b[3] - b[1]), line).translate((0, -10.8))
     horns = catalog("0095", 15.5, 9.6, 11.2, bold=0, line=0.75, gap=0.65)
     cs += max(horns.decompose(), key=lambda c: c.area()) + catalog("0181", 11.5, 6.6, -20.4, bold=0, line=0.75, gap=0.65)
-    cs += disc(0, 0, 33.0, 160) - disc(0, 0, 32.1, 160)
+    cs += disc(0, 0, 33.0 * S, 160) - disc(0, 0, 33.0 * S - 0.9, 160)
     cs += poly([(-11, -2.4), (11, -2.4), (11, -1.6), (-11, -1.6)])
     cs = cs.mirror((1, 0)).simplify(0.01)
     out = [cs.extrude(1.4).translate((0, 0, -1.0))]
@@ -263,30 +265,30 @@ def build() -> tuple[Manifold, Manifold]:
     out = [(float(rad(q)), float(q)) for q in z]
     inn = [(max(float(rad(q)) - T, SHAFT - 0.3), float(q)) for q in z]
     shell = ring_solid(out + inn[::-1], 192)
-    gap = strip([(zy(1228), 0), (zy(975), 0)], [(zy(1228), 3.0), (zy(1000), 1.1), (zy(975), 0.15)])
+    gap = strip([(zy(1228), 0), (zy(975), 0)], [(zy(1228), 2.7), (zy(1000), 1.05), (zy(975), 0.15)])
     shell -= around(wrap(gap, -T - 1, 1.5), 0.5)
     zf = zy(950)                                             # желобки начинаются выше проёмов: детали не накладываются
-    flute = strip([(zf, 0), (z_solid + 1, 0)], [(zf, 0.3), (zf + 1.1, 2.1), (z_solid + 1, 2.1)])
+    flute = strip([(zf, 0), (z_solid + 1, 0)], [(zf, 0.3), (zf + 1.0, 1.9), (z_solid + 1, 1.9)])
     shell -= around(wrap(flute, -0.6, 1.0), 0.5)
     rows = []
     for q in np.linspace(zy(850), zy(640), 9):
-        e = 1.35 / 2 / rad(q) * 10                           # заметно уже желобка (2,1 мм): стенки не накладываются
-        rows.append(poly([(-e, q - 1.2), (e, q - 1.2), (e, q + 1.2), (-e, q + 1.2)]))
+        e = 1.2 / 2 / rad(q) * 10                            # заметно уже желобка (1,9 мм): стенки не накладываются
+        rows.append(poly([(-e, q - 1.1), (e, q - 1.1), (e, q + 1.1), (-e, q + 1.1)]))
     shell -= around(wrap(union2(rows), -1.5, 1.0), 0.5)
-    e = 1.8 / 2 / rad(BASE) * 10                             # стеклянный вестибюль: проёмы между стойками
-    door = poly([(-e, BASE - 0.3), (e, BASE - 0.3), (e, BASE + 2.3), (-e, BASE + 2.3)])
+    e = 1.7 / 2 / rad(BASE) * 10                             # стеклянный вестибюль: проёмы между стойками
+    door = poly([(-e, BASE - 0.3), (e, BASE - 0.3), (e, BASE + 2.1), (-e, BASE + 2.1)])
     shell -= around(wrap(door, -1.0, 1.0), 0.5)
     # ---------------------------------------------------- решётка: рёбра выступают, раскосы и пояса в глубине
     z0 = z_solid - 1.5
-    ribs = lattice(z0, z_ring + 2.3, [(z0, 0, z_ring + 2.3, 0, 1.8)], [])
-    lines = [(z0, 0, z_ring + 2.6, 0, 1.9), (zy(545), 0, z_ring, 0.5, 1.5), (zy(545), 0, z_ring, -0.5, 1.5)]
+    ribs = lattice(z0, z_ring + 2.3, [(z0, 0, z_ring + 2.3, 0, 1.65)], [])
+    lines = [(z0, 0, z_ring + 2.6, 0, 1.75), (zy(545), 0, z_ring, 0.5, 1.35), (zy(545), 0, z_ring, -0.5, 1.35)]
     hoops = [(zy(562), 1.1), (zy(478), 1.1), (zy(400), 1.1), (z_ring, 2.6)]
     body += shell + around(wrap(lattice(z0, z_ring + 2.6, lines, hoops), -T, -PROUD)) + around(wrap(ribs, -T, 0))
     # ---------------------------------------------------- корона: 16 острых копий и кольцо-площадка под шаром
     zb, tip = z_ring + 2.5, zy(206)                          # острия на уровне середины шара, как на башне: шар открыт
     h, w0 = tip - zb, 0.33
-    legs = [(zb, w0, tip, 0.02, 1.35), (zb, -w0, tip, -0.02, 1.35), (zb, 0, zb + 0.36 * h, 0, 1.2)]
-    bars = [(zb + 0.36 * h, 1.1), (zb + 0.70 * h, 1.3)]
+    legs = [(zb, w0, tip, 0.02, 1.25), (zb, -w0, tip, -0.02, 1.25), (zb, 0, zb + 0.36 * h, 0, 1.1)]
+    bars = [(zb + 0.36 * h, 1.1), (zb + 0.70 * h, 0.4 * h)]              # кончик сплошной: просвет там мельче сопла
     half = lambda zz, x: w0 * P * rad(zz) * (1 - (zz - zb) / h) + 0.62 - np.abs(x)  # noqa: E731
     crown = around(wrap(lattice(zb, tip, legs, bars, half), -T, -PROUD))
     q = float(rad(tip)) - PROUD
@@ -294,7 +296,7 @@ def build() -> tuple[Manifold, Manifold]:
     rr = float(rad(z_ring + 1.3))
     body += ring_solid([(rr - 2.2, z_ring + 1.2), (rr - 0.6, z_ring + 1.2), (rr + 1.5, z_ring + 3.4), (rr + 1.5, z_ring + 4.0), (rr + 1.2, z_ring + 4.3), (rr - 2.2, z_ring + 4.3)], 192)
     # шар проходит внутрь сверху с зазором 0,6 мм
-    body -= envelope(0.6) - Manifold.cylinder(60, 12.0, 12.0, 64).translate((0, 0, SEAT - 5))
+    body -= envelope(0.6) - Manifold.cylinder(60, SEAT_R + 2, SEAT_R + 2, 64).translate((0, 0, SEAT - 5))
     # восемь косынок держат корону изнутри: растут от ствола под 45°
     ro = float(rad(z_ring)) - T + 0.4
     web = poly([(SHAFT - 1, z_ring - (ro + 0.5 - SHAFT + 1) * 1.05), (ro + 0.5, z_ring), (ro + 0.5, z_ring + 1.6), (SHAFT - 1, z_ring + 1.6)])
