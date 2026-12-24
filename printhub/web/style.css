@@ -565,3 +565,21 @@ input[aria-invalid="true"] { border-color: var(--err); }
 .ck-item.error { border-left-color: var(--err); } .ck-item.warning { border-left-color: var(--warn); } .ck-item.info { border-left-color: var(--ok); }
 .ck-ic { width: 20px; text-align: center; flex-shrink: 0; }
 .ck-item .aw-go { font-size: 12px; } .ck-item .badge { font-size: 11px; }
+
+/* ---------------------------------------------------------------- каталог: метки принтеров, папки, печать */
+.ptags { display: flex; flex-wrap: wrap; gap: 5px; }
+.ptag { display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; min-height: 22px; border-radius: 999px; font: inherit; font-size: 11px; font-weight: 600; color: var(--text-2);
+  background: none; border: 1px solid var(--border); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.ptag { cursor: pointer; } button.ptag:hover { border-color: var(--accent); }
+.ptag.on { color: color-mix(in srgb, var(--ok) 60%, var(--text)); background: color-mix(in srgb, var(--ok) 15%, transparent); border-color: transparent; }
+.folder-bar { margin: -4px 0 14px; } .folder-bar .chip { padding: 5px 12px; font-size: 13px; }
+.send-thumb { width: 64px; height: 64px; object-fit: contain; border-radius: 14px; background: var(--hover); }
+.send-list { margin-top: 14px; max-height: 46vh; overflow-y: auto; }
+.send-list .aw-card { padding-left: 14px; } .send-list .is-off { opacity: .6; cursor: default; }
+.send-list input { width: 18px; height: 18px; flex-shrink: 0; }
+.send-list .aw-card:has(input:checked) { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
+.send-list .badge { white-space: normal; text-align: center; }
+@media (max-width: 640px) {
+  .send-list .aw-card { flex-wrap: wrap; gap: 8px 12px; } .send-list .aw-txt { flex-basis: 55%; } .send-list .badge { margin-left: 30px; }
+  .cat-bar .spacer { display: none; } .cat-bar select, .cat-bar input { flex: 1; min-width: 0; width: auto !important; }
+}

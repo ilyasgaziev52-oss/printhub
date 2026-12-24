@@ -180,9 +180,9 @@ async def test_full_flow(tmp_path):
             assert est["estimate"]["layers"] == 800 and est["cost"]["total"] >= 0
             orients = (await c.get(f"/library/{tr['item_id']}/mesh/orientations")).json()
             assert orients and "matrix" in orients[0]
-            # отправить 3D-модель на печать нельзя — понятная ошибка
+            # принтер занят — понятная ошибка (сама 3D-модель на печать принимается: нарежется под принтер)
             r = await c.post(f"/library/{tr['item_id']}/send", json={"printer_id": pid})
-            assert r.status_code == 400 and "Нарежьте" in r.json()["detail"]
+            assert r.status_code == 400 and "уже печатает" in r.json()["detail"]
 
             # веб-интерфейс отдаётся
             async with httpx.AsyncClient(timeout=5) as c2:

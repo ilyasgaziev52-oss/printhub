@@ -233,7 +233,7 @@ async function refreshPrinters() {
 function onTransfer(t) {
   const pct = t.total ? Math.round((t.sent / t.total) * 100) : 0;
   const el = $(`#transfer-${t.printer_id}`);
-  const text = t.status === 'error' ? `❌ ${t.filename}: ${t.error}` :
+  const text = t.status === 'slicing' ? `✂ ${t.filename}: готовлю под этот принтер, до нескольких минут…` : t.status === 'error' ? `❌ ${t.filename}: ${t.error}` :
     t.status === 'done' ? `✅ ${t.filename}: ${t.start ? 'печать запущена' : 'загружено'}` :
       t.status === 'starting' ? `▶ ${t.filename}: запуск печати…` : `⬆ ${t.filename}: ${pct}%`;
   if (el) { el.textContent = text; el.classList.toggle('hidden', false); }
@@ -399,6 +399,8 @@ function renderPrinters() {
     det.addEventListener('toggle', () => { if (det.open) S.moreOpen.add(id); else S.moreOpen.delete(id); });
     cards.appendChild(card);
     updatePrinterCard(id);
+    const tr = Object.values(S.transfers).filter((x) => x.printer_id === id && ['slicing', 'uploading', 'starting'].includes(x.status)).pop();
+    if (tr) onTransfer(tr);
     if (S.cameraOn.has(id)) showCamera(id, true);
   }
 }
@@ -1076,30 +1078,45 @@ async function renderLibrary() {
   S.cat = S.cat || localStorageGet('cat') || 'all';
   S.q = S.q || '';
   const el = view('models-body');
-  const counts = Object.fromEntries(CATS.map(([id, , f]) => [id, items.filter(f).length]));
+  const byId = Object.fromEntries(items.map((it) => [it.id, it]));
+  // нарезки и исправленные копии живут внутри карточки своей модели; отдельно — только во вкладке «Для печати»
+  const child = (it) => !!(it.source_id && byId[it.source_id]);
+  items.forEach((it) => { it.versions = items.filter((x) => x.source_id === it.id); });
+  const test = (cat) => (it) => (CATS.find(([id]) => id === cat) || CATS[0])[2](it) && (cat === 'print' ? it.role !== 'prepared' : !child(it));
+  const folders = [...new Set(items.map((i) => i.folder).filter(Boolean))].sort((x, y) => x.localeCompare(y, 'ru'));
+  if (S.folder && !folders.includes(S.folder)) S.folder = '';
+  if (S.onPrinter && !S.printers[S.onPrinter]) S.onPrinter = '';
+  const inFolder = (it) => !S.folder || it.folder === S.folder;
+  const top = items.filter((i) => !child(i));
+  const printers = S.order.map((id) => S.printers[id]).filter(Boolean);
   el.innerHTML = `
-    ${modelsTitle('Каталог моделей', '<button class="btn primary" id="new-model">＋ Новая модель</button>')}
+    ${modelsTitle('Каталог', '<button class="btn primary" id="new-model">＋ Добавить файлы</button>')}
     <input type="file" id="file" multiple hidden>
     <div class="row cat-bar">
-      <div class="chips">${CATS.map(([id, t]) => `<button class="chip ${id === S.cat ? 'active' : ''}" data-cat="${id}">${t} <span>${counts[id]}</span></button>`).join('')}</div>
+      <div class="chips">${CATS.map(([id, t]) => `<button class="chip ${id === S.cat ? 'active' : ''}" data-cat="${id}">${t} <span>${items.filter(test(id)).filter(inFolder).length}</span></button>`).join('')}</div>
       <span class="spacer"></span>
-      <input id="cat-q" type="search" placeholder="Поиск по названию" value="${esc(S.q)}" style="width:240px">
+      ${printers.length ? `<select id="cat-printer" aria-label="Показать модели, которые есть на принтере"><option value="">Все принтеры</option>${printers.map((p) => `<option value="${p.config.id}" ${p.config.id === S.onPrinter ? 'selected' : ''}>Есть для: ${esc(p.config.name)}</option>`).join('')}</select>` : ''}
+      <input id="cat-q" type="search" placeholder="Поиск по названию" value="${esc(S.q)}" style="width:220px">
     </div>
+    ${folders.length ? `<div class="chips folder-bar"><button class="chip ${S.folder ? '' : 'active'}" data-folder="">Все папки</button>${folders.map((f) => `<button class="chip ${f === S.folder ? 'active' : ''}" data-folder="${esc(f)}">📁 ${esc(f)} <span>${top.filter((i) => i.folder === f).length}</span></button>`).join('')}</div>` : ''}
     <div id="uploads" class="small muted"></div>
     <div id="catalog" class="catalog"></div>
-    <p class="small muted drop-hint">Файлы можно просто перетащить в это окно: модели STL/OBJ/3MF, G-code, 3MF из слайсера, файлы смолы.</p>`;
+    <p class="small muted drop-hint">Каталог общий для всех принтеров и устройств. Файлы можно перетащить в это окно: STL, OBJ, 3MF, G-code, файлы смолы.
+      Метки на карточке: <span class="ptag on">🖨 принтер</span> файл уже на нём, <span class="ptag">✂ принтер</span> нарезка готова.</p>`;
   const fill = () => {
-    const f = (CATS.find(([id]) => id === S.cat) || CATS[0])[2];
     const q = S.q.trim().toLowerCase();
-    const list = items.filter(f).filter((it) => !q || it.filename.toLowerCase().includes(q));
+    const list = items.filter(test(S.cat)).filter(inFolder).filter((it) => !S.onPrinter || it.printers[S.onPrinter])
+      .filter((it) => !q || `${it.filename} ${it.folder || ''}`.toLowerCase().includes(q));
     const box = $('#catalog');
-    if (!list.length) { box.innerHTML = `<div class="panel empty" style="grid-column:1/-1">${q ? 'Ничего не найдено' : CAT_EMPTY[S.cat]}</div>`; return; }
+    if (!list.length) { box.innerHTML = `<div class="panel empty" style="grid-column:1/-1">${q || S.onPrinter ? 'Ничего не найдено' : S.folder ? 'В этой папке таких файлов нет' : CAT_EMPTY[S.cat]}</div>`; return; }
     box.innerHTML = list.map(catalogCard).join('');
-    bindCatalog(box);
+    bindCatalog(box, byId, folders);
     list.filter((it) => it.kind === 'mesh' && !it.has_thumb).forEach((it) => queueThumb(it.id));
   };
   fill();
-  $$('[data-cat]', el).forEach((b) => { b.onclick = () => { S.cat = b.dataset.cat; localStorageSet('cat', S.cat); renderLibrary(); }; });
+  $$('[data-cat]', el).forEach((x) => { x.onclick = () => { S.cat = x.dataset.cat; localStorageSet('cat', S.cat); renderLibrary(); }; });
+  $$('[data-folder]', el).forEach((x) => { x.onclick = () => { S.folder = x.dataset.folder; renderLibrary(); }; });
+  if ($('#cat-printer')) $('#cat-printer').onchange = (e) => { S.onPrinter = e.target.value; fill(); };
   $('#cat-q').oninput = (e) => { S.q = e.target.value; fill(); };
   const input = $('#file');
   $('#new-model').onclick = () => input.click();
@@ -1111,6 +1128,14 @@ async function renderLibrary() {
   main.ondrop = (e) => { e.preventDefault(); main.classList.remove('drag-over'); if (e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files); };
 }
 
+/** Метки: на каких принтерах модель уже есть. Нажатие — печать на этом принтере. */
+function printerTags(it) {
+  return S.order.filter((id) => (it.printers || {})[id] && S.printers[id]).map((id) => {
+    const on = it.printers[id] === 'on', name = S.printers[id].config.name;
+    return `<button class="ptag ${on ? 'on' : ''}" data-tag="${it.id}" data-pid="${id}" title="${on ? `Файл уже лежит на «${esc(name)}»` : `Нарезка для «${esc(name)}» готова`}. Нажмите, чтобы напечатать">${on ? '🖨' : '✂'} ${esc(name)}</button>`;
+  }).join('');
+}
+
 function catalogCard(it) {
   const s = it.summary || {};
   const mat = s.material_ml ? fmtNum(s.material_ml, 1) + ' мл' : s.material_g ? fmtNum(s.material_g, 1) + ' г' : '';
@@ -1118,33 +1143,61 @@ function catalogCard(it) {
   const meta = [kind, s.time_s ? fmtDur(s.time_s) + (it.kind === 'mesh' ? '*' : '') : '', mat, fmtSize(it.size)].filter(Boolean).join(' · ');
   const thumb = it.has_thumb ? `<img loading="lazy" src="api/library/${it.id}/thumbnail" alt="">`
     : `<div class="cthumb-ph">${it.kind === 'mesh' ? '⏳' : it.kind === 'resin' ? '🧪' : '🧾'}</div>`;
-  const main = it.kind === 'mesh'
-    ? `<button class="btn small primary" data-prep="${it.id}">🛠 Подготовка</button>${isMold(it) ? '' : `<button class="btn small" data-mold="${it.id}" title="Пластиковая форма для литья или опалубка под силикон">🫖 Форма</button>`}`
-    : it.kind !== 'other' ? `<button class="btn small primary" data-send="${it.id}">▶ На печать</button>` : '';
+  const main = it.kind === 'other' ? '' : `<button class="btn small primary" data-send="${it.id}">▶ Печать</button>${it.kind !== 'mesh' ? ''
+    : `<button class="btn small" data-prep="${it.id}">🛠 Подготовка</button>${isMold(it) ? '' : `<button class="btn small" data-mold="${it.id}" title="Пластиковая форма для литья или опалубка под силикон">🫖 Форма</button>`}`}`;
+  const tags = printerTags(it);
   return `<div class="panel citem" data-id="${it.id}">
     <div class="cthumb" data-thumb="${it.id}">${thumb}</div>
     <div class="cbody">
       <div class="cname" title="${esc(it.filename)}">${esc(it.filename)}</div>
-      <div class="small muted">${esc(meta)}</div>
+      <div class="small muted">${it.folder ? `📁 ${esc(it.folder)} · ` : ''}${esc(meta)}${it.for_model ? ` · ${esc(it.for_model)}` : ''}</div>
+      ${tags ? `<div class="ptags">${tags}</div>` : ''}
       ${it.analysis && it.analysis.error ? `<div class="small" style="color:var(--err)">${esc(it.analysis.error)}</div>` : ''}
       <div class="cact">${main}</div>
       <div class="cicons">
         <button class="btn small" data-info="${it.id}" title="Подробности">ℹ</button>
         <button class="btn small" data-cost="${it.id}" title="Стоимость">₸</button>
+        <button class="btn small" data-file="${it.id}" title="Название, папка, нарезки">✎${it.versions && it.versions.length ? ` ${it.versions.length}` : ''}</button>
         <a class="btn small" href="api/library/${it.id}/download" title="Скачать">⬇</a>
         <button class="btn small danger" data-del="${it.id}" title="Удалить">🗑</button></div>
     </div></div>`;
 }
 
-function bindCatalog(box) {
+function bindCatalog(box, byId, folders) {
   $$('[data-send]', box).forEach((b) => { b.onclick = () => sendDialog(b.dataset.send); });
+  $$('[data-tag]', box).forEach((b) => { b.onclick = () => sendDialog(b.dataset.tag, b.dataset.pid); });
   $$('[data-prep]', box).forEach((b) => { b.onclick = () => { S.prepare.id = b.dataset.prep; localStorageSet('prepare_id', S.prepare.id); setTab('models', 'prepare'); }; });
   $$('[data-info]', box).forEach((b) => { b.onclick = () => itemInfo(b.dataset.info); });
   $$('[data-mold]', box).forEach((b) => { b.onclick = () => { moldState().id = b.dataset.mold; localStorageSet('mold_id', b.dataset.mold); setTab('models', 'mold'); }; });
   $$('[data-cost]', box).forEach((b) => { b.onclick = () => { S.calcItem = b.dataset.cost; setTab('models', 'calc'); }; });
+  $$('[data-file]', box).forEach((b) => { b.onclick = () => fileDialog(byId[b.dataset.file], folders); });
   $$('[data-del]', box).forEach((b) => {
-    b.onclick = async () => { if (confirmBox('Удалить файл из каталога?')) { await guard(() => api(`/library/${b.dataset.del}`, { method: 'DELETE' })); renderLibrary(); } };
+    b.onclick = async () => {
+      const n = byId[b.dataset.del].versions.length;
+      if (!confirmBox(`Удалить «${byId[b.dataset.del].filename}» из каталога${n ? ` вместе с её нарезками и копиями (${n})` : ''}? С принтеров файлы не удаляются.`)) return;
+      await guard(() => api(`/library/${b.dataset.del}`, { method: 'DELETE' })); renderLibrary();
+    };
   });
+}
+
+/** Название, папка и что уже нарезано из этой модели. */
+function fileDialog(it, folders) {
+  const stem = it.filename.replace(/(\.gcode)?\.[^.]+$/i, '');
+  const m = modal('Файл в каталоге', `<form class="aw-form"><div class="form form-2">
+      <label class="field">Название<input name="name" value="${esc(stem)}" maxlength="150" required></label>
+      <label class="field">Папка<input name="folder" value="${esc(it.folder || '')}" list="folder-list" maxlength="60" placeholder="без папки"><datalist id="folder-list">${folders.map((f) => `<option>${esc(f)}</option>`).join('')}</datalist></label></div>
+    ${it.versions.length ? `<div><b class="small">Сделано из этой модели</b>${it.versions.map((v) => `<div class="ck-item"><span class="ck-ic">${v.role === 'sliced' ? '✂' : '🛠'}</span>
+      <span class="aw-txt">${v.role === 'sliced' ? `Нарезка: ${esc(v.for_model || 'принтер не указан')}` : 'Исправленная копия'}<span class="small muted">${[v.summary && v.summary.time_s ? fmtDur(v.summary.time_s) : '', fmtSize(v.size), fmtDate(v.uploaded_at)].filter(Boolean).join(' · ')}</span></span>
+      <a class="btn small" href="api/library/${v.id}/download" title="Скачать">⬇</a><button type="button" class="btn small danger" data-vdel="${v.id}" title="Удалить">🗑</button></div>`).join('')}</div>` : ''}
+    <div class="row"><span class="spacer"></span><button class="btn primary">Сохранить</button></div></form>`);
+  const f = $('form', m.el);
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    if (await guard(() => api(`/library/${it.id}`, { method: 'PUT', json: { name: f.elements.name.value, folder: f.elements.folder.value } }), 'Сохранено')) { m.close(); renderLibrary(); }
+  };
+  $$('[data-vdel]', f).forEach((b) => { b.onclick = async () => {
+    if (await guard(() => api(`/library/${b.dataset.vdel}`, { method: 'DELETE' }))) b.closest('.ck-item').remove();
+  }; });
 }
 
 // превью 3D-моделей: рисуются по очереди в браузере и сохраняются на сервере
@@ -1179,7 +1232,7 @@ function uploadFiles(files) {
     const fd = new FormData();
     fd.append('file', file);
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', 'api/library');
+    xhr.open('POST', 'api/library?' + new URLSearchParams({ folder: S.folder || '' }));
     xhr.upload.onprogress = (e) => { if (e.lengthComputable) row.textContent = `⬆ ${file.name}: ${Math.round((e.loaded / e.total) * 100)}%${e.loaded === e.total ? ' — анализ…' : ''}`; };
     xhr.onload = () => {
       if (xhr.status < 300) { row.textContent = `✓ ${file.name}`; } else { row.textContent = `✗ ${file.name}: ${xhr.responseText}`; }
@@ -1520,73 +1573,105 @@ async function itemInfo(id) {
   modal(it.filename, html || '<p class="muted">Нет данных</p>');
 }
 
-async function sendDialog(id) {
-  const it = await api(`/library/${id}`);
-  const list = S.order.map((pid) => S.printers[pid]).filter(Boolean);
-  if (!list.length) { toast('Сначала добавьте принтер', 'error'); return; }
-  if (!S.materials.length) S.materials = await api('/materials');
+const PO_DEFAULT = { repair: true, aggressive: false, merge_bodies: true, fit_rotate: true, scale_to_fit: false, slice: true, tune: true, orient: 'auto', material: 'PLA',
+    supports: 'auto', support_type: 'auto', support_plate_only: false, support_angle: '', resin_supports: 'medium' };
+/** Настройки подготовки, запомненные в браузере. raw — со всеми полями, для формы. */
+function prepOpts(raw = false) {
+  let po = { ...PO_DEFAULT };
+  try { po = { ...PO_DEFAULT, ...JSON.parse(localStorageGet('prep_opts') || '{}') }; } catch { /* по умолчанию */ }
+  if (!raw) { delete po.slice; if (po.support_angle === '') delete po.support_angle; }
+  return po;
+}
+
+const TARGET_TXT = { ready: ['idle', 'готов к печати'], slice: ['printing', 'нарежется сам'], other: ['paused', 'другой принтер'], no: ['offline', 'нельзя'] };
+/** Печать из каталога на любом принтере (или сразу на нескольких). prefer — какой отметить сразу. */
+async function sendDialog(id, prefer = '') {
+  if (!S.order.length) { toast('Сначала добавьте принтер', 'error'); addPrinterWizard(); return; }
+  const m = modal('Печать', '<div class="aw-wait"><span class="spin"></span> Смотрю, на каких принтерах можно напечатать…</div>');
+  const got = await guard(() => Promise.all([api(`/library/${id}`), api(`/library/${id}/targets`), api('/materials')]));
+  if (!got || !m.el.isConnected) { m.close(); return; }
+  const [it, tg_] = got;
+  S.materials = got[2];
+  const T = Object.fromEntries(tg_.targets.map((x) => [x.printer_id, x]));
+  const list = S.order.map((pid) => S.printers[pid]).filter((p) => p && T[p.config.id]);
+  const busy = (p) => ['printing', 'paused', 'preparing'].includes(p.status?.state);
+  const off = (p) => p.status?.state === 'offline';
+  const can = (p) => T[p.config.id].mode !== 'no';
+  const first = list.find((p) => p.config.id === prefer && can(p)) || list.find((p) => T[p.config.id].mode === 'ready' && !busy(p) && !off(p)) ||
+    list.find((p) => can(p) && !busy(p) && !off(p)) || list.find(can);
   const plates = it.analysis?.threemf?.plates || [];
-  const m = modal(`На печать: ${it.filename}`, `
-    <div class="form">
-      <label class="field">Принтер<select name="printer">${list.map((p) => `<option value="${p.config.id}">${esc(p.config.name)} — ${STATE_RU[p.status?.state] || ''}</option>`).join('')}</select></label>
-      ${plates.length > 1 ? `<label class="field">Пластина<select name="plate">${plates.map((p) => `<option value="${p.index}">№${p.index} · ${fmtDur(p.prediction_s)} · ${fmtNum(p.weight_g, 1)} г</option>`).join('')}</select></label>` : ''}
-      <label class="field">Материал (для учёта и стоимости)<select name="material"><option value="">—</option>${S.materials.filter((x) => x.technology !== 'casting').map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select></label>
-    </div>
-    <div id="bambu-opts" class="row" style="margin-top:10px">
-      <label class="row small"><input type="checkbox" name="use_ams" checked> AMS</label>
-      <label class="row small"><input type="checkbox" name="bed_leveling" checked> Калибровка стола</label>
-      <label class="row small"><input type="checkbox" name="flow_cali"> Калибровка потока</label>
-      <label class="row small"><input type="checkbox" name="timelapse"> Таймлапс</label>
-    </div>
-    <div id="elegoo-opts" class="row hidden" style="margin-top:10px">
-      <label class="row small"><input type="checkbox" name="calibration" checked> Автокалибровка</label>
-      <label class="row small"><input type="checkbox" name="tlp"> Таймлапс</label>
-    </div>
-    <div id="warn" class="msg hidden"></div>
-    <div class="row" style="margin-top:14px"><span class="spacer"></span>
-      <button class="btn" id="upload-only">Только загрузить</button>
-      <button class="btn" id="to-queue">В очередь</button>
-      <button class="btn primary" id="go">▶ Загрузить и печатать</button></div>`);
-  const f = m.el;
-  const g = (n) => f.querySelector(`[name="${n}"]`);
-  const upd = () => {
-    const p = S.printers[g('printer').value];
-    $('#bambu-opts', f).classList.toggle('hidden', p.config.kind !== 'bambu');
-    $('#elegoo-opts', f).classList.toggle('hidden', !['elegoo_sdcp', 'elegoo_cc2', 'anycubic_lan'].includes(p.config.kind) || p.config.technology === 'resin');
-    const w = $('#warn', f);
-    const accepts = p.accepts || [];
-    const name = it.filename.toLowerCase();
-    const ok = accepts.some((e) => name.endsWith(e)) || (name.endsWith('.3mf') && accepts.includes('.gcode'));
-    const busy = ['printing', 'paused', 'preparing'].includes(p.status?.state);
-    w.classList.toggle('hidden', ok && !busy && p.status?.state !== 'offline');
-    w.textContent = !ok ? `Этот принтер принимает: ${accepts.join(', ')}` : busy ? 'Принтер сейчас печатает — можно только загрузить файл или поставить в очередь.' : p.status?.state === 'offline' ? 'Принтер не в сети.' : '';
-    const model = (it.analysis?.gcode?.slicer?.printer_model || it.analysis?.threemf?.printer_model || '').toLowerCase();
-    if (ok && model && p.config.model && !model.includes(p.config.model.toLowerCase().replace('bambu lab ', '')) && !p.config.model.toLowerCase().includes(model.replace('bambu lab ', ''))) {
-      w.classList.remove('hidden');
-      w.textContent = `⚠ Файл нарезан для «${model}», а выбран «${p.config.model}». Проверьте совместимость!`;
-    }
-  };
-  g('printer').onchange = upd;
+  const stock = S.materials.filter((x) => x.technology !== 'casting');
+  m.el.innerHTML = `<div class="aw-head">${it.has_thumb || it.kind === 'mesh' ? `<img class="send-thumb" src="api/library/${id}/thumbnail" alt="">` : ''}<div class="aw-txt"><b>${esc(it.filename)}</b>
+      <span class="small muted">${[it.summary?.time_s ? `≈ ${fmtDur(it.summary.time_s)}` : '', it.summary?.material_g ? `${fmtNum(it.summary.material_g, 0)} г` : ''].filter(Boolean).join(' · ')}</span></div></div>
+    <div class="aw-list send-list">${list.map((p) => { const c = p.config, x = T[c.id], [cls, txt] = x.made ? ['idle', 'уже нарезан'] : TARGET_TXT[x.mode];
+    return `<label class="aw-card ${can(p) ? '' : 'is-off'}"><input type="checkbox" value="${c.id}" ${p === first ? 'checked' : ''} ${can(p) ? '' : 'disabled'}>${artImg(c)}
+        <span class="aw-txt"><b>${esc(c.name)}</b><span class="small muted">${esc(STATE_RU[p.status?.state] || '')}${busy(p) && p.status.remaining_s ? `, ещё ${fmtDur(p.status.remaining_s)}` : ''}${x.why ? ` · ${esc(x.why)}` : ''}</span></span>
+        <span class="badge ${cls}">${txt}</span></label>`; }).join('')}</div>
+    <div class="form form-2" style="margin-top:14px">
+      <label class="field">Чем печатаем<select name="material"><option value="">не учитывать на складе</option>${stock.map((x) => `<option value="${x.id}">${esc(x.name)} · ${esc(x.type)} · ${fmtNum(x.remaining_g, 0)} г</option>`).join('')}</select></label>
+      ${plates.length > 1 ? `<label class="field">Пластина<select name="plate">${plates.map((p) => `<option value="${p.index}">№${p.index} · ${fmtDur(p.prediction_s)} · ${fmtNum(p.weight_g, 1)} г</option>`).join('')}</select></label>` : ''}</div>
+    <details class="aw-more"><summary>Параметры запуска</summary><div class="checks" style="margin-top:6px">
+      <label data-for="bambu"><input type="checkbox" name="use_ams" checked> AMS</label>
+      <label data-for="any"><input type="checkbox" name="bed_leveling" checked> Выравнивание стола</label>
+      <label data-for="bambu"><input type="checkbox" name="flow_cali"> Калибровка потока</label>
+      <label data-for="any"><input type="checkbox" name="timelapse"> Таймлапс</label></div></details>
+    <div class="aw-res"></div>
+    <div class="row aw-foot"><button class="btn" id="upload-only">Только загрузить</button><span class="spacer"></span>
+      <button class="btn" id="to-queue">В очередь</button><button class="btn primary" id="go">▶ Напечатать</button></div>`;
+  const f = m.el, out = $('.aw-res', f), g = (n) => $(`[name="${n}"]`, f);
+  const chosen = () => $$('.send-list input:checked', f).map((x) => S.printers[x.value]).filter(Boolean);
+  // материал — тот, что сейчас заправлен в первый выбранный принтер
+  let touched = false;
+  g('material').onchange = () => { touched = true; upd(); };
+  const loaded = (p) => { const s = (p.status?.materials || []); const a = s.find((x) => x.active) || (s.length === 1 ? s[0] : null); return a ? (a.type || '').toUpperCase() : ''; };
+  const matType = () => { const x = stock.find((y) => y.id === +g('material').value); return x ? (x.type || '').toUpperCase() : ''; };
+  function upd() {
+    const ps = chosen();
+    if (!touched && ps.length) { const x = stock.find((y) => (y.type || '').toUpperCase() === loaded(ps[0])); g('material').value = x ? x.id : ''; }
+    const has = (k) => ps.some((p) => k.includes(p.config.kind));
+    $$('[data-for]', f).forEach((el) => el.classList.toggle('hidden', el.dataset.for === 'bambu' ? !has(['bambu']) : !has(['bambu', 'elegoo_sdcp', 'elegoo_cc2', 'anycubic_lan'])));
+    const notes = [];
+    ps.filter((p) => T[p.config.id].mode === 'slice' && !T[p.config.id].made).forEach((p) => notes.push(['good', `Для «${p.config.name}» сначала нарежу модель, обычно это пара минут. В следующий раз возьму готовое.`]));
+    ps.filter((p) => T[p.config.id].mode === 'other').forEach((p) => notes.push(['bad', `Файл нарезан под другой принтер, для «${p.config.name}» это может быть опасно. Добавьте в каталог исходную модель (STL или 3MF): нарежу под него.`]));
+    ps.filter(busy).forEach((p) => notes.push(['warn', `«${p.config.name}» печатает: можно поставить в очередь.`]));
+    ps.filter(off).forEach((p) => notes.push(['warn', `«${p.config.name}» не в сети: можно поставить в очередь.`]));
+    const want = matType();
+    ps.forEach((p) => { const now = loaded(p); if (want && now && !now.startsWith(want) && !want.startsWith(now)) notes.push(['warn', `В «${p.config.name}» сейчас ${now}, а выбран ${want}.`]); });
+    const x = stock.find((y) => y.id === +g('material').value), need = (it.summary?.material_g || 0) * ps.length;
+    if (x && need && x.remaining_g < need) notes.push(['warn', `Материала может не хватить: нужно около ${fmtNum(need, 0)} г, на складе ${fmtNum(x.remaining_g, 0)} г.`]);
+    out.innerHTML = notes.map(([k, s]) => `<div class="aw-${k}" style="font-weight:400">${esc(s)}</div>`).join('');
+    const free = ps.filter((p) => !busy(p) && !off(p) && T[p.config.id].can_start);
+    $('#go', f).disabled = !ps.length || free.length !== ps.length;
+    $('#go', f).textContent = ps.length > 1 ? `▶ Напечатать на ${ps.length}` : '▶ Напечатать';
+    $('#to-queue', f).disabled = !ps.length;
+    $('#upload-only', f).disabled = !ps.length || ps.some(off);
+  }
+  $$('.send-list input', f).forEach((x) => { x.onchange = upd; });
   upd();
-  const opts = () => {
-    const p = S.printers[g('printer').value];
-    if (p.config.kind === 'bambu') return { use_ams: g('use_ams').checked, bed_leveling: g('bed_leveling').checked, flow_cali: g('flow_cali').checked, timelapse: g('timelapse').checked };
-    if (['elegoo_sdcp', 'elegoo_cc2'].includes(p.config.kind)) return { calibration: g('calibration').checked, timelapse: g('tlp').checked };
-    if (p.config.kind === 'anycubic_lan') return { bed_leveling: g('calibration').checked, timelapse: g('tlp').checked };
-    return {};
+  const opts = (p) => {
+    const k = p.config.kind, c = (n) => g(n).checked, prep = { ...prepOpts() };
+    if (matType()) prep.material = matType();
+    const o = k === 'bambu' ? { use_ams: c('use_ams'), bed_leveling: c('bed_leveling'), flow_cali: c('flow_cali'), timelapse: c('timelapse') }
+      : ['elegoo_sdcp', 'elegoo_cc2'].includes(k) ? { calibration: c('bed_leveling'), timelapse: c('timelapse') }
+        : k === 'anycubic_lan' ? { bed_leveling: c('bed_leveling'), timelapse: c('timelapse') } : {};
+    return { ...o, prep };
   };
+  const common = () => ({ plate: g('plate') ? +g('plate').value : 1, material_id: g('material').value ? +g('material').value : null });
   const send = async (start) => {
-    const body = { printer_id: g('printer').value, start, plate: g('plate') ? +g('plate').value : 1, options: opts(), material_id: g('material').value ? +g('material').value : null };
-    if (start && !confirmBox('Убедитесь, что стол принтера свободен и материал заправлен. Запустить печать?')) return;
-    const r = await guard(() => api(`/library/${id}/send`, { method: 'POST', json: body }));
-    if (r) { m.close(); toast('Отправка начата — прогресс на карточке принтера'); setTab('printers'); }
+    const ps = chosen(), risky = ps.filter((p) => T[p.config.id].mode === 'other').map((p) => p.config.name);
+    if (risky.length && !confirmBox(`Файл нарезан под другой принтер. Всё равно отправить на «${risky.join('», «')}»?`)) return;
+    if (start && !confirmBox(`Стол свободен и материал заправлен: ${ps.map((p) => p.config.name).join(', ')}? Запустить печать?`)) return;
+    let ok = 0;
+    for (const p of ps) if (await guard(() => api(`/library/${id}/send`, { method: 'POST', json: { printer_id: p.config.id, start, options: opts(p), ...common() } }))) ok += 1;
+    if (ok) { m.close(); toast('Принято. Ход подготовки и загрузки виден на карточке принтера'); setTab('printers'); }
   };
   $('#go', f).onclick = () => send(true);
   $('#upload-only', f).onclick = () => send(false);
   $('#to-queue', f).onclick = async () => {
-    const o = opts(); o.material_id = g('material').value ? +g('material').value : null;
-    const r = await guard(() => api('/queue', { method: 'POST', json: { library_id: id, printer_id: g('printer').value, plate: g('plate') ? +g('plate').value : 1, options: o, auto_start: false } }), 'Добавлено в очередь');
-    if (r) m.close();
+    const c = common();
+    let ok = 0;
+    for (const p of chosen()) if (await guard(() => api('/queue', { method: 'POST', json: { library_id: id, printer_id: p.config.id, plate: c.plate, options: { ...opts(p), material_id: c.material_id }, auto_start: false } }))) ok += 1;
+    if (ok) { m.close(); toast(`В очереди: ${ok}`, 'ok'); }
   };
 }
 
@@ -1729,10 +1814,7 @@ async function renderPrepare() {
     </div>
   </div>`;
   // настройки автоподготовки — запоминаются в браузере
-  const PO_DEFAULT = { repair: true, aggressive: false, merge_bodies: true, fit_rotate: true, scale_to_fit: false, slice: true, tune: true, orient: 'auto', material: 'PLA',
-    supports: 'auto', support_type: 'auto', support_plate_only: false, support_angle: '', resin_supports: 'medium' };
-  let po = { ...PO_DEFAULT };
-  try { po = { ...PO_DEFAULT, ...JSON.parse(localStorageGet('prep_opts') || '{}') }; } catch { /* по умолчанию */ }
+  const po = prepOpts(true);
   $$('[data-po]').forEach((el) => {
     const k = el.dataset.po;
     if (el.type === 'checkbox') el.checked = !!po[k]; else el.value = po[k];
@@ -1997,7 +2079,7 @@ async function renderCalc() {
 async function renderQueue() {
   const [q, items] = await Promise.all([api('/queue'), api('/library')]);
   const printers = S.order.map((id) => S.printers[id]).filter(Boolean);
-  const printable = items.filter((i) => ['gcode', '3mf', 'resin'].includes(i.kind));
+  const printable = items.filter((i) => i.kind !== 'other' && i.role !== 'prepared' && !(i.source_id && items.some((x) => x.id === i.source_id)));
   view('jobs-q').innerHTML = `<h2>Очередь печати</h2>
     <div class="panel"><div class="row">
       <label class="field">Файл<select id="q-item">${printable.map((i) => `<option value="${i.id}">${esc(i.filename)}</option>`).join('')}</select></label>

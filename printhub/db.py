@@ -16,6 +16,12 @@ CREATE TABLE IF NOT EXISTS printers (
     id TEXT PRIMARY KEY,
     data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS printer_files (    -- что лежит в памяти принтеров (по последнему просмотру)
+    printer_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (printer_id, path)
+);
 CREATE TABLE IF NOT EXISTS known_printers (   -- удалённые из списка: добавят снова — код вводить не придётся
     key TEXT PRIMARY KEY,
     data TEXT NOT NULL
@@ -83,6 +89,11 @@ CREATE TABLE IF NOT EXISTS queue (
 JOB_COLUMNS = {"plate": "INTEGER DEFAULT 1", "queue_id": "INTEGER", "seen_at": "REAL", "eta_at": "REAL",
                "progress": "REAL"}
 
+# каталог: папка; из какой модели получен файл, что это (prepared — исправленная модель, sliced — нарезка),
+# под какую модель принтера и с какими настройками
+LIBRARY_COLUMNS = {"folder": "TEXT DEFAULT ''", "source_id": "TEXT DEFAULT ''", "role": "TEXT DEFAULT ''",
+                   "for_model": "TEXT DEFAULT ''", "slice_key": "TEXT DEFAULT ''"}
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "currency": "₸",
     "electricity_price": 6.0,          # за кВт·ч
@@ -119,10 +130,11 @@ class Database:
         self.conn.row_factory = sqlite3.Row
         with self._lock:
             self.conn.executescript(SCHEMA)
-            have = {r["name"] for r in self.conn.execute("PRAGMA table_info(jobs)")}
-            for col, typ in JOB_COLUMNS.items():         # базы прежних версий
-                if col not in have:
-                    self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {typ}")
+            for table, cols in (("jobs", JOB_COLUMNS), ("library", LIBRARY_COLUMNS)):
+                have = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+                for col, typ in cols.items():         # базы прежних версий
+                    if col not in have:
+                        self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
             self.conn.commit()
 
     # ---------------------------------------------------------- утилиты
@@ -202,6 +214,7 @@ class Database:
                 self._exec("INSERT INTO known_printers(key, data) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET data=excluded.data",
                            (k, json.dumps(cfg.to_dict(), ensure_ascii=False)))
         self._exec("DELETE FROM printers WHERE id=?", (pid,))
+        self._exec("DELETE FROM printer_files WHERE printer_id=?", (pid,))
 
     # ---------------------------------------------------------- настройки
     def get_settings(self) -> dict[str, Any]:
@@ -259,12 +272,24 @@ class Database:
 
     # ---------------------------------------------------------- библиотека
     def add_library_item(self, item: dict[str, Any]) -> None:
-        self._exec("INSERT OR REPLACE INTO library(id, filename, stored_path, kind, technology, size, uploaded_at, analysis, thumbnail, notes) "
-                   "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        self._exec("INSERT OR REPLACE INTO library(id, filename, stored_path, kind, technology, size, uploaded_at, analysis, "
+                   "thumbnail, notes, folder, source_id, role, for_model, slice_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (item["id"], item["filename"], item["stored_path"], item["kind"], item.get("technology", ""),
                     item.get("size"), item.get("uploaded_at", time.time()),
                     json.dumps(item.get("analysis") or {}, ensure_ascii=False), item.get("thumbnail", ""),
-                    item.get("notes", "")))
+                    item.get("notes", ""), *(item.get(c) or "" for c in LIBRARY_COLUMNS)))
+
+    def update_library_item(self, lid: str, **fields: Any) -> None:
+        cols = [c for c in fields if c in ("filename", "stored_path", *LIBRARY_COLUMNS)]
+        if cols:
+            self._exec(f"UPDATE library SET {', '.join(c + '=?' for c in cols)} WHERE id=?",
+                       tuple(fields[c] for c in cols) + (lid,))
+
+    def library_versions(self, source_id: str) -> list[dict[str, Any]]:
+        """Файлы, полученные из этой модели (исправленные копии и нарезки), новые — первыми."""
+        rows = self._all("SELECT id, filename, stored_path, kind, role, for_model, slice_key, size, uploaded_at FROM library "
+                         "WHERE source_id=? ORDER BY uploaded_at DESC", (source_id,))
+        return [r for r in rows if Path(r["stored_path"]).is_file()]
 
     def update_library_analysis(self, lid: str, analysis: dict[str, Any], thumbnail: Optional[str] = None) -> None:
         if thumbnail is None:
@@ -274,7 +299,7 @@ class Database:
                        (json.dumps(analysis, ensure_ascii=False), thumbnail, lid))
 
     def list_library(self) -> list[dict[str, Any]]:
-        rows = self._all("SELECT id, filename, kind, technology, size, uploaded_at, analysis, notes, "
+        rows = self._all("SELECT id, filename, kind, technology, size, uploaded_at, analysis, notes, folder, source_id, role, for_model, "
                          "length(thumbnail) > 0 AS has_thumb FROM library ORDER BY uploaded_at DESC")
         for r in rows:
             r["analysis"] = json.loads(r["analysis"] or "{}")
@@ -296,6 +321,32 @@ class Database:
         r = self.get_library_item(lid)
         self._exec("DELETE FROM library WHERE id=?", (lid,))
         return r
+
+    # ---------------------------------------------------------- файлы на принтерах
+    def printer_files(self) -> dict[str, set[str]]:
+        """{принтер: имена файлов в его памяти}."""
+        out: dict[str, set[str]] = {}
+        for r in self._all("SELECT printer_id, name FROM printer_files"):
+            out.setdefault(r["printer_id"], set()).add(r["name"])
+        return out
+
+    def set_printer_files(self, pid: str, files: list[tuple[str, str]]) -> bool:
+        """Полный список (путь, имя) с принтера. True — список изменился."""
+        with self._lock:
+            old = {(r["path"], r["name"]) for r in self._all("SELECT path, name FROM printer_files WHERE printer_id=?", (pid,))}
+            if old == set(files):
+                return False
+            self.conn.execute("DELETE FROM printer_files WHERE printer_id=?", (pid,))
+            self.conn.executemany("INSERT OR REPLACE INTO printer_files(printer_id, path, name) VALUES(?,?,?)",
+                                  [(pid, p, n) for p, n in files])
+            self.conn.commit()
+            return True
+
+    def add_printer_file(self, pid: str, path: str, name: str) -> None:
+        self._exec("INSERT OR REPLACE INTO printer_files(printer_id, path, name) VALUES(?,?,?)", (pid, path, name))
+
+    def drop_printer_file(self, pid: str, path: str) -> None:
+        self._exec("DELETE FROM printer_files WHERE printer_id=? AND path=?", (pid, path))
 
     # ---------------------------------------------------------- история
     def start_job(self, printer_id: str, printer_name: str, filename: str, library_id: str = "",

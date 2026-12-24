@@ -42,8 +42,8 @@ from .tunnel import Tunnel
 from .discovery import default_subnet, discover_all, parse_subnet
 from .drivers import all_driver_classes, get_driver_class
 from .drivers.base import DriverError, NotSupported
-from .library import analyze_path, detect_kind, safe_filename, store_upload
-from .manager import PrinterManager, summarize_analysis
+from .library import analyze_path, safe_filename, store_upload
+from .manager import PrinterManager, _file_model as file_model, _same_model as same_model, summarize_analysis
 from .models import FileEntry, PrinterConfig
 from .previews import PreviewCache
 from . import production as prodmod
@@ -72,7 +72,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
 
     updater = Updater(data, db.get_settings,
                       is_busy=lambda: app.state.working > 0 or
-                      any(t.get("status") in ("uploading", "starting") for t in mgr.transfers.values()),
+                      any(t.get("status") in ("slicing", "uploading", "starting") for t in mgr.transfers.values()),
                       broadcast=mgr.broadcast)
 
     @asynccontextmanager
@@ -425,7 +425,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
     @app.get("/api/printers/{pid}/files")
     async def printer_files(pid: str) -> list[dict[str, Any]]:
         try:
-            files = await asyncio.wait_for(mgr.get(pid).list_files(), 30)
+            files = await asyncio.wait_for(mgr.list_files(pid), 30)
             return [f.__dict__ for f in files]
         except asyncio.TimeoutError as e:
             raise HTTPException(504, "Принтер не ответил") from e
@@ -528,6 +528,8 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
     async def printer_delete_file(pid: str, path: str = Query(...)) -> dict[str, Any]:
         try:
             await mgr.get(pid).delete_file(path)
+            db.drop_printer_file(pid, path)
+            await mgr.broadcast({"type": "library_changed"})
             return {"ok": True}
         except Exception as e:  # noqa: BLE001
             raise err(e) from e
@@ -577,7 +579,9 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
     @app.get("/api/library")
     async def library() -> list[dict[str, Any]]:
         items = db.list_library()
+        where = mgr.where(items)
         for it in items:
+            it["printers"] = where.get(it["id"], {})
             it["summary"] = summarize_analysis(it["analysis"])
             a = it["analysis"]
             it["analysis"] = {k: a[k] for k in ("kind", "technology", "error") if k in a}
@@ -601,11 +605,15 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         return res
 
     @app.post("/api/library")
-    async def library_upload(file: UploadFile = File(...), printer_id: str = Query("")) -> dict[str, Any]:
+    async def library_upload(file: UploadFile = File(...), printer_id: str = Query(""), folder: str = Query("")) -> dict[str, Any]:
         fd, tmp = tempfile.mkstemp(dir=data)
         with os.fdopen(fd, "wb") as out:
             shutil.copyfileobj(file.file, out, 1 << 20)
-        return await add_to_library(tmp, file.filename or "file", printer_id)
+        item = await add_to_library(tmp, file.filename or "file", printer_id)
+        if folder.strip():
+            db.update_library_item(item["id"], folder=" ".join(folder.split())[:60])
+            item["folder"] = " ".join(folder.split())[:60]
+        return item
 
     @app.get("/api/library/{lid}")
     async def library_item(lid: str) -> dict[str, Any]:
@@ -618,11 +626,130 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
 
     @app.delete("/api/library/{lid}")
     async def library_delete(lid: str) -> dict[str, Any]:
-        it = db.delete_library_item(lid)
-        if it:
-            shutil.rmtree(Path(it["stored_path"]).parent, ignore_errors=True)
+        for v in db.library_versions(lid):          # вместе с моделью уходят её копии и нарезки
+            remove_item(v["id"])
+        remove_item(lid)
         await mgr.broadcast({"type": "library_changed"})
         return {"ok": True}
+
+    def remove_item(lid: str) -> None:
+        it = db.delete_library_item(lid)
+        folder = Path(it["stored_path"]).parent if it else None
+        if folder and folder.parent == mgr.library_dir and folder.name == lid:      # только своя папка этого файла
+            shutil.rmtree(folder, ignore_errors=True)
+
+    @app.put("/api/library/{lid}")
+    async def library_update(lid: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Переименовать файл или переложить в папку (вместе с его нарезками)."""
+        it = db.get_library_item(lid)
+        if not it:
+            raise HTTPException(404, "Файл не найден")
+        if "name" in body:
+            low = it["filename"].lower()
+            ext = next((e for e in (".gcode.3mf",) if low.endswith(e)), Path(low).suffix)
+            stem = str(body["name"] or "").strip()
+            if stem.lower().endswith(ext):
+                stem = stem[:-len(ext)] if ext else stem
+            stem = safe_filename(stem) if stem.strip(" .") else ""
+            if not stem:
+                raise HTTPException(400, "Введите название")
+            old = Path(it["stored_path"])
+            new = old.with_name(stem + ext)
+            if new != old:
+                if new.exists():
+                    raise HTTPException(400, "Файл с таким названием уже лежит рядом")
+                os.replace(old, new)
+                db.update_library_item(lid, filename=new.name, stored_path=str(new))
+        if "folder" in body:
+            folder = " ".join(str(body["folder"] or "").split())[:60]
+            for x in [lid] + [v["id"] for v in db.library_versions(lid)]:
+                db.update_library_item(x, folder=folder)
+        await mgr.broadcast({"type": "library_changed"})
+        return await library_item(lid)
+
+    @app.get("/api/library/{lid}/targets")
+    async def library_targets(lid: str) -> dict[str, Any]:
+        """Для каждого принтера: можно ли напечатать этот файл и что для этого нужно.
+        ready — есть готовый файл; slice — нарежем сами; other — файл под другой принтер, исходной модели нет; no — нельзя."""
+        it = db.get_library_item(lid)
+        if not it:
+            raise HTTPException(404, "Файл не найден")
+        src = await asyncio.to_thread(mgr.source_of, it)
+        versions = [v for v in db.library_versions(origin(it)) if v["role"] == "sliced"]
+        size = (((src or {}).get("analysis") or {}).get("mesh") or {}).get("size_mm") or []
+        out = []
+        for cfg in db.list_printers():
+            drv = mgr.drivers.get(cfg.id)
+            if not drv:
+                continue
+            mode, why = "no", ""
+            ready = mgr.ready_for(drv, it)
+            caps = drv.capabilities()
+            made = next((v for v in versions if cfg.model and same_model(v["for_model"], cfg.model)), None)
+            if not caps.upload:
+                why = "этот принтер не принимает файлы по сети"
+            elif ready:
+                mode = "ready"
+            elif ready is None:
+                mode, why = "ready", "файл не говорит, под какой принтер нарезан: проверьте сами"
+            elif src is not None:
+                why = await cannot_slice(cfg)
+                bv = [v for v in cfg.build_volume if v]
+                if not why and len(size) == 3 and len(bv) == 3 and any(a > b for a, b in zip(sorted(size), sorted(bv))):
+                    why = "модель больше области печати"
+                mode = "no" if why else "slice"
+            elif it["kind"] != "mesh" and it["filename"].lower().endswith(tuple(drv.accepted_extensions()) + ((".3mf",) if ".gcode" in drv.accepted_extensions() else ())):
+                mode, why = "other", f"нарезан под {file_model(it)}, исходной модели в каталоге нет"
+            else:
+                why = "принимает другие файлы: " + ", ".join(drv.accepted_extensions()[:3])
+            out.append({"printer_id": cfg.id, "mode": mode, "why": why, "can_start": caps.start, "made": bool(mode == "slice" and made)})
+        return {"targets": out, "source_id": src["id"] if src else ""}
+
+    profile_cache: dict[tuple[str, ...], tuple[float, str]] = {}
+
+    async def cannot_slice(cfg: PrinterConfig) -> str:
+        """Почему не можем нарезать под этот принтер сами ('' — можем). Профили слайсера читаются долго — помним 10 минут."""
+        s = db.get_settings()
+        if cfg.technology == "resin":
+            ok = slicermod.find_uvtools(s.get("uvtools_path", "")) and slicermod.find_prusaslicer(s.get("prusaslicer_path", ""))
+            return "" if ok else "для смолы нужны PrusaSlicer и UVtools"
+        if not slicermod.find_slicers(s.get("slicer_path", "")):
+            return "установите OrcaSlicer или Bambu Studio — программа будет нарезать сама"
+        if not cfg.model:
+            return "укажите модель в настройках принтера"
+        k = (s.get("slicer_path", ""), s.get("slicer_profiles_dir", ""), cfg.model)
+        if k not in profile_cache or time.monotonic() - profile_cache[k][0] > 600:
+            prof = await asyncio.to_thread(slicermod.slicer_for, k[0], k[1], cfg.model)
+            profile_cache[k] = (time.monotonic(), "" if not prof.get("error") else
+                                f"в слайсере нет профиля «{cfg.model}»: проверьте модель в настройках принтера или установите OrcaSlicer")
+        return profile_cache[k][1]
+
+    slicing = asyncio.Lock()          # слайсер занимает весь процессор: режем по одному
+
+    async def slice_for(item: dict[str, Any], drv: Any, o: dict[str, Any]) -> dict[str, Any]:
+        """Файл каталога, готовый для этого принтера: прежняя нарезка с теми же настройками или новая."""
+        src = await asyncio.to_thread(mgr.source_of, item)
+        if not src:
+            raise DriverError("В каталоге нет исходной модели — нарезать под этот принтер не из чего")
+        cfg = drv.cfg
+        o = dict(o)
+        force = o.pop("force", False)
+        if src["filename"].lower().endswith(("_opalubka.3mf", "_forma.3mf")):     # детали формы уже разложены как надо
+            o.update(orient="none", merge_bodies=False, fit_rotate=False, scale_to_fit=False)
+        async with slicing:
+            key = slice_key(src, o)
+            for v in db.library_versions(origin(src)):
+                if v["role"] == "sliced" and v["slice_key"] == key and cfg.model and same_model(v["for_model"], cfg.model):
+                    return db.get_library_item(v["id"]) or {}
+            res = await prepare_model(src["id"], cfg, {**o, "slice": True})
+        bad = [f["text"] for f in (res.get("check") or {}).get("findings") or [] if f["severity"] == "error"]
+        if not res.get("sliced_item_id"):
+            fail = next((s["detail"] for s in reversed(res["steps"]) if not s["ok"]), "") or "; ".join(bad)
+            raise DriverError(f"Не получилось подготовить модель: {fail or 'откройте «Подготовка» и посмотрите, что не так'}")
+        if bad and not force:
+            raise DriverError(f"Печать не начата. {bad[0]}. Нарезка сохранена, посмотрите модель в «Подготовке»")
+        return db.get_library_item(res["sliced_item_id"]) or {}
+    mgr.slice_for = slice_for
 
     @app.get("/api/library/{lid}/download")
     async def library_download(lid: str) -> FileResponse:
@@ -679,11 +806,11 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         return sorted(mgr.transfers.values(), key=lambda t: t["id"])[-50:]
 
     # ------------------------------------------------------------------ подготовка модели
-    def load_item_mesh(lid: str) -> tuple[dict[str, Any], Any]:
+    def load_item_mesh(lid: str, inside_3mf: bool = False) -> tuple[dict[str, Any], Any]:
         it = db.get_library_item(lid)
         if not it:
             raise HTTPException(404, "Файл не найден")
-        if it["kind"] != "mesh":
+        if it["kind"] != "mesh" and not (inside_3mf and it["kind"] == "3mf"):
             raise HTTPException(400, "Это не 3D-модель")
         m = meshmod.load_mesh(it["stored_path"], file_type=Path(it["filename"]).suffix.lstrip(".").lower())
         return it, m
@@ -737,6 +864,11 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         opts = await asyncio.to_thread(meshmod.suggest_orientations, m, goal)
         return [o.__dict__ for o in opts]
 
+    def origin(it: dict[str, Any]) -> str:
+        """Исходная модель каталога: копия копии всё равно относится к ней."""
+        src = it.get("source_id") or ""
+        return src if src and db.get_library_item(src) else it["id"]
+
     def save_mesh_version(it: dict[str, Any], m: Any, suffix: str, replace: bool,
                           bv: Optional[list[float]]) -> dict[str, Any]:
         stem = Path(it["filename"]).stem
@@ -752,6 +884,8 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
                 f.write(data_)
             new = store_upload(tmp, f"{stem}{suffix}.{fmt}", mgr.library_dir)
             new["kind"] = "mesh"
+            new.update(folder=it.get("folder") or "", source_id=origin(it) if suffix == "_ready" else "",
+                       role="prepared" if suffix == "_ready" else "")
         analysis, _ = analyze_path(new["stored_path"], new["filename"], bv)
         new["analysis"] = analysis
         new["kind"] = "mesh"
@@ -985,17 +1119,31 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
 
     @app.post("/api/library/{lid}/prepare")
     async def prepare_item(lid: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
-        """Одна кнопка: ремонт → ориентация → размещение → нарезка под выбранный принтер."""
-        it, m = await asyncio.to_thread(load_item_mesh, lid)
         cfg = db.get_printer(body.get("printer_id", "")) if body.get("printer_id") else None
+        return await prepare_model(lid, cfg, body.get("options") or {})
+
+    def slice_key(it: dict[str, Any], o: dict[str, Any]) -> str:
+        """Отпечаток «эта модель с этими настройками»: совпал — режем один раз, дальше берём готовое."""
+        import hashlib
+        used = {k: v for k, v in sorted(o.items()) if k not in ("slice", "force") and v not in (None, "")}
+        used.setdefault("material", "PLA")
+        return hashlib.sha1(json.dumps([it["id"], it.get("size"), it.get("uploaded_at"), used], ensure_ascii=False,
+                                       default=str).encode()).hexdigest()[:16]
+
+    async def prepare_model(lid: str, cfg: Optional[PrinterConfig], o: dict[str, Any]) -> dict[str, Any]:
+        """Одна кнопка: ремонт → ориентация → размещение → нарезка под выбранный принтер."""
+        it, m = await asyncio.to_thread(load_item_mesh, lid, True)
         bv = cfg.build_volume if cfg and any(cfg.build_volume) else None
-        o = body.get("options") or {}
         popts = meshmod.PrepareOptions(**{k: v for k, v in o.items() if k in meshmod.PrepareOptions.__dataclass_fields__})
         try:
             m2, steps, rep = await asyncio.to_thread(meshmod.auto_prepare, m, bv, popts)
         except Exception as e:  # noqa: BLE001
             raise err(e) from e
+        old = [v for v in db.library_versions(origin(it)) if v["role"] == "prepared"]
         new = await asyncio.to_thread(save_mesh_version, it, m2, "_ready", False, bv)
+        for v in old:                    # прежняя исправленная копия этой модели заменена новой
+            if v["id"] != it["id"]:
+                remove_item(v["id"])
         tech = cfg.technology if cfg else "fdm"
         check = await print_check(m2, tech, str(o.get("material") or "PLA"))
         if tech == "resin":
@@ -1046,7 +1194,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
                     steps.append({"step": "Нарезка", "ok": False, "detail": "слайсер не найден — установите OrcaSlicer "
                                   "(или нарежьте модель в своём слайсере и загрузите G-code / 3MF)"})
                     return result
-                prof = await asyncio.to_thread(slicermod.auto_profiles, s.get("slicer_path", ""),
+                prof = await asyncio.to_thread(slicermod.slicer_for, s.get("slicer_path", ""),
                                                s.get("slicer_profiles_dir", ""), model, o.get("material") or "PLA")
                 machine = o.get("machine") or (prof.get("machine") or {}).get("path")
                 process = o.get("process") or (prof.get("process") or {}).get("path")
@@ -1055,9 +1203,9 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
                     steps.append({"step": "Нарезка", "ok": False, "detail": prof.get("error") or "профили не выбраны"})
                     return result
                 out, _log = await slicermod.slice_with_orca(
-                    s.get("slicer_path", ""), new["stored_path"], machine=machine, process=process,
+                    prof["slicer"], new["stored_path"], machine=machine, process=process,
                     filaments=[filament] if filament else [], work_dir=str(data / "slicing"), arrange=False,
-                    orient=False, profiles_dir=s.get("slicer_profiles_dir", ""),
+                    orient=False, profiles_dir=prof["profiles_dir"],
                     bed_type=o.get("bed_type") if o.get("bed_type") is not None else prof.get("bed_type", ""),
                     process_overrides=sup_ov)
                 fname = f"{Path(it['filename']).stem}.gcode.3mf"
@@ -1068,7 +1216,8 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
             return result
         sliced = store_upload(out, fname, mgr.library_dir)
         analysis, thumb = await asyncio.to_thread(analyze_path, sliced["stored_path"], sliced["filename"])
-        sliced.update(kind=analysis["kind"], technology=tech, analysis=analysis, thumbnail=thumb)
+        sliced.update(kind=analysis["kind"], technology=tech, analysis=analysis, thumbnail=thumb, role="sliced",
+                      folder=it.get("folder") or "", source_id=origin(it), for_model=model, slice_key=slice_key(it, o))
         db.add_library_item(sliced)
         summ = summarize_analysis(analysis)
         steps.append({"step": "Нарезка", "ok": True, "detail": "файл для печати готов"})

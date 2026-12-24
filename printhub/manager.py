@@ -11,7 +11,7 @@ import time
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 from .analysis.cost import calc_cost
 from .analysis.gcode import format_duration
@@ -34,6 +34,7 @@ OFFLINE_NOTIFY_S = 180.0      # короткие обрывы Wi-Fi не пов�
 SEEN_EVERY_S = 30.0
 USAGE_DELAY_S = 20.0          # граммы чужого задания читаем с принтера не сразу: сначала пусть уйдёт очередь
 BACKUP_CHECK_S = 3600.0
+FILES_EVERY_S = 1800.0        # как часто сверять, какие файлы лежат на принтерах (только пока не печатают)
 
 
 class CameraHub:
@@ -125,11 +126,16 @@ class PrinterManager:
         self._seen_at: dict[str, float] = {}
         self._learned: dict[str, tuple[str, str]] = {}      # серийный номер и модель, уже записанные в базу
         self._lost: dict[str, asyncio.Task] = {}
+        # заполняет app.py: нарезать модель под принтер — (файл каталога, драйвер, настройки) → готовый файл каталога
+        self.slice_for: Optional[Callable[[dict[str, Any], PrinterDriver, dict[str, Any]], Awaitable[dict[str, Any]]]] = None
+        self._geometry: dict[str, bool] = {}
+        self._files_at: dict[str, float] = {}
 
     # ------------------------------------------------------------------ жизненный цикл
     async def start(self) -> None:
         self.db.recover_queue()
         self._spawn(self._backup_loop())
+        self._spawn(self._files_loop())
         for cfg in self.db.list_printers():
             if cfg.enabled:
                 await self.add_driver(cfg)
@@ -140,6 +146,50 @@ class PrinterManager:
         self.drivers.clear()
         for t in list(self._bg):
             t.cancel()
+
+    async def _files_loop(self) -> None:
+        """Метки «уже на принтере» в каталоге: иногда просматриваем память свободных принтеров, по одному."""
+        while True:
+            await asyncio.sleep(20)
+            for pid, drv in list(self.drivers.items()):
+                free = drv.status.state in (PrinterState.IDLE, PrinterState.FINISHED, PrinterState.CANCELLED)
+                if not free or not drv.capabilities().files or time.monotonic() < self._files_at.get(pid, 0.0):
+                    continue
+                self._files_at[pid] = time.monotonic() + FILES_EVERY_S
+                try:
+                    await asyncio.wait_for(self.list_files(pid), 60)
+                except Exception as e:  # noqa: BLE001
+                    log.info("%s: список файлов не прочитан: %s", drv.cfg.name, str(e) or type(e).__name__)
+
+    async def list_files(self, pid: str) -> list[FileEntry]:
+        """Файлы в памяти принтера; заодно обновляются метки в каталоге."""
+        files = await self.get(pid).list_files()
+        self._files_at[pid] = time.monotonic() + FILES_EVERY_S
+        if self.db.set_printer_files(pid, [(f.path, f.name) for f in files if not f.is_dir]):
+            await self.broadcast({"type": "library_changed"})
+        return files
+
+    def where(self, items: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+        """Для каждой карточки каталога — на каких принтерах она уже есть: {файл: {принтер: on | ready}}.
+        on — файл лежит в памяти принтера; ready — нарезка под этот принтер готова в каталоге."""
+        stored = {pid: {re.sub(r"plate\d+$", "", _norm_name(n)) for n in names} for pid, names in self.db.printer_files().items()}
+        family: dict[str, list[dict[str, Any]]] = {}
+        ids = {it["id"] for it in items}
+        for it in items:
+            family.setdefault(it["id"], []).append(it)
+            if it.get("source_id") in ids:
+                family.setdefault(it["source_id"], []).append(it)
+        out: dict[str, dict[str, str]] = {}
+        for lid, group in family.items():
+            names = {n for it in group if it.get("role") != "prepared" and (n := _norm_name(it["filename"]))}
+            tags = {}
+            for pid, drv in self.drivers.items():
+                if names & stored.get(pid, set()):
+                    tags[pid] = "on"
+                elif any(it["kind"] != "mesh" and self.ready_for(drv, it) for it in group):
+                    tags[pid] = "ready"
+            out[lid] = tags
+        return out
 
     async def _backup_loop(self) -> None:
         while True:
@@ -498,6 +548,33 @@ class PrinterManager:
             raise DriverError("Это 3D-модель, а не файл для печати. Нарежьте её в слайсере (вкладка «Подготовка»).")
         raise DriverError(f"Принтер {drv.cfg.name} принимает файлы: {', '.join(accepts)}")
 
+    def source_of(self, item: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """3D-модель, из которой можно нарезать этот файл заново: он сам, его исходник или проект 3MF с моделью внутри."""
+        if item["kind"] == "mesh":
+            return item
+        if item.get("source_id"):
+            src = self.db.get_library_item(item["source_id"])
+            if src and src["kind"] == "mesh":
+                return src
+        t = (item.get("analysis") or {}).get("threemf") or {}
+        if item["kind"] == "3mf" and len(t.get("plates") or []) <= 1:       # на нескольких пластинах модели перепутались бы
+            if item["id"] not in self._geometry:
+                self._geometry[item["id"]] = _has_triangles(item["stored_path"])
+            return item if self._geometry[item["id"]] else None
+        return None
+
+    def ready_for(self, drv: PrinterDriver, item: dict[str, Any]) -> Optional[bool]:
+        """Файл можно печатать на этом принтере как есть? True — да; None — формат подходит, но под какой принтер
+        нарезан, неизвестно; False — нарезан под другой принтер или формат не тот."""
+        accepts = tuple(e.lower() for e in drv.accepted_extensions())
+        low = item["filename"].lower()
+        if item["kind"] == "mesh" or not (low.endswith(accepts) or (low.endswith(".3mf") and ".gcode" in accepts)):
+            return False
+        model = _file_model(item)
+        if not model or not _model_names(drv.cfg.model):
+            return None
+        return _same_model(model, drv.cfg.model)
+
     async def send_file(self, pid: str, library_id: str, start: bool = True, plate: int = 1,
                         options: Optional[dict[str, Any]] = None, material_id: Optional[int] = None,
                         queue_id: Optional[int] = None) -> str:
@@ -505,18 +582,49 @@ class PrinterManager:
         item = self.db.get_library_item(library_id)
         if not item:
             raise KeyError(library_id)
-        local, remote, is_tmp = self.prepare_file_for(drv, item, plate)
+        options = dict(options or {})
+        prep = options.pop("prep", None) or {}
         if start and drv.status.state in ACTIVE_STATES:
-            if is_tmp:
-                os.unlink(local)
             raise DriverError("Принтер уже печатает")
+        # модель или файл под другой принтер: сначала нарезать под этот (если есть из чего)
+        cut = self.slice_for is not None and self.ready_for(drv, item) is False and self.source_of(item) is not None
+        local, remote, is_tmp = ("", item["filename"], False) if cut else self.prepare_file_for(drv, item, plate)
         tid = uuid.uuid4().hex[:10]
         tr = {"id": tid, "printer_id": pid, "printer_name": drv.cfg.name, "filename": remote, "sent": 0,
-              "total": os.path.getsize(local), "status": "uploading", "error": "", "start": start}
+              "total": 0 if cut else os.path.getsize(local), "status": "slicing" if cut else "uploading", "error": "", "start": start}
         self.transfers[tid] = tr
-        self._spawn(self._do_send(drv, tr, local, remote, is_tmp, item, start, plate, options or {}, material_id, queue_id))
+        if cut:
+            self._spawn(self._cut_and_send(drv, tr, item, start, prep, options, material_id, queue_id))
+        else:
+            self._spawn(self._do_send(drv, tr, local, remote, is_tmp, item, start, plate, options, material_id, queue_id))
         await self.broadcast({"type": "transfer", "transfer": tr})
         return tid
+
+    async def _cut_and_send(self, drv: PrinterDriver, tr: dict[str, Any], item: dict[str, Any], start: bool,
+                            prep: dict[str, Any], options: dict[str, Any], material_id: Optional[int],
+                            queue_id: Optional[int]) -> None:
+        """Нарезать под этот принтер (или взять готовую нарезку) и отправить."""
+        try:
+            assert self.slice_for is not None
+            ready = await self.slice_for(item, drv, prep)
+            if self.drivers.get(drv.cfg.id) is None:
+                raise DriverError("Принтер удалён из списка")
+            drv = self.drivers[drv.cfg.id]                   # пока резали, принтер могли перенастроить
+            if start and drv.status.state in ACTIVE_STATES:
+                raise DriverError("Пока готовился файл, принтер начал другую печать. Нарезка сохранена в каталоге")
+            local, remote, is_tmp = self.prepare_file_for(drv, ready, 1)
+        except Exception as e:  # noqa: BLE001
+            tr["status"], tr["error"] = "error", str(e) or type(e).__name__
+            log.warning("подготовка %s для %s: %s", item["filename"], drv.cfg.name, tr["error"])
+            if queue_id:
+                self.db.update_queue(queue_id, status="failed", message=tr["error"])
+                self.ready_flags[drv.cfg.id] = True          # печать не начиналась — стол по-прежнему свободен
+                await self.broadcast({"type": "queue_changed"})
+            await self.broadcast({"type": "transfer", "transfer": dict(tr)})
+            return
+        tr.update(filename=remote, total=os.path.getsize(local), status="uploading")
+        await self.broadcast({"type": "transfer", "transfer": dict(tr)})
+        await self._do_send(drv, tr, local, remote, is_tmp, ready, start, 1, options, material_id, queue_id)
 
     async def _do_send(self, drv: PrinterDriver, tr: dict[str, Any], local: str, remote: str, is_tmp: bool,
                        item: dict[str, Any], start: bool, plate: int, options: dict[str, Any],
@@ -536,6 +644,8 @@ class PrinterManager:
             remote_path = await drv.upload(local, remote, progress)
             tr["sent"] = tr["total"]
             uploaded = True
+            self.db.add_printer_file(drv.cfg.id, remote_path, os.path.basename(remote_path))
+            await self.broadcast({"type": "library_changed"})
             if queue_id:
                 self.db.update_queue(queue_id, status="uploaded", message="Файл загружен")
             if start:
@@ -627,12 +737,10 @@ class PrinterManager:
     def fits(drv: PrinterDriver, item: dict[str, Any]) -> bool:
         """Можно ли отдать файл этому принтеру без вопросов: файл нарезан именно под его модель.
         G-code от другой модели опасен (размер стола, стартовый код), поэтому при сомнении — нет."""
-        a = item.get("analysis") or {}
-        model = (a.get("threemf") or {}).get("printer_model") or \
-            ((a.get("gcode") or {}).get("slicer") or {}).get("printer_model") or (a.get("resin") or {}).get("machine") or ""
+        model = _file_model(item)
         accepts = tuple(e.lower() for e in drv.accepted_extensions())
         low = item["filename"].lower()
-        return bool(model) and _norm_model(model) == _norm_model(drv.cfg.model) and \
+        return bool(model) and _same_model(model, drv.cfg.model) and \
             (low.endswith(accepts) or (low.endswith(".3mf") and ".gcode" in accepts))
 
     def suggest_printer(self, item: dict[str, Any]) -> str:
@@ -646,9 +754,50 @@ def _norm_model(s: str) -> str:
     return re.sub(r"[\s_\-]+", "", s)
 
 
+def _file_model(item: dict[str, Any]) -> str:
+    """Под какую модель принтера нарезан файл ('' — неизвестно)."""
+    a = item.get("analysis") or {}
+    return item.get("for_model") or (a.get("threemf") or {}).get("printer_model") or \
+        ((a.get("gcode") or {}).get("slicer") or {}).get("printer_model") or (a.get("resin") or {}).get("machine") or ""
+
+
+def _model_names(s: str) -> set[str]:
+    """«Elegoo Neptune 4 / 4 Pro» → {neptune4, neptune4pro}. Пусто — модель не названа (просто «Klipper»)."""
+    parts = [p.strip() for p in (s or "").split("/") if p.strip()]
+    if not parts:
+        return set()
+    first = parts[0]
+    out = {_norm_model(first)}
+    series = re.sub(r"\s*\S*\d\S*(\s.*)?$", "", first)               # «Elegoo Neptune 4» → «Elegoo Neptune»
+    for p in parts[1:]:
+        out |= {_norm_model(p), _norm_model(f"{series} {p}")}
+    return out - {"", "klipper", "octoprint", "marlin"}
+
+
+def _same_model(a: str, b: str) -> bool:
+    return bool(_model_names(a) & _model_names(b))
+
+
+def _has_triangles(path: str) -> bool:
+    """Есть ли в 3MF сама модель: в «только нарезанном» файле её обычно нет."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            for n in z.namelist():
+                if n.lower().startswith("3d/") and n.lower().endswith(".model"):
+                    with z.open(n) as f:
+                        tail = b""
+                        while chunk := f.read(1 << 20):
+                            if b"<triangle " in tail + chunk:
+                                return True
+                            tail = chunk[-16:]
+    except (OSError, zipfile.BadZipFile):
+        pass
+    return False
+
+
 def _norm_name(s: str) -> str:
     s = os.path.basename((s or "").replace("\\", "/")).lower()
-    s = re.sub(r"(\.gcode)?\.3mf$|\.(gcode|gco|g|goo|ctb|pwmx|pm\w+)$", "", s)
+    s = re.sub(r"(\.gcode)?\.3mf$|\.(gcode|gco|g|goo|ctb|pwmx|pm\w+|stl|obj|ply|off|glb|gltf)$", "", s)
     return re.sub(r"[\s_\-]+", "", s)
 
 

@@ -453,6 +453,19 @@ def auto_profiles(slicer_path: str, profiles_dir: str, printer_model: str,
     return {"machine": machine, "process": process, "filament": filament, "bed_type": bed}
 
 
+def slicer_for(slicer_path: str, profiles_dir: str, printer_model: str, material: str = "PLA") -> dict[str, Any]:
+    """Слайсер, который знает этот принтер: сначала выбранный в настройках, потом остальные установленные
+    (Bambu Studio не знает Elegoo Centauri, а OrcaSlicer знает). Ответ auto_profiles + slicer, profiles_dir."""
+    first: Optional[dict[str, Any]] = None
+    tries = [(slicer_path, profiles_dir)] + [(x["path"], "") for x in find_slicers(slicer_path)]
+    for path, folder in dict.fromkeys(tries):
+        prof = {**auto_profiles(path, folder, printer_model, material), "slicer": path, "profiles_dir": folder}
+        if not prof.get("error"):
+            return prof
+        first = first or prof
+    return first or {"error": "Слайсер не найден", "slicer": slicer_path, "profiles_dir": profiles_dir}
+
+
 def auto_resin_profiles(uvtools_path: str, override_dir: str, printer_model: str,
                         density: str = "medium") -> dict[str, Any]:
     prof = resin_profiles(uvtools_path, override_dir)
