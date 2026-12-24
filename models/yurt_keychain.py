@@ -470,13 +470,13 @@ def felt_supports(shell: Manifold) -> Manifold:
     return Manifold.batch_boolean(out, OpType.Add)
 
 
-def tidy(m: Manifold) -> Manifold:
-    m = m.as_original().simplify(0.012)
+def tidy(m: Manifold, tol: float = 0.012) -> Manifold:
+    m = m.as_original().simplify(tol)
     parts = [p for p in m.decompose() if p.volume() > 0.05]
     return Manifold.batch_boolean(parts, OpType.Add) if len(parts) > 1 else parts[0]
 
 
-def to_trimesh(m: Manifold) -> trimesh.Trimesh:
+def to_trimesh(m: Manifold, reduce: bool = True) -> trimesh.Trimesh:
     """Сетка для STL. Вершины, совпавшие в точке касания двух поверхностей, чуть разводятся внутрь тела —
     иначе после записи в STL они сольются и сетка перестанет быть замкнутой."""
     k = m.to_mesh()
@@ -490,6 +490,8 @@ def to_trimesh(m: Manifold) -> trimesh.Trimesh:
             break
         v[dup] -= t.vertex_normals[dup] * 0.004 + np.random.default_rng(1).normal(0, 0.0005, (dup.sum(), 3))
     t = trimesh.Trimesh(v, f, process=True)
+    if not reduce:
+        return t
     # булевы операции оставляют треугольники-иголки; отклонение формы при этой чистке меньше 0,01 мм
     v2, f2 = fast_simplification.simplify(t.vertices.astype(np.float32), t.faces.astype(np.int32), target_reduction=0.3, agg=3)
     q = trimesh.Trimesh(v2, f2)

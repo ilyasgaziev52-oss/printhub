@@ -2,7 +2,7 @@
 
 Пропорции сняты с фото башни (шар 22 м, верх шара 97 м). Детали рассчитаны на сопло 0,4: ни одного элемента и ни одной
 канавки тоньше двух линий (0,8 мм), под каждой перемычкой свод под 48°, шар стоит на конусе 45°.
-На дне гравировка: БАЙТЕРЕК и логотип REVER (rever_logo.json).
+На дне гравировка: БӘЙТЕРЕК и логотип REVER (rever_logo.json). Орнаменты — из каталога REVER (yurt_ornaments.json).
 
     python3 models/baiterek.py [папка]     # с BAMBU_CLI ещё и проект Bambu A2L
 """
@@ -19,7 +19,7 @@ from manifold3d import CrossSection, FillRule, JoinType, Manifold, OpType
 from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import distance_transform_edt, gaussian_filter, label, maximum
 from skimage.measure import find_contours
-from yurt_keychain import ROOT, disc, poly, ring_solid, rope, stroke, tidy, to_trimesh, union2
+from yurt_keychain import ROOT, catalog, disc, poly, ring_solid, rope, stroke, tidy, to_trimesh, union2
 
 RND = JoinType.Round
 N = 16                  # рёбер по кругу
@@ -51,7 +51,7 @@ def rad(z):
 
 def wrap(cs: CrossSection, r0: float, r1: float) -> Manifold:
     """Рисунок (угол × 10, высота) → на оболочку, глубиной от rad+r0 до rad+r1."""
-    m = cs.extrude(1.0).refine_to_length(1.2)
+    m = cs.extrude(1.0).refine_to_length(1.0)
 
     def f(v):
         r = rad(v[:, 1]) + r0 + (r1 - r0) * v[:, 2]
@@ -116,13 +116,19 @@ def ball() -> Manifold:
         if i % 2:
             c = c.trim_by_plane((0, 0, -1), -R_BALL * math.sin(math.radians(48)))
         cuts.append(c.rotate((0, 0, 12 * i)))
-    for k in range(0, 6):                                    # параллели уголком: верхняя кромка канавки не нависает
+    for k in range(1, 6):                                    # параллели уголком: верхняя кромка канавки не нависает
         a, d = math.radians(12 * k), 0.62
         x, y = R_BALL * math.cos(a), R_BALL * math.sin(a)
         rings.append(ring_solid([(x - d, y), (x, y - d), (x + d, y), (x, y + d * 1.15)], 150))
     grid = (Manifold.batch_boolean(cuts, OpType.Add) - Manifold.sphere(R_BALL - 0.45, 150)) + Manifold.batch_boolean(rings, OpType.Add)
+    a0, a1, e = math.radians(-10), math.radians(5), 0.55         # гладкий пояс посередине, как у настоящего шара
+    arc = [(R_BALL + e, a) for a in np.linspace(a0 + 0.03, a1 - 0.03, 8)]
+    belt = ring_solid([(R_BALL - 1, R_BALL * math.sin(a0) - 0.4)] + [(R_BALL * math.cos(a0), R_BALL * math.sin(a0))] + [(q * math.cos(a), q * math.sin(a)) for q, a in arc]
+                      + [(R_BALL * math.cos(a1), R_BALL * math.sin(a1)), (R_BALL - 1, R_BALL * math.sin(a1))], 150)
+    slots = [Manifold.cube((0.8, 3 * R_BALL, 3 * R_BALL), True).rotate((0, 0, 24 * i)) for i in range(15)]
+    belt -= Manifold.batch_boolean(slots, OpType.Add) - Manifold.sphere(R_BALL + 0.05, 150)
     pole = Manifold.cylinder(R_BALL, 6.4, 6.4, 64).translate((0, 0, R_BALL * 0.5))
-    return (m - (grid - pole)).translate((0, 0, Z_BALL))
+    return (m - (grid - pole) + belt).translate((0, 0, Z_BALL))
 
 
 def spire() -> Manifold:
@@ -134,25 +140,22 @@ def spire() -> Manifold:
 
 
 # ================================================================ постамент
-def horns(k: float, line: float) -> CrossSection:
-    """Қошқар мүйіз одной линией: стебель с листком и два завитка. При k = 1 — 11 × 7,4 мм."""
-    t = np.linspace(0, 1, 40)
-    a, rr = np.radians(180 - 330 * t), (2.5 - 1.55 * t) * k
-    c = np.stack([2.5 * k + rr * np.cos(a), 4.45 * k + rr * np.sin(a)], 1)
-    c = np.vstack([[(0, 1.2 * k)], c])
-    leaf = poly([(0, 0), (1.05 * k, 1.35 * k), (0, 2.7 * k), (-1.05 * k, 1.35 * k)]).offset(0.1, RND)
-    return union2([stroke(c, line), stroke(c * [-1, 1], line), leaf])
-
-
 def base() -> Manifold:
     m = ring_solid([(0, 0), (35.2, 0), (36, 0.8), (36, 1.5), (35.5, 2.0), (35.5, 2.5), (36, 3.0), (36, 3.6), (35.4, STEP1), (0, STEP1)], 240)
     m += ring_solid([(0, 0), (25, 0), (25, STEP2 - 0.6), (24.4, STEP2), (0, STEP2)], 200)
     m += ring_solid([(0, 0), (18.6, 0), (18.6, BASE - 0.6), (18, BASE), (0, BASE)], 200)
     m += rope(25.3, STEP1 + 0.75, 0.85, 76) + rope(18.9, STEP2 + 0.75, 0.85, 58)          # витой кант, как у юрты
-    # бараньи рога по кругу, рельеф 0,8 мм сверху на нижней ступени
-    o = horns(1.0, 0.95).translate((0, -34.5))
-    rel = o.extrude(0.8).translate((0, 0, STEP1 - 0.01)) + o.offset(-0.2, RND).extrude(0.16).translate((0, 0, STEP1 + 0.78))
-    m += Manifold.batch_boolean([rel.rotate((0, 0, 360 / 14 * i)) for i in range(1, 14)], OpType.Add)
+    # спереди по кругу надпись, сзади орнаменты каталога REVER: птица 0181 (Самұрық) и 0096; рельеф 0,9 мм
+    def raise_(o, a):
+        rel = o.extrude(0.75).translate((0, 0, STEP1 - 0.01)) + o.offset(-0.18, RND).extrude(0.17).translate((0, 0, STEP1 + 0.73))
+        return rel.rotate((0, 0, a))
+    marks = []
+    for word, mid, step in (("БӘЙТЕРЕК", -58, 10.8), ("АСТАНА", 58, 13.2)):
+        for i, c in enumerate(word):
+            marks.append(raise_(letters(c, 5.3, 3.9, 0.95, 0).translate((0, -34.1)), mid + step * (i - (len(word) - 1) / 2)))
+    for a, n in ((120, "0181"), (150, "0096"), (180, "0181"), (210, "0096"), (240, "0181")):
+        marks.append(raise_(catalog(n, 12.2, 7.6, 0, bold=0.05, line=0.75, gap=0.65).translate((0, -34.7)), a))
+    m += Manifold.batch_boolean(marks, OpType.Add)
     # лестница ко входу
     n, y0, y1 = 6, -34.4, -17.5
     for i in range(n):
@@ -172,10 +175,13 @@ def letters(text: str, h: float, w: float, line: float, gap: float) -> CrossSect
     def bowl(y0, y1):
         c, r = (y0 + y1) / 2, (y1 - y0) / 2
         return [(0, y1)] + [(1 - r * h / w + x * r * h / w, c + y * r) for x, y in arc] + [(0, y0)]
-    G = {"Б": [[(0.92, 1), (0, 1), (0, 0)], bowl(0, 0.56)], "А": [[(0, 0), (0.5, 1), (1, 0)], [(0.18, 0.3), (0.82, 0.3)]],
+    schwa = [(0.5 + 0.5 * math.cos(a), 0.5 + 0.5 * math.sin(a)) for a in np.radians(np.linspace(148, -180, 40))] + [(1, 0.5)]
+    G = {"Ә": [schwa], "Б": [[(0.92, 1), (0, 1), (0, 0)], bowl(0, 0.56)], "А": [[(0, 0), (0.5, 1), (1, 0)], [(0.18, 0.3), (0.82, 0.3)]],
          "Й": [[(0, 1), (0, 0), (1, 1), (1, 0)], [(0.28, 1.27), (0.4, 1.19), (0.6, 1.19), (0.72, 1.27)]], "Т": [[(0, 1), (1, 1)], [(0.5, 1), (0.5, 0)]],
          "Е": [[(0.92, 1), (0, 1), (0, 0), (0.92, 0)], [(0, 0.52), (0.8, 0.52)]], "Р": [[(0, 0), (0, 1)], bowl(0.42, 1)],
          "К": [[(0, 0), (0, 1)], [(0.95, 1), (0, 0.42)], [(0.3, 0.6), (1, 0)]]}
+    G["С"] = [[(0.5 + 0.5 * math.cos(a), 0.5 + 0.5 * math.sin(a)) for a in np.radians(np.linspace(42, 318, 34))]]
+    G["Н"] = [[(0, 0), (0, 1)], [(1, 0), (1, 1)], [(0, 0.5), (1, 0.5)]]
     out, x = [], 0.0
     for c in text:
         out += [stroke([(x + a * w, b * h) for a, b in s], line) for s in G[c]]
@@ -190,10 +196,10 @@ def logo(w: float, line: float) -> CrossSection:
 
 def bottom() -> Manifold:
     """Гравировка дна: канавки 0,85–0,95 мм, сверху двускатный свод. Рисунок зеркальный: читается снизу."""
-    cs = letters("БАЙТЕРЕК", 8.6, 4.9, 0.95, 1.75).translate((0, 1.4)) + logo(43, 0.95).translate((0, -19.6))
-    cs += horns(1.55, 0.95).translate((0, 14.4))
+    cs = letters("БӘЙТЕРЕК", 8.6, 4.9, 0.95, 1.75).translate((0, 1.2)) + logo(34, 0.85).translate((0, -15.6))
+    cs += catalog("0095", 20, 12, 14.2, bold=0, line=0.85, gap=0.75) + catalog("0181", 14.5, 8.2, -28.3, bold=0, line=0.85, gap=0.75)
     cs += disc(0, 0, 33.0, 160) - disc(0, 0, 32.1, 160)
-    cs += poly([(-21.5, -3.75), (21.5, -3.75), (21.5, -2.85), (-21.5, -2.85)])
+    cs += poly([(-17, -3.2), (17, -3.2), (17, -2.3), (-17, -2.3)])
     cs = cs.mirror((1, 0)).simplify(0.01)
     out = [cs.extrude(1.4).translate((0, 0, -1.0))]
     for i in range(1, 14):
@@ -217,38 +223,43 @@ def build() -> Manifold:
     shell = ring_solid(out + inn[::-1], 192)
     gap = strip([(zy(1228), 0), (zy(975), 0)], [(zy(1228), 3.0), (zy(1000), 1.1), (zy(975), 0.15)])
     shell -= around(wrap(gap, -T - 1, 1.5), 0.5)
-    flute = strip([(zy(1010), 0), (z_solid + 1, 0)], [(zy(1010), 1.1), (z_solid + 1, 1.5)])
+    flute = strip([(zy(1070), 0), (z_solid + 1, 0)], [(zy(1070), 0.2), (zy(975), 2.1), (z_solid + 1, 2.1)])
     shell -= around(wrap(flute, -0.6, 1.0), 0.5)
     rows = []
-    for q in np.linspace(zy(850), zy(642), 8):
-        e = 1.4 / 2 / rad(q) * 10
-        rows.append(poly([(-e, q - 1.35), (e, q - 1.35), (e, q + 0.55), (0, q + 1.35), (-e, q + 0.55)]))
+    for q in np.linspace(zy(850), zy(640), 9):
+        e = 1.35 / 2 / rad(q) * 10                           # заметно уже желобка (2,1 мм): стенки не накладываются
+        rows.append(poly([(-e, q - 1.2), (e, q - 1.2), (e, q + 0.8), (e * 0.35, q + 1.2), (-e * 0.35, q + 1.2), (-e, q + 0.8)]))
     shell -= around(wrap(union2(rows), -1.5, 1.0), 0.5)
+    e = 2.0 / 2 / rad(BASE) * 10                             # стеклянный вестибюль: проёмы между стойками
+    door = poly([(-e, BASE + 0.01), (e, BASE + 0.01), (e, BASE + 1.7), (e * 0.3, BASE + 2.4), (-e * 0.3, BASE + 2.4), (-e, BASE + 1.7)])
+    shell -= around(wrap(door, -1.0, 1.0), 0.5)
     # ---------------------------------------------------- решётка: рёбра выступают, раскосы и пояса в глубине
     z0 = z_solid - 1.5
     ribs = lattice(z0, z_ring + 2.3, [(z0, 0, z_ring + 2.3, 0, 1.8)], [])
     lines = [(z0, 0, z_ring + 2.6, 0, 1.9), (zy(545), 0, z_ring, 0.5, 1.5), (zy(545), 0, z_ring, -0.5, 1.5)]
     hoops = [(zy(562), 1.1), (zy(478), 1.1), (zy(392), 1.1), (z_ring, 2.6)]
     body += shell + around(wrap(lattice(z0, z_ring + 2.6, lines, hoops), -T, -PROUD)) + around(wrap(ribs, -T, 0))
-    # ---------------------------------------------------- корона: 16 ажурных зубцов, через один выше
-    zb = z_ring + 2.5
-    for i, tip in ((0, zy(158)), (1, zy(196))):
-        h = tip - zb
-        legs = [(zb, 0.41, tip, 0.045, 1.6), (zb, -0.41, tip, -0.045, 1.6)]
-        bars = [(zb + 0.33 * h, 1.2), (zb + 0.62 * h, 1.2), (tip - 1.6, 1.6)]
-        half = lambda zz, x, h=h, tip=tip: 0.41 * P * rad(zz) * (1 - 0.89 * (zz - zb) / h) + 0.8 - np.abs(x)  # noqa: E731
-        t = wrap(lattice(zb, tip, legs, bars, half), -T, -PROUD)
-        body += around(t, i, N, 2)
+    # ---------------------------------------------------- корона: 16 острых копий и кольцо-площадка под шаром
+    zb, tip = z_ring + 2.5, zy(150)
+    h, w0 = tip - zb, 0.33
+    legs = [(zb, w0, tip, 0.02, 1.35), (zb, -w0, tip, -0.02, 1.35), (zb, 0, zb + 0.30 * h, 0, 1.2)]
+    bars = [(zb + 0.30 * h, 1.1), (zb + 0.56 * h, 1.1), (zb + 0.80 * h, 1.4)]
+    half = lambda zz, x: w0 * P * rad(zz) * (1 - (zz - zb) / h) + 0.62 - np.abs(x)  # noqa: E731
+    crown = around(wrap(lattice(zb, tip, legs, bars, half), -T, -PROUD))
+    q = float(rad(tip)) - PROUD
+    body += crown - ring_solid([(q - 0.35, tip + 0.1), (q - 8, tip - 7.55), (q - 8, tip + 3), (q - 0.35, tip + 3)], 192)      # остриё
+    rr = float(rad(z_ring + 1.3))
+    body += ring_solid([(rr - 2.2, z_ring + 1.2), (rr - 0.6, z_ring + 1.2), (rr + 1.5, z_ring + 3.4), (rr + 1.5, z_ring + 4.0), (rr + 1.2, z_ring + 4.3), (rr - 2.2, z_ring + 4.3)], 192)
     # восемь косынок держат корону изнутри: растут от ствола под 45°
     ro = float(rad(z_ring)) - T + 0.4
     web = poly([(SHAFT - 1, z_ring - (ro - SHAFT) * 1.08 - 1.08), (ro - 1.2, z_ring), (ro - 1.2, z_ring + 1.6), (k - 3, z_ring + 1.6), (SHAFT - 1, z_ring - 4)])
     web = web.extrude(1.8).translate((0, 0, -0.9)).rotate((90, 0, 0))
     body += around(web, -2, 8)
-    return tidy(body.rotate((0, 0, 180 / N)) + base() - bottom())
+    return tidy(body.rotate((0, 0, 180 / N)) + base() - bottom(), 0.005)
 
 
 def check(m: Manifold) -> None:
-    t = to_trimesh(m)
+    t = to_trimesh(m, reduce=False)
     print(f"тел {len(m.decompose())}, замкнута {t.is_watertight}, {t.volume / 1000:.1f} см³, {len(t.faces)} гр., " + "×".join(f"{x:.1f}" for x in np.ptp(t.bounds, axis=0)) + " мм")
     prev, n, isl, worst = None, [], 0, 0.0
     for z in np.arange(1.2, TOP, 0.16):                       # ниже — гравировка дна, её свод шириной 0,95 мм
@@ -284,7 +295,7 @@ def main() -> None:
     out = Path(ap.parse_args().out)
     out.mkdir(parents=True, exist_ok=True)
     m = build()
-    t = to_trimesh(m)
+    t = to_trimesh(m, reduce=False)
     t.export(out / "baiterek.stl")
     check(m)
     if os.environ.get("BAMBU_CLI"):
