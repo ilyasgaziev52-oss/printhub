@@ -1473,6 +1473,7 @@ function moldResultHtml(r, kind) {
   }
   return `<p style="margin:0 0 8px">${head}</p>
     ${r.warnings.map((w) => `<div class="msg" style="color:var(--warn)">⚠ ${esc(w)}</div>`).join('')}
+    ${(r.advice || []).map((f) => `<div class="ck-item ${f.severity}"><span class="ck-ic">${CHECK_ICO[f.kind] || '•'}</span><span class="aw-txt">${esc(f.text)}</span></div>`).join('')}
     <ul class="small">${list}
       <li>${sup.length ? sup.map((p) => `🟠 ${esc(p.name)}: нужны поддержки (${fmtNum(p.overhang_cm2, 1)} см²)`).join('; ')
     : '🟢 Детали уже лежат как надо — <b>поддержки не нужны</b>'}</li>
@@ -1607,6 +1608,22 @@ function meshReportHtml(r) {
     <ul class="issues" style="margin-top:10px">${issues.map((i) => `<li class="${i.severity}">${esc(i.text)}${i.count ? `: <b>${i.count}</b>` : ''}</li>`).join('')}</ul>`;
 }
 
+const CHECK_ICO = { island: '🏝', sag: '⤵', bridge: '🌉', steep: '⛰', thin: '〰', neck: '🦴', tip: '⚖', brim: '📐', cavity: '🫧', slot: '〰', gap: '↔', wall: '🧱' };
+/** Итог послойной проверки: вывод, советы, места на модели (по клику — показать). */
+function checkHtml(c) {
+  const v = !c.checked ? ['warn', 'Проверить не получилось'] : c.verdict === 'fix' ? ['bad', 'Сначала лучше исправить']
+    : c.verdict === 'attention' ? ['warn', 'Печатать можно, но есть слабые места'] : ['good', 'Можно печатать'];
+  const row = (f, i) => `<button class="ck-item ${f.severity}" data-mark="${i}" ${f.pos ? '' : 'disabled'}><span class="ck-ic">${CHECK_ICO[f.kind] || '•'}</span>
+    <span class="aw-txt">${esc(f.text)}</span>${f.support ? '<span class="badge">нужна опора</span>' : ''}${f.pos ? '<span class="aw-go">Показать</span>' : ''}</button>`;
+  const items = c.findings.map((f, i) => [f, i]);
+  const main = items.filter(([f]) => f.severity !== 'info'), rest = items.filter(([f]) => f.severity === 'info');
+  const first = main.slice(0, 5), more = [...main.slice(5), ...rest];
+  return `<div class="aw-${v[0]} ck-top"><b>${v[1]}</b></div>
+    <ul class="ck-advice">${c.advice.map((a) => `<li>${esc(a)}</li>`).join('')}</ul>
+    ${first.map(([f, i]) => row(f, i)).join('')}
+    ${more.length ? `<details class="aw-more"><summary>Ещё ${more.length} ${plural(more.length, 'место', 'места', 'мест')}</summary>${more.map(([f, i]) => row(f, i)).join('')}</details>` : ''}`;
+}
+
 async function renderPrepare() {
   const items = (await api('/library')).filter((i) => i.kind === 'mesh');
   const printers = S.order.map((id) => S.printers[id]).filter(Boolean);
@@ -1635,10 +1652,11 @@ async function renderPrepare() {
     <div>
       <div class="panel">
         <button class="btn primary" id="auto-prep" style="width:100%;justify-content:center;font-size:16px;min-height:46px">✨ Подготовить к печати</button>
-        <p class="small muted" style="margin:8px 0 0">${pr ? `Для принтера «${esc(pr.config.name)}»: ` : 'Выберите принтер выше. '}исправит модель, положит её устойчиво, проверит, что помещается на стол, и нарежет${pr && pr.config.technology === 'resin' ? ' для фотополимера' : ''}.</p>
+        <p class="small muted" style="margin:8px 0 0">${pr ? `Для принтера «${esc(pr.config.name)}»: ` : 'Выберите принтер выше: '}программа исправит модель, положит её устойчиво, проверит, что помещается на стол, и нарежет${pr && pr.config.technology === 'resin' ? ' для фотополимера' : ''}.</p>
         <div id="prep-result"></div>
       </div>
-      <div class="panel"><h3>Проверка</h3><div id="report" class="muted">Анализ…</div></div>
+      <div class="panel"><h3>Как напечатается</h3><div id="check"><div class="aw-wait"><span class="spin"></span> Смотрю модель по слоям…</div></div>
+        <details class="aw-more"><summary>Размеры и ошибки модели</summary><div id="report" class="muted">Анализ…</div></details></div>
       <div class="panel"><h3>Оценка до нарезки</h3><div id="estimate" class="small muted">—</div></div>
       <details id="prep-adv" ${localStorageGet('prep_adv_open') === '1' ? 'open' : ''}>
       <summary class="panel" style="cursor:pointer;list-style:none;margin-top:14px"><b>⚙ Дополнительные настройки</b> <span class="small muted">— если нужно что-то поправить вручную</span></summary>
@@ -1650,6 +1668,7 @@ async function renderPrepare() {
           <label class="row small"><input type="checkbox" data-po="fit_rotate"> разворачивать, чтобы поместилось</label>
           <label class="row small"><input type="checkbox" data-po="scale_to_fit"> уменьшать, если не помещается</label>
           <label class="row small"><input type="checkbox" data-po="slice"> нарезать после подготовки</label>
+          <label class="row small"><input type="checkbox" data-po="tune"> добавлять кайму и периметры, если модели это нужно</label>
           <label class="field">Ориентация<select data-po="orient">
             <option value="auto">авто (менять, только если плохая)</option><option value="none">не менять</option>
             <option value="balanced">баланс</option><option value="supports">минимум поддержек</option>
@@ -1662,7 +1681,7 @@ async function renderPrepare() {
           <label class="field">Когда ставить<select data-po="supports">
             <option value="auto">авто — если есть нависания</option><option value="on">всегда</option><option value="off">никогда</option></select></label>
           <label class="field">Тип (пластик)<select data-po="support_type">
-            <option value="tree">древовидные — легко снимаются</option><option value="normal">обычные — для плоских нависаний</option></select></label>
+            <option value="auto">подобрать по модели</option><option value="tree">древовидные — легко снимаются</option><option value="normal">обычные — для плоских нависаний</option></select></label>
           <label class="row small"><input type="checkbox" data-po="support_plate_only"> только от стола (не опираться на модель)</label>
           <label class="field">Угол нависания, ° (пусто — из профиля)<input type="number" min="10" max="80" data-po="support_angle" placeholder="30"></label>
           <label class="field">Плотность (смола)<select data-po="resin_supports">
@@ -1710,8 +1729,8 @@ async function renderPrepare() {
     </div>
   </div>`;
   // настройки автоподготовки — запоминаются в браузере
-  const PO_DEFAULT = { repair: true, aggressive: false, merge_bodies: true, fit_rotate: true, scale_to_fit: false, slice: true, orient: 'auto', material: 'PLA',
-    supports: 'auto', support_type: 'tree', support_plate_only: false, support_angle: '', resin_supports: 'medium' };
+  const PO_DEFAULT = { repair: true, aggressive: false, merge_bodies: true, fit_rotate: true, scale_to_fit: false, slice: true, tune: true, orient: 'auto', material: 'PLA',
+    supports: 'auto', support_type: 'auto', support_plate_only: false, support_angle: '', resin_supports: 'medium' };
   let po = { ...PO_DEFAULT };
   try { po = { ...PO_DEFAULT, ...JSON.parse(localStorageGet('prep_opts') || '{}') }; } catch { /* по умолчанию */ }
   $$('[data-po]').forEach((el) => {
@@ -1720,6 +1739,7 @@ async function renderPrepare() {
     el.onchange = () => {
       po[k] = el.type === 'checkbox' ? el.checked : el.type === 'number' ? (el.value === '' ? '' : +el.value) : el.value;
       localStorageSet('prep_opts', JSON.stringify(po));
+      if (k === 'material') runCheck();
     };
   });
   $('#prep-adv').ontoggle = (e) => localStorageSet('prep_adv_open', e.target.open ? '1' : '0');
@@ -1739,12 +1759,26 @@ async function renderPrepare() {
   $('#show-over').onchange = (e) => viewer.setOverhangsVisible(e.target.checked);
   const id = S.prepare.id;
   const item = items.find((i) => i.id === id);
+  let marks = null, ready = false;
+  const drawMarks = () => { if (ready && marks && S.prepare.viewer === viewer) viewer.setMarks(marks); };
+  async function runCheck() {
+    const box = $('#check');
+    const c = await api(`/library/${id}/mesh/check`, { method: 'POST', json: { printer_id: S.prepare.printer, material: po.material } })
+      .catch((e) => ({ checked: false, advice: [e.message], findings: [] }));
+    if (!box || !box.isConnected) return;
+    box.innerHTML = checkHtml(c);
+    marks = c.findings; drawMarks();
+    $$('[data-mark]', box).forEach((b) => { b.onclick = () => { viewer.focusMark(+b.dataset.mark); $('#viewer').scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }; });
+  }
+  runCheck();
   viewer.loadUrl(`api/library/${id}/mesh.stl`).then(() => {
+    ready = true; drawMarks();
     if (!item.has_thumb) setTimeout(() => api(`/library/${id}/thumbnail`, { method: 'POST', json: { data_url: viewer.snapshot() } }).catch(() => {}), 300);
   }).catch((e) => toast('Не удалось загрузить модель: ' + e.message, 'error'));
   api(`/library/${id}/mesh/analyze`, { method: 'POST', json: { printer_id: S.prepare.printer } })
-    .then((r) => { $('#report').classList.remove('muted'); $('#report').innerHTML = meshReportHtml(r); })
-    .catch((e) => { $('#report').innerHTML = `<span style="color:var(--err)">${esc(e.message)}</span>`; });
+    .then((r) => { const el = view('report'); el.classList.remove('muted'); el.innerHTML = meshReportHtml(r);
+      if (!r.printable) { const d = el.closest('details'); if (d) d.open = true; } })
+    .catch((e) => { view('report').innerHTML = `<span style="color:var(--err)">${esc(e.message)}</span>`; });
   const tech = pr ? pr.config.technology : 'fdm';
   api('/estimate', { method: 'POST', json: { library_id: id, printer_id: S.prepare.printer, technology: tech } }).then((r) => {
     const e = r.estimate;

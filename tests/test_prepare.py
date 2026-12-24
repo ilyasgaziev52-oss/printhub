@@ -88,13 +88,13 @@ async def test_prepare_endpoint(tmp_path):
         item2 = (await c.post("/api/library", files={"file": ("mush.stl", mush.export(file_type="stl"), "model/stl")})).json()
         r3 = (await c.post(f"/api/library/{item2['id']}/prepare", json={"printer_id": "n4", "options": {"orient": "none"}})).json()
         sup = next(s for s in r3["steps"] if s["step"] == "Поддержки")
-        assert "включены: древовидные" in sup["detail"], r3["steps"]
+        assert "включены: обычные, только от стола" in sup["detail"], r3["steps"]     # шляпка большая и плоская, под ней стол
         proc = json.loads((tmp_path / "last_process.json").read_text())
-        assert proc["enable_support"] == "1" and proc["support_type"] == "tree(auto)"
+        assert proc["enable_support"] == "1" and proc["support_type"] == "normal(auto)"
         r4 = (await c.post(f"/api/library/{item2['id']}/prepare", json={"printer_id": "n4", "options": {
-            "orient": "none", "supports": "on", "support_type": "normal", "support_plate_only": True}})).json()
+            "orient": "none", "supports": "on", "support_type": "tree", "support_plate_only": True}})).json()
         proc = json.loads((tmp_path / "last_process.json").read_text())
-        assert proc["support_type"] == "normal(auto)" and proc["support_on_build_plate_only"] == "1", r4["steps"]
+        assert proc["support_type"] == "tree(auto)" and proc["support_on_build_plate_only"] == "1", r4["steps"]
         # без принтера — только подготовка, без нарезки
         r2 = (await c.post(f"/api/library/{item['id']}/prepare", json={"options": {"slice": False}})).json()
         assert r2["sliced_item_id"] is None and r2["printable"]

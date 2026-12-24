@@ -12,6 +12,7 @@ import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
@@ -704,6 +705,32 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         rep = await asyncio.to_thread(meshmod.analyze_mesh, m, bv, float(body.get("overhang_angle", 45)))
         return rep.to_dict()
 
+    # проверка перед печатью: послойно, доли секунды; повторный вопрос о той же модели — из памяти
+    check_cache: dict[str, Any] = {}
+
+    async def print_check(m: Any, tech: str, material: str, key: str = "") -> Any:
+        from .analysis import printcheck
+        if key and key in check_cache:
+            return check_cache[key]
+        try:
+            r = await asyncio.to_thread(printcheck.check_print, m, technology=tech, material=material)
+        except Exception:  # noqa: BLE001 — проверка помогает, но не должна мешать печатать
+            log.exception("проверка модели")
+            return printcheck.PrintCheck(checked=False, verdict="attention", advice=["Проверить модель послойно не получилось"])
+        if key:
+            check_cache[key] = r
+            for k in list(check_cache)[:-30]:
+                check_cache.pop(k, None)
+        return r
+
+    @app.post("/api/library/{lid}/mesh/check")
+    async def mesh_check(lid: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        """Что пойдёт не так при печати: места в воздухе, провисания, мосты, тонкие стенки, устойчивость."""
+        it, m = await asyncio.to_thread(load_item_mesh, lid)
+        cfg = db.get_printer(body.get("printer_id", "")) if body.get("printer_id") else None
+        tech, mat = cfg.technology if cfg else "fdm", str(body.get("material") or "PLA")
+        return (await print_check(m, tech, mat, f"{lid}:{it.get('size')}:{it.get('uploaded_at')}:{tech}:{mat}")).to_dict()
+
     @app.get("/api/library/{lid}/mesh/orientations")
     async def mesh_orientations(lid: str, goal: str = "balanced") -> list[dict[str, Any]]:
         it, m = await asyncio.to_thread(load_item_mesh, lid)
@@ -875,6 +902,23 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
             raise HTTPException(404, "Предпросмотр устарел — соберите форму заново")
         return pv
 
+    async def cast_advice(m: Any, kind: str, options: dict[str, Any], res: Any, key: str) -> list[dict[str, Any]]:
+        """Советы перед заливкой: где отливка сломается, где порвётся силикон, выдержит ли стенка."""
+        from .analysis import printcheck
+        gap, wall = options.get("gap"), options.get("wall")
+        inner = (res.info or {}).get("inner_mm")
+        k = f"cast:{key}:{kind}:{options.get('rotate')}:{options.get('material')}:{gap}:{wall}:{inner}:{options.get('shape')}"
+        if k not in check_cache:
+            try:
+                rm = moldmod.rotated(m, options.get("rotate") or [0, 0, 0])
+                check_cache[k] = [asdict(f) for f in await asyncio.to_thread(
+                    printcheck.check_cast, rm, kind, str((options.get("material") if kind != "silicone_box" else "") or "plaster"),
+                    float(gap) if gap else None, inner, float(wall) if wall else None, str(options.get("shape") or "contour"))]
+            except Exception:  # noqa: BLE001
+                log.exception("советы по отливке")
+                return []
+        return check_cache[k]
+
     @app.post("/api/library/{lid}/mold/preview")
     async def mold_preview(lid: str, body: dict[str, Any] = Body(default={})) -> dict[str, Any]:
         it, m = await asyncio.to_thread(load_item_mesh, lid)
@@ -885,6 +929,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
             m, repaired = await asyncio.to_thread(_watertight, m, key)
             res = await asyncio.to_thread(moldmod.make_mold, m, kind, options)
             view_ = await asyncio.to_thread(moldmod.preview_view, res)
+            advice = await cast_advice(m, kind, options, res, key)
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
         except Exception as e:  # noqa: BLE001
@@ -893,7 +938,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         mold_previews[pid] = {"it": it, "kind": kind, "res": res, "view": view_, "t": time.time()}
         for old_pid in sorted(mold_previews, key=lambda k: mold_previews[k]["t"])[:-4]:   # держим последние 4
             mold_previews.pop(old_pid, None)
-        out = {"preview_id": pid, **res.to_dict(),
+        out = {"preview_id": pid, "advice": advice, **res.to_dict(),
                "view": [{"name": v["name"], "role": v["role"], "pull": v["pull"], "url": f"api/mold/preview/{pid}/{n}.stl"}
                         for n, v in enumerate(view_)],
                "cast_color": moldmod.CAST_COLORS.get(options.get("material") or "", "#efe4c8")}
@@ -952,17 +997,24 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
             raise err(e) from e
         new = await asyncio.to_thread(save_mesh_version, it, m2, "_ready", False, bv)
         tech = cfg.technology if cfg else "fdm"
+        check = await print_check(m2, tech, str(o.get("material") or "PLA"))
         if tech == "resin":
             dens = {"light": "лёгкие", "medium": "средние", "heavy": "тяжёлые"}.get(o.get("resin_supports") or "medium", "средние")
             steps.append({"step": "Поддержки", "ok": True, "detail": f"для смолы нужны всегда — плотность: {dens}"})
             sup_ov = {}
         else:
             sup_ov, sup_text = slicermod.support_overrides(
-                o.get("supports") or "auto", rep.overhang_area_cm2, o.get("support_type") or "tree",
-                bool(o.get("support_plate_only")), o.get("support_angle"))
+                o.get("supports") or "auto", rep.overhang_area_cm2, o.get("support_type") or "auto",
+                bool(o.get("support_plate_only")), o.get("support_angle"), check)
             steps.append({"step": "Поддержки", "ok": True, "detail": sup_text})
+            if o.get("tune", True):
+                extra, notes = slicermod.check_overrides(check)
+                sup_ov.update(extra)
+                if notes:
+                    steps.append({"step": "Настройки печати", "ok": True, "detail": ", ".join(notes)})
         result: dict[str, Any] = {"steps": steps, "mesh_item_id": new["id"], "report": rep.to_dict(),
-                                  "printable": rep.printable, "sliced_item_id": None, "summary": None}
+                                  "printable": rep.printable, "sliced_item_id": None, "summary": None,
+                                  "check": check.to_dict()}
         await mgr.broadcast({"type": "library_changed"})
         if not rep.printable or o.get("slice") is False:
             return result

@@ -616,6 +616,7 @@ class PrepareOptions:
     fit_rotate: bool = True       # развернуть по Z, если иначе не помещается
     scale_to_fit: bool = False    # уменьшить, если не помещается даже с поворотом
     overhang_angle: float = 45.0
+    compare_supports: bool = True  # сравнить положения послойно, а не только по углам граней
 
 
 def auto_prepare(mesh: trimesh.Trimesh, build_volume: Optional[list[float]],
@@ -643,16 +644,42 @@ def auto_prepare(mesh: trimesh.Trimesh, build_volume: Optional[list[float]],
 
     if o.orient != "none":
         goal = "balanced" if o.orient == "auto" else o.orient
-        opts = suggest_orientations(m, goal=goal, top=1, overhang_angle=o.overhang_angle)
+        smart = goal in ("balanced", "supports") and o.compare_supports and len(m.faces) < 400_000
+        opts = suggest_orientations(m, goal=goal, top=6 if smart else 1, overhang_angle=o.overhang_angle)
+        now_cost = None
+        if smart and opts:
+            # углы граней не всё решают: сравниваем лучшие положения послойно — сколько опор уйдёт на самом деле
+            from .printcheck import support_cost
+            now_cost = support_cost(m)
+            costs = [support_cost(m, x.matrix) for x in opts]
+            if now_cost is not None and all(c is not None for c in costs):
+                # опоры — главное; при близком расходе выбираем, где модель стоит на большей площади и ниже
+                w = (0.15 if goal == "supports" else 1.0) * (0.3 + 0.03 * abs(m.volume) / 1000)
+                now_contact = overhang_stats(place_on_bed(m.copy()), o.overhang_angle)[1] / 100
+                top_c = max([now_contact] + [x.contact_cm2 for x in opts]) or 1.0
+                top_h = max([float(m.extents[2])] + [x.height_mm for x in opts]) or 1.0
+
+                def rank(cost: float, contact: float, height: float) -> float:
+                    return cost + w * ((1 - contact / top_c) + 0.5 * height / top_h)
+                ranks = [rank(c, x.contact_cm2, x.height_mm) for c, x in zip(costs, opts)]
+                k = int(np.argmin(ranks))
+                opts, best_cost = [opts[k]], costs[k]
+                better = rank(now_cost, now_contact, float(m.extents[2])) > 1.25 * ranks[k] + 0.1
+            else:
+                now_cost = None
         if opts:
             best = opts[0]
             cur_over, cur_contact = overhang_stats(place_on_bed(m.copy()), o.overhang_angle)
             cur_over, cur_contact = cur_over / 100, cur_contact / 100
             worse = (cur_contact < 0.3 * best.contact_cm2) or (cur_over > 1.5 * best.overhang_cm2 + 1.0)
+            if now_cost is not None:
+                worse = better
             if o.orient != "auto" or worse:
                 m.apply_transform(np.array(best.matrix))
-                step("Ориентация", True, f"модель положена на грань: контакт со столом {best.contact_cm2} см², "
-                                         f"нависания {best.overhang_cm2} см²")
+                step("Ориентация", True, f"модель положена на грань: контакт со столом {best.contact_cm2:.1f} см², "
+                                         f"нависания {best.overhang_cm2:.1f} см²"
+                     + (f"; опор уйдёт меньше: {best_cost:.1f} см³ вместо {now_cost:.1f}"
+                        if now_cost is not None and best_cost < now_cost - 0.1 else ""))
             else:
                 step("Ориентация", True, "текущая ориентация подходит — оставлена как есть")
 

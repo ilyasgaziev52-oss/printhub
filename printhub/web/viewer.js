@@ -14,6 +14,7 @@ export class ModelViewer {
     container.appendChild(this.renderer.domElement);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
+    this.controls.addEventListener('start', () => { this._to = null; });     // взялись за мышь — полёт прерывается
 
     this.scene.add(new THREE.HemisphereLight(0xffffff, 0x8899aa, 1.6));
     const dir = new THREE.DirectionalLight(0xffffff, 1.6);
@@ -23,6 +24,9 @@ export class ModelViewer {
     this.scene.add(this.bedGroup);
     this.mesh = null;
     this.overhangMesh = null;
+    this.marks = new THREE.Group();          // места, на которые указывает проверка модели
+    this.scene.add(this.marks);
+    this.offset = new THREE.Vector3();
     this.bed = [220, 220, 250];
     this.setBed(this.bed);
 
@@ -31,6 +35,7 @@ export class ModelViewer {
     this.resize();
     const loop = () => {
       this._raf = requestAnimationFrame(loop);
+      this._fly();
       this.controls.update();
       this.renderer.render(this.scene, this.camera);
     };
@@ -81,7 +86,8 @@ export class ModelViewer {
     const bb = geom.boundingBox;
     // кладём на стол и ставим в центр
     const cx = (bb.min.x + bb.max.x) / 2, cy = (bb.min.y + bb.max.y) / 2;
-    geom.translate(this.bed[0] / 2 - cx, this.bed[1] / 2 - cy, -bb.min.z);
+    this.offset.set(this.bed[0] / 2 - cx, this.bed[1] / 2 - cy, -bb.min.z);
+    geom.translate(this.offset.x, this.offset.y, this.offset.z);
     geom.computeVertexNormals();
     const mat = new THREE.MeshStandardMaterial({ color: 0x4f86f7, metalness: 0.05, roughness: 0.6, flatShading: false });
     this.mesh = new THREE.Mesh(geom, mat);
@@ -109,6 +115,45 @@ export class ModelViewer {
       this.scene.add(this.overhangMesh);
     }
     this.fit();
+  }
+
+  /** Отметить места: [{pos: [x, y, z] в координатах модели, size, severity}]. */
+  setMarks(list) {
+    this.marks.clear();
+    const box = new THREE.Box3().setFromObject(this.mesh || this.bedGroup);
+    const r = Math.max(box.getSize(new THREE.Vector3()).length() * 0.012, 0.6);
+    list.forEach((f, i) => {
+      if (!f.pos) return;
+      const color = { error: 0xff3b30, warning: 0xff9500, info: 0x34c759 }[f.severity] || 0xff9500;
+      const m = new THREE.Mesh(new THREE.SphereGeometry(r, 20, 14),
+        new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true, opacity: 0.9 }));
+      m.position.set(...f.pos).add(this.offset);
+      m.renderOrder = 5;
+      m.userData = { i, size: f.size || 5 };
+      this.marks.add(m);
+    });
+  }
+
+  /** Подлететь к отметке номер i. */
+  focusMark(i) {
+    const m = this.marks.children.find((x) => x.userData.i === i);
+    if (!m) return;
+    this.marks.children.forEach((x) => x.scale.setScalar(x === m ? 1.6 : 1));
+    const box = new THREE.Box3().setFromObject(this.mesh);
+    const c = box.getCenter(new THREE.Vector3());
+    const out = new THREE.Vector3(m.position.x - c.x, m.position.y - c.y, 0);
+    if (out.length() < 1) out.set(0.6, -1, 0);
+    // снаружи и немного снизу: нависания видно именно оттуда
+    out.normalize().setZ(-0.25).normalize();
+    const dist = Math.max(m.userData.size * 4, box.getSize(new THREE.Vector3()).length() * 0.55, 15);
+    this._to = { pos: m.position.clone().addScaledVector(out, dist), target: m.position.clone() };
+  }
+
+  _fly() {
+    if (!this._to) return;
+    this.camera.position.lerp(this._to.pos, 0.14);
+    this.controls.target.lerp(this._to.target, 0.14);
+    if (this.camera.position.distanceTo(this._to.pos) < 0.3) this._to = null;
   }
 
   setOverhangsVisible(v) { if (this.overhangMesh) this.overhangMesh.visible = v; }

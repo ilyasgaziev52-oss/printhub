@@ -555,3 +555,13 @@ input[aria-invalid="true"] { border-color: var(--err); }
 }
 @media (prefers-reduced-motion: reduce) { .radar i, .aw-skel, .aw-new, .aw-ok { animation: none; } .radar i:first-child { opacity: .5; } }
 .pc-code { margin-top: 8px; }
+
+/* ---------------------------------------------------------------- проверка модели перед печатью */
+.ck-top { font-size: 14px; }
+.ck-advice { margin: 10px 0; padding-left: 18px; font-size: 13px; display: grid; gap: 4px; }
+.ck-item { display: flex; align-items: center; gap: 10px; width: 100%; margin-top: 6px; padding: 9px 12px; text-align: left; font: inherit; font-size: 13px; color: var(--text);
+  border: 0; border-left: 3px solid var(--border); border-radius: var(--radius-sm); background: var(--panel-2); cursor: pointer; }
+.ck-item:disabled { cursor: default; } .ck-item:not(:disabled):hover { background: var(--hover); }
+.ck-item.error { border-left-color: var(--err); } .ck-item.warning { border-left-color: var(--warn); } .ck-item.info { border-left-color: var(--ok); }
+.ck-ic { width: 20px; text-align: center; flex-shrink: 0; }
+.ck-item .aw-go { font-size: 12px; } .ck-item .badge { font-size: 11px; }

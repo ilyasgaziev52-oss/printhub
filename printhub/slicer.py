@@ -475,9 +475,34 @@ def auto_resin_profiles(uvtools_path: str, override_dir: str, printer_model: str
     return {"printer": best, "print": pr}
 
 
+def check_overrides(check: Any) -> tuple[dict[str, Any], list[str]]:
+    """Что ещё поправить в профиле по итогам проверки модели: кайма, тонкие стенки, слабые места."""
+    ov: dict[str, Any] = {}
+    notes: list[str] = []
+    if check is None or not check.checked:
+        return ov, notes
+    if check.brim_mm:
+        ov.update(brim_type="outer_only", brim_width=f"{check.brim_mm:g}")
+        notes.append(f"кайма {check.brim_mm:g} мм")
+    if check.thin_walls:
+        ov["detect_thin_wall"] = "1"
+        notes.append("печать тонких стенок")
+    if check.weak_neck:
+        ov["wall_loops"] = "4"
+        notes.append("4 периметра для прочности")
+    return ov, notes
+
+
 def support_overrides(mode: str, overhang_cm2: float, support_type: str = "tree", plate_only: bool = False,
-                      angle: Optional[int] = None) -> tuple[dict[str, Any], str]:
-    """Решает, нужны ли поддержки. Возвращает (параметры для профиля печати, пояснение)."""
+                      angle: Optional[int] = None, check: Any = None) -> tuple[dict[str, Any], str]:
+    """Решает, нужны ли поддержки. Возвращает (параметры для профиля печати, пояснение).
+    check — послойная проверка (printcheck.PrintCheck): точнее, чем площадь нависаний, и подсказывает тип опор."""
+    if support_type == "auto":
+        support_type = check.support_type if check is not None and check.checked else "tree"
+    if check is not None and check.checked and mode == "auto":
+        if not check.need_support:
+            return {"enable_support": "0"}, "не нужны: мосты короткие, а нависания принтер напечатает сам"
+        overhang_cm2, plate_only = max(check.support_area_cm2, 0.5), plate_only or check.plate_only
     if mode == "off":
         return {"enable_support": "0"}, "выключены в настройках"
     if mode == "auto" and overhang_cm2 < 0.5:
