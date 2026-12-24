@@ -32,10 +32,10 @@ K = 176 / 1175          # мм на пиксель снимка: от земли
 T = 2.6                 # толщина решётки
 PROUD = 0.7             # главные рёбра выступают над остальной решёткой
 SHAFT = 6.8             # внутренний ствол
-R_BALL = 131 * K
-Z_BALL = BASE + (1255 - 212) * K
+R_BALL = 22 / 97 * 176 / 2                               # шар 22 м при высоте 97 м
+Z_BALL = BASE + 176 - R_BALL
 TOP = 200.0
-PROFILE = [(1255, 86), (1180, 80), (1000, 72), (900, 66), (800, 62), (700, 67), (600, 79), (500, 101), (400, 134), (300, 166), (185, 220), (150, 236)]
+PROFILE = [(1255, 86), (1180, 80), (1000, 72), (900, 66), (800, 62), (700, 67), (600, 79), (500, 101), (400, 134), (300, 166), (250, 199), (206, 233), (195, 240)]
 
 
 def zy(y: float) -> float:
@@ -256,7 +256,7 @@ def bottom() -> Manifold:
 # ================================================================ сборка
 def build() -> tuple[Manifold, Manifold]:
     """Башня и шар со шпилем, в собранном положении."""
-    z_solid, z_ring = zy(620), zy(308)
+    z_solid, z_ring = zy(620), zy(328)
     body = ring_solid([(0, BASE - 1), (SHAFT, BASE - 1), (SHAFT, SEAT - (SEAT_R - SHAFT) * 1.05), (SEAT_R, SEAT), (0, SEAT)], 96) + peg() - slot()
     # ---------------------------------------------------- корни, ствол с каннелюрами и окошками
     z = np.linspace(BASE - 0.5, z_solid, 80)
@@ -280,19 +280,21 @@ def build() -> tuple[Manifold, Manifold]:
     z0 = z_solid - 1.5
     ribs = lattice(z0, z_ring + 2.3, [(z0, 0, z_ring + 2.3, 0, 1.8)], [])
     lines = [(z0, 0, z_ring + 2.6, 0, 1.9), (zy(545), 0, z_ring, 0.5, 1.5), (zy(545), 0, z_ring, -0.5, 1.5)]
-    hoops = [(zy(562), 1.1), (zy(478), 1.1), (zy(392), 1.1), (z_ring, 2.6)]
+    hoops = [(zy(562), 1.1), (zy(478), 1.1), (zy(400), 1.1), (z_ring, 2.6)]
     body += shell + around(wrap(lattice(z0, z_ring + 2.6, lines, hoops), -T, -PROUD)) + around(wrap(ribs, -T, 0))
     # ---------------------------------------------------- корона: 16 острых копий и кольцо-площадка под шаром
-    zb, tip = z_ring + 2.5, zy(150)
+    zb, tip = z_ring + 2.5, zy(206)                          # острия на уровне середины шара, как на башне: шар открыт
     h, w0 = tip - zb, 0.33
-    legs = [(zb, w0, tip, 0.02, 1.35), (zb, -w0, tip, -0.02, 1.35), (zb, 0, zb + 0.30 * h, 0, 1.2)]
-    bars = [(zb + 0.30 * h, 1.1), (zb + 0.56 * h, 1.1), (zb + 0.80 * h, 1.4)]
+    legs = [(zb, w0, tip, 0.02, 1.35), (zb, -w0, tip, -0.02, 1.35), (zb, 0, zb + 0.36 * h, 0, 1.2)]
+    bars = [(zb + 0.36 * h, 1.1), (zb + 0.70 * h, 1.3)]
     half = lambda zz, x: w0 * P * rad(zz) * (1 - (zz - zb) / h) + 0.62 - np.abs(x)  # noqa: E731
     crown = around(wrap(lattice(zb, tip, legs, bars, half), -T, -PROUD))
     q = float(rad(tip)) - PROUD
     body += crown - ring_solid([(q - 0.35, tip + 0.1), (q - 8, tip - 7.55), (q - 8, tip + 3), (q - 0.35, tip + 3)], 192)      # остриё
     rr = float(rad(z_ring + 1.3))
     body += ring_solid([(rr - 2.2, z_ring + 1.2), (rr - 0.6, z_ring + 1.2), (rr + 1.5, z_ring + 3.4), (rr + 1.5, z_ring + 4.0), (rr + 1.2, z_ring + 4.3), (rr - 2.2, z_ring + 4.3)], 192)
+    # шар проходит внутрь сверху с зазором 0,6 мм
+    body -= envelope(0.6) - Manifold.cylinder(60, 12.0, 12.0, 64).translate((0, 0, SEAT - 5))
     # восемь косынок держат корону изнутри: растут от ствола под 45°
     ro = float(rad(z_ring)) - T + 0.4
     web = poly([(SHAFT - 1, z_ring - (ro + 0.5 - SHAFT + 1) * 1.05), (ro + 0.5, z_ring), (ro + 0.5, z_ring + 1.6), (SHAFT - 1, z_ring + 1.6)])
@@ -309,15 +311,17 @@ def remesh(m: Manifold, size: float = 1.6) -> trimesh.Trimesh:
     import pymeshlab as pm
     with tempfile.TemporaryDirectory() as d:
         to_trimesh(m, reduce=False).export(d + "/a.stl")
-        s = pm.MeshSet()
-        s.load_new_mesh(d + "/a.stl")
-        s.meshing_merge_close_vertices(threshold=pm.PureValue(0.0005))
-        s.meshing_isotropic_explicit_remeshing(iterations=6, adaptive=False, targetlen=pm.PureValue(size), featuredeg=25, checksurfdist=True,
-                                               maxsurfdist=pm.PureValue(0.03), reprojectflag=True)
-        s.save_current_mesh(d + "/b.stl")
-        t = trimesh.load(d + "/b.stl")
-    assert t.is_watertight and len(t.split(only_watertight=False)) == 1
-    return t
+        for weld in (0.0005, 0.002, 0.0001, 0.005):          # при неудачном пороге слипаются соседние вершины — берём следующий
+            s = pm.MeshSet()
+            s.load_new_mesh(d + "/a.stl")
+            s.meshing_merge_close_vertices(threshold=pm.PureValue(weld))
+            s.meshing_isotropic_explicit_remeshing(iterations=6, adaptive=False, targetlen=pm.PureValue(size), featuredeg=25, checksurfdist=True,
+                                                   maxsurfdist=pm.PureValue(0.03), reprojectflag=True)
+            s.save_current_mesh(d + "/b.stl")
+            t = trimesh.load(d + "/b.stl")
+            if t.is_watertight and len(t.split(only_watertight=False)) == 1:
+                return t
+    raise RuntimeError("сетка не замкнулась")
 
 
 def solid(t: trimesh.Trimesh) -> Manifold:
