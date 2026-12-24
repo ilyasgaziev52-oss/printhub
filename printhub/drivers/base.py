@@ -51,6 +51,7 @@ class PrinterDriver(ABC):
     # поля конфигурации, которые нужны для подключения
     required_fields: tuple[str, ...] = ("host",)
     help: str = ""
+    finds_itself = False            # драйвер сам умеет находить принтер по новому адресу
     accepted_ext: tuple[str, ...] = (".gcode", ".gco", ".g")
 
     def __init__(self, cfg: PrinterConfig, on_update: Optional[StatusCallback] = None):
@@ -63,6 +64,7 @@ class PrinterDriver(ABC):
         self._stopping = False
         self.log = logging.getLogger(f"printhub.{self.kind}.{cfg.name or cfg.host}")
         self.last_error = ""
+        self._looked_at = -1e9
 
     # ------------------------------------------------------------------ жизненный цикл
     @property
@@ -102,10 +104,34 @@ class PrinterDriver(ABC):
                 self.status.state = PrinterState.OFFLINE
                 self.status.message = self.last_error
                 await self.emit()
+            if not self.finds_itself and await self._find_moved():
+                backoff = 0.5
             if time.monotonic() - started > 60:
                 backoff = 2.0
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60.0)
+
+    async def _find_moved(self) -> bool:
+        """Принтер не отвечает: может, роутер дал ему другой адрес. Ищем по серийному номеру, не чаще раза в 2 минуты."""
+        sn = (self.cfg.serial or "").upper()
+        if not sn or time.monotonic() - self._looked_at < 120:
+            return False
+        self._looked_at = time.monotonic()
+        try:
+            new = await find_host(type(self), sn, self.cfg.host)
+        except Exception as e:  # noqa: BLE001
+            self.log.debug("поиск по серийному номеру: %s", e)
+            return False
+        if not new or new == self.cfg.host:
+            return False
+        old, self.cfg.host = self.cfg.host, new
+        msg = f"У принтера «{self.cfg.name or self.title}» сменился IP: {old} → {new}. Адрес обновлён."
+        self.log.warning(msg)
+        if self.on_config_changed:
+            r = self.on_config_changed(self.cfg, msg)
+            if asyncio.iscoroutine(r):
+                await r
+        return True
 
     @abstractmethod
     async def run(self) -> None:
@@ -209,6 +235,40 @@ class PrinterDriver(ABC):
     def describe(cls) -> dict[str, Any]:
         return {"kind": cls.kind, "title": cls.title, "default_port": cls.default_port,
                 "technology": cls.technology, "required_fields": list(cls.required_fields), "help": cls.help}
+
+
+async def find_host(cls: type[PrinterDriver], serial: str, near_host: str) -> str:
+    """Где теперь принтер с этим серийным номером: широковещательный опрос, затем соседние адреса. '' — не нашли."""
+    import ipaddress
+
+    from ..discovery import default_subnet
+    for d in await cls.discover(4.0):
+        if (d.serial or "").upper() == serial:
+            return d.host
+    sem = asyncio.Semaphore(128)
+    found: list[str] = []
+
+    async def check(h: str) -> None:
+        async with sem:
+            if await tcp_check(h, cls.default_port, 0.8) != "open":
+                return
+        d = await cls.probe(h)
+        if d and (d.serial or "").upper() == serial:
+            found.append(d.host)
+
+    seen = set()
+    for s in (f"{near_host}/24", default_subnet() or ""):
+        try:
+            net = ipaddress.ip_network(s, strict=False)
+        except ValueError:
+            continue
+        if net in seen:
+            continue
+        seen.add(net)
+        await asyncio.gather(*(check(str(h)) for h in net.hosts() if str(h) != near_host), return_exceptions=True)
+        if found:
+            return found[0]
+    return ""
 
 
 async def tcp_check(host: str, port: int, timeout: float = 3.0) -> str:

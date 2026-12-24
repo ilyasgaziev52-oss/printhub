@@ -16,6 +16,10 @@ CREATE TABLE IF NOT EXISTS printers (
     id TEXT PRIMARY KEY,
     data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS known_printers (   -- удалённые из списка: добавят снова — код вводить не придётся
+    key TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -176,7 +180,27 @@ class Database:
         self._exec("INSERT INTO printers(id, data) VALUES(?, ?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
                    (cfg.id, json.dumps(cfg.to_dict(), ensure_ascii=False)))
 
+    @staticmethod
+    def _known_keys(kind: str, serial: str, host: str) -> list[str]:
+        return ([f"{kind}:{serial.upper()}"] if serial else []) + [f"{kind}@{host}"]
+
+    def known_printer(self, kind: str, serial: str = "", host: str = "") -> dict[str, Any]:
+        """Что помним о принтере, который уже был в списке (код доступа, ключ, имя, размеры)."""
+        for k in self._known_keys(kind, serial or "", host or ""):
+            r = self._one("SELECT data FROM known_printers WHERE key=?", (k,))
+            if r:
+                d = json.loads(r["data"])
+                # по одному лишь адресу верим, только если серийные номера не спорят: адрес мог перейти другому
+                if not (serial and d.get("serial") and serial.upper() != d["serial"].upper()):
+                    return d
+        return {}
+
     def delete_printer(self, pid: str) -> None:
+        cfg = self.get_printer(pid)
+        if cfg:
+            for k in self._known_keys(cfg.kind, cfg.serial, cfg.host):
+                self._exec("INSERT INTO known_printers(key, data) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+                           (k, json.dumps(cfg.to_dict(), ensure_ascii=False)))
         self._exec("DELETE FROM printers WHERE id=?", (pid,))
 
     # ---------------------------------------------------------- настройки

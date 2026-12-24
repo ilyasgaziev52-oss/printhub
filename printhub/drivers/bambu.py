@@ -315,7 +315,12 @@ def parse_list_line(line: str) -> Optional[tuple[bool, int, Optional[float], str
     return is_dir, size, ts, name
 
 
+class WrongPrinter(ConnectionError):
+    """По этому адресу отвечает другой принтер Bambu: роутер поменял адреса местами."""
+
+
 class BambuDriver(PrinterDriver):
+    finds_itself = True             # ищет себя по серийному номеру сам (см. _relocate)
     kind = "bambu"
     title = "Bambu Lab (LAN)"
     default_port = 8883
@@ -367,7 +372,11 @@ class BambuDriver(PrinterDriver):
         except ConnectionError as e:
             txt = str(e)
             if "authorized" in txt.lower() or "password" in txt.lower():
-                raise DriverError("Неверный код доступа (LAN Access Code)") from e
+                sn = await fetch_serial_from_cert(self.cfg.host)
+                if sn and self.serial and sn.upper() != self.serial:      # код верный, принтер не тот
+                    raise WrongPrinter(f"по адресу {self.cfg.host} другой принтер ({sn})") from e
+                raise DriverError("Неверный код доступа. Если раньше он подходил, значит, на принтере он сменился: посмотрите новый на экране "
+                                  "(Настройки → Сеть) и впишите его здесь.") from e
             if "unavailable" in txt.lower():
                 raise DriverError(MQTT_UNAVAILABLE_HELP) from e
             raise
@@ -1118,6 +1127,9 @@ def parse_ssdp(data: bytes, src_ip: str) -> Optional[DiscoveredPrinter]:
 
 def net_error_text(host: str, e: BaseException) -> str:
     """Понятный текст вместо «[WinError 10061] … отверг запрос» / «timed out»."""
+    if isinstance(e, WrongPrinter):
+        return (f"По адресу {host} теперь другой принтер: роутер раздал адреса заново. Ищу этот принтер по серийному "
+                "номеру; если он выключен, включите его. Код доступа менять не нужно.")
     if isinstance(e, ConnectionRefusedError):
         return (f"По адресу {host} отвечает другое устройство, а не принтер (порт 8883 закрыт) — похоже, у принтера "
                 "сменился IP. Посмотрите адрес на экране принтера (Настройки → WLAN) или нажмите «Диагностика»: "
@@ -1136,10 +1148,15 @@ async def find_by_serial(serial: str, near_host: str = "", timeout: float = 5.0)
                 return d.host
     except Exception:  # noqa: BLE001
         pass
-    try:
-        net = ipaddress.ip_network(f"{near_host}/24", strict=False)
-    except ValueError:
-        return ""
+    from ..discovery import default_subnet
+    nets = []
+    for s in (f"{near_host}/24", default_subnet() or ""):      # рядом с прежним адресом, потом сеть компьютера
+        try:
+            n = ipaddress.ip_network(s, strict=False)
+        except ValueError:
+            continue
+        if n not in nets:
+            nets.append(n)
     sem = asyncio.Semaphore(128)
     found: list[str] = []
 
@@ -1150,8 +1167,11 @@ async def find_by_serial(serial: str, near_host: str = "", timeout: float = 5.0)
         if (await fetch_serial_from_cert(h, 3)).upper() == serial:
             found.append(h)
 
-    await asyncio.gather(*(check(str(h)) for h in net.hosts() if str(h) != near_host))
-    return found[0] if found else ""
+    for net in nets:
+        await asyncio.gather(*(check(str(h)) for h in net.hosts() if str(h) != near_host))
+        if found:
+            return found[0]
+    return ""
 
 
 async def fetch_serial_from_cert(host: str, timeout: float = 5.0) -> str:

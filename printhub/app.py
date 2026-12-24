@@ -38,7 +38,7 @@ from .analysis.cost import calc_cost
 from .crm_sync import DEFAULT_URL as CRM_DEFAULT_URL, CrmSync
 from .db import DEFAULT_SETTINGS, Database
 from .tunnel import Tunnel
-from .discovery import default_subnet, discover_all
+from .discovery import default_subnet, discover_all, parse_subnet
 from .drivers import all_driver_classes, get_driver_class
 from .drivers.base import DriverError, NotSupported
 from .library import analyze_path, detect_kind, safe_filename, store_upload
@@ -269,10 +269,22 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
 
     @app.post("/api/printers")
     async def add_printer(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        cfg = cfg_from_body(body)
+        cfg = remembered(cfg_from_body(body))
+        old = mgr.known_as(cfg.kind, cfg.host, cfg.serial, cfg.port)
+        if old:             # тот же принтер ещё раз — обновляем, а не плодим двойника
+            cfg.id = old.id
+            cfg.access_code, cfg.api_key = cfg.access_code or old.access_code, cfg.api_key or old.api_key
         db.save_printer(cfg)
         await mgr.add_driver(cfg)
         return mgr.snapshot(cfg.id)
+
+    def remembered(cfg: PrinterConfig) -> PrinterConfig:
+        """Принтер уже был в списке, а код не ввели — берём прежний."""
+        k = db.known_printer(cfg.kind, cfg.serial, cfg.host)
+        for f in ("access_code", "api_key"):
+            if getattr(cfg, f) in ("", "••••"):
+                setattr(cfg, f, k.get(f) or "")
+        return cfg
 
     @app.put("/api/printers/{pid}")
     async def update_printer(pid: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
@@ -310,7 +322,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
 
     @app.post("/api/printers/diagnose")
     async def diagnose_printer(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        cfg = cfg_from_body(with_stored_secrets(body), "diag")
+        cfg = remembered(cfg_from_body(with_stored_secrets(body), "diag"))
         drv = mgr.make_driver(cfg)
         drv.on_update = None
         try:
@@ -325,7 +337,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
 
     @app.post("/api/printers/test")
     async def test_printer(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        cfg = cfg_from_body(with_stored_secrets(body), "test")
+        cfg = remembered(cfg_from_body(with_stored_secrets(body), "test"))
         drv = mgr.make_driver(cfg)
         drv.on_update = None
         try:
@@ -341,16 +353,44 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
     async def discover(scan: bool = True, subnet: str = "") -> dict[str, Any]:
         return await discover_printers(scan, subnet)
 
-    async def discover_printers(scan: bool = True, subnet: str = "") -> dict[str, Any]:
+    @app.get("/api/discover/stream")
+    async def discover_stream(subnet: str = "") -> StreamingResponse:
+        """Поиск с показом по ходу: строки JSON — {"printer": …} по мере находок, в конце {"done": …}."""
+        if subnet.strip():
+            parse_subnet(subnet)           # опечатка в адресе — ошибка сразу, а не «ничего не найдено»
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+        async def work() -> None:
+            try:
+                q.put_nowait({"done": await discover_printers(True, subnet.strip(), lambda x: q.put_nowait({"printer": x}))})
+            except Exception as e:  # noqa: BLE001
+                log.exception("поиск принтеров")
+                q.put_nowait({"error": str(e) or type(e).__name__})
+
+        async def gen():  # noqa: ANN202
+            task = asyncio.create_task(work())
+            try:
+                while True:
+                    m = await q.get()
+                    yield json.dumps(m, ensure_ascii=False, default=str) + "\n"
+                    if "printer" not in m:
+                        return
+            finally:
+                task.cancel()              # окно закрыли — сеть больше не опрашиваем
+        return StreamingResponse(gen(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+
+    async def discover_printers(scan: bool = True, subnet: str = "", on_found: Any = None) -> dict[str, Any]:
         s = subnet or db.get_settings().get("discovery_subnet") or None
         t = time.time()
-        found = await discover_all(scan=scan, subnet=s)
-        known = {(p.kind, p.host) for p in db.list_printers()}
-        items = []
+
+        def view(d: Any) -> dict[str, Any]:
+            k = db.known_printer(d.kind, d.serial, d.host)
+            return {**d.__dict__, "already_added": mgr.known_as(d.kind, d.host, d.serial) is not None,
+                    "code_saved": bool(k.get("access_code") or k.get("api_key")), "saved_name": k.get("name") or ""}
+        found = await discover_all(scan=scan, subnet=s, on_found=(lambda d: on_found(view(d))) if on_found else None)
         for d in found:
-            x = d.__dict__.copy()
-            x["already_added"] = (d.kind, d.host) in known
-            items.append(x)
+            await mgr.moved(d)
+        items = [view(d) for d in found]
         return {"subnet": s or default_subnet(), "took_s": round(time.time() - t, 1), "printers": items}
 
     @app.post("/api/printers/{pid}/action")
@@ -1315,7 +1355,10 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         body.setdefault("name", body.get("host") or "")
         if any(p.kind == body.get("kind") and p.host == str(body.get("host") or "").strip() for p in db.list_printers()):
             raise ValueError("Принтер уже добавлен")
-        cfg = cfg_from_body(body)
+        cfg = remembered(cfg_from_body(body))
+        if old := mgr.known_as(cfg.kind, cfg.host, cfg.serial, cfg.port):
+            cfg.id = old.id
+            cfg.access_code, cfg.api_key = cfg.access_code or old.access_code, cfg.api_key or old.api_key
         drv = mgr.make_driver(cfg)
         drv.on_update = None
         try:

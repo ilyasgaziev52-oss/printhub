@@ -10,7 +10,7 @@ import asyncio
 import ipaddress
 import logging
 import socket
-from typing import Optional
+from typing import Callable, Optional
 
 from .drivers import all_driver_classes, get_driver_class
 from .models import DiscoveredPrinter
@@ -61,14 +61,27 @@ async def _port_open(host: str, port: int, timeout: float) -> bool:
         return False
 
 
-async def scan_subnet(subnet: Optional[str] = None, timeout: float = 0.6,
-                      concurrency: int = 300) -> list[DiscoveredPrinter]:
+OnFound = Callable[[DiscoveredPrinter], None]
+
+
+def parse_subnet(subnet: str) -> ipaddress.IPv4Network:
+    """«192.168.1.0/24», просто адрес (вся его подсеть /24) → сеть. Непонятное — ValueError с текстом для человека."""
+    s = subnet.strip()
+    try:
+        net = ipaddress.IPv4Network(s if "/" in s else f"{s}/24", strict=False)
+    except ValueError as e:
+        raise ValueError(f"Не похоже на адрес сети: «{s}». Пример: 192.168.1.0/24") from e
+    if net.num_addresses > 1024:
+        raise ValueError("Слишком большая подсеть для сканирования (максимум /22)")
+    return net
+
+
+async def scan_subnet(subnet: Optional[str] = None, timeout: float = 0.6, concurrency: int = 300,
+                      on_found: Optional[OnFound] = None) -> list[DiscoveredPrinter]:
     subnet = subnet or default_subnet()
     if not subnet:
         return []
-    net = ipaddress.ip_network(subnet, strict=False)
-    if net.num_addresses > 1024:
-        raise ValueError("Слишком большая подсеть для сканирования (максимум /22)")
+    net = parse_subnet(subnet)
     sem = asyncio.Semaphore(concurrency)
     found: list[DiscoveredPrinter] = []
     me = local_ipv4()
@@ -88,6 +101,8 @@ async def scan_subnet(subnet: Optional[str] = None, timeout: float = 0.6,
                 d = None
             if d:
                 found.append(d)
+                if on_found:
+                    on_found(d)
 
     tasks = [check(str(h), p) for h in net.hosts() if str(h) != me for p in PORT_HINTS]
     await asyncio.gather(*tasks)
@@ -95,10 +110,17 @@ async def scan_subnet(subnet: Optional[str] = None, timeout: float = 0.6,
 
 
 async def discover_all(scan: bool = True, subnet: Optional[str] = None,
-                       timeout: float = 4.0) -> list[DiscoveredPrinter]:
-    jobs = [cls.discover(timeout) for cls in all_driver_classes()]
+                       timeout: float = 4.0, on_found: Optional[OnFound] = None) -> list[DiscoveredPrinter]:
+    """on_found — сразу о каждом найденном (может повториться с более полными сведениями); итог — весь список."""
+    async def ask(cls: type) -> list[DiscoveredPrinter]:
+        r = await cls.discover(timeout)
+        for d in r if on_found else ():
+            on_found(d)
+        return r
+
+    jobs = [ask(cls) for cls in all_driver_classes()]
     if scan:
-        jobs.append(scan_subnet(subnet))
+        jobs.append(scan_subnet(subnet, on_found=on_found))
     results = await asyncio.gather(*jobs, return_exceptions=True)
     merged: dict[tuple[str, str], DiscoveredPrinter] = {}
     for r in results:

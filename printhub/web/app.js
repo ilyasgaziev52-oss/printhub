@@ -16,9 +16,7 @@ const S = {
   menuOpen: null,         // у какой карточки открыто меню «Ещё»
   tab: localStorageGet('tab') || 'printers',
   sub: 'list',            // вкладка «Модели»: list | prepare | calc | mold
-  addOpen: false,         // панель «Найти / добавить» на вкладке «Принтеры»
-  found: null,            // результат последнего поиска в сети
-  discSubnet: '',
+  discSubnet: '',         // «искать в другой сети» в окне добавления принтера
   printers: {},          // id -> snapshot
   order: [],
   drivers: [],
@@ -150,15 +148,27 @@ const fmtSize = (b) => (b == null ? '—' : b > 1048576 ? fmtNum(b / 1048576, 1)
 const fmtDate = (ts) => (ts ? new Date(ts * 1000).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—');
 const money = (v) => fmtNum(v, 2) + ' ' + (S.settings.currency || '₸');
 
-function modal(title, bodyHtml, { wide = false } = {}) {
+function modal(title, bodyHtml, { wide = false, onClose = null } = {}) {
   const bg = document.createElement('div');
   bg.className = 'modal-bg';
-  bg.innerHTML = `<div class="modal" style="${wide ? 'width:min(1000px,100%)' : ''}"><h3>${esc(title)}<button class="x" aria-label="Закрыть">×</button></h3><div class="mbody">${bodyHtml}</div></div>`;
-  const close = () => bg.remove();
-  bg.addEventListener('click', (e) => { if (e.target === bg) close(); });
+  bg.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="${wide ? 'width:min(1000px,100%)' : ''}"><h3><span class="modal-title">${esc(title)}</span><button class="x" aria-label="Закрыть">×</button></h3><div class="mbody">${bodyHtml}</div></div>`;
+  const before = document.activeElement;
+  const onKey = (e) => { if (e.key === 'Escape' && $$('.modal-bg').pop() === bg) { e.stopPropagation(); close(); } };
+  const close = () => {
+    if (!bg.isConnected) return;
+    bg.remove();
+    document.removeEventListener('keydown', onKey);
+    if (onClose) onClose();
+    if (before && before.isConnected) before.focus({ preventScroll: true });
+  };
+  document.addEventListener('keydown', onKey);
+  // закрывать, только если и нажали, и отпустили на фоне: выделение текста мышью за край окна его не закроет
+  let down = null;
+  bg.addEventListener('pointerdown', (e) => { down = e.target; });
+  bg.addEventListener('click', (e) => { if (e.target === bg && down === bg) close(); });
   $('.x', bg).onclick = close;
   document.body.appendChild(bg);
-  return { el: $('.mbody', bg), close };
+  return { el: $('.mbody', bg), root: bg, close };
 }
 
 function confirmBox(text) { return window.confirm(text); }
@@ -238,7 +248,7 @@ const TAB_ALIAS = { discover: ['printers'], library: ['models', 'list'], prepare
   mold: ['models', 'mold'],
   queue: ['jobs'], history: ['jobs'], materials: ['settings'] };
 function setTab(tab, sub) {
-  if (tab === 'discover') S.addOpen = true;
+  if (tab === 'discover') setTimeout(addPrinterWizard);
   if (TAB_ALIAS[tab]) [tab, sub] = [TAB_ALIAS[tab][0], sub || TAB_ALIAS[tab][1]];
   if (!['printers', 'models', 'jobs', 'production', 'settings'].includes(tab)) tab = 'printers';
   if (tab === 'models') S.sub = sub || 'list';
@@ -365,14 +375,15 @@ $('#theme-switch').addEventListener('click', (e) => {
 // ------------------------------------------------------------------ принтеры
 function renderPrinters() {
   const main = $('#main');
-  const open = S.addOpen || !S.order.length;
   main.innerHTML = `<div class="row" style="margin-bottom:12px"><h2 style="margin:0">Принтеры</h2>
     <span class="muted small" id="summary"></span><span class="spacer"></span>
-    ${S.order.length ? `<button class="btn ${open ? '' : 'primary'}" id="add-toggle">${open ? '✕ Скрыть поиск' : '🔍 Найти / ＋ добавить принтер'}</button>` : ''}</div>
-    <div id="add-panel" class="${open ? '' : 'hidden'}" style="margin-bottom:16px"></div>
+    ${S.order.length ? '<button class="btn primary" data-add-printer>＋ Добавить принтер</button>' : ''}</div>
+    ${S.order.length ? '' : `<div class="panel hero"><div class="hero-art">${['enclosed', 'a1mini', 'bedslinger', 'resin'].map((x) => `<img src="printers/${x}.svg" alt="">`).join('')}</div>
+      <h2>Подключите первый принтер</h2>
+      <p class="muted">Программа сама найдёт Bambu Lab, Elegoo, Anycubic и Klipper в вашей сети. Принтер должен быть включён.</p>
+      <button class="btn primary big" data-add-printer>🔍 Найти принтеры</button></div>`}
     <div class="grid pc-grid" id="cards"></div>`;
-  if ($('#add-toggle')) $('#add-toggle').onclick = () => { S.addOpen = !open; renderPrinters(); };
-  if (open) renderDiscover();
+  $$('[data-add-printer]', main).forEach((x) => { x.onclick = () => addPrinterWizard(); });
   const cards = $('#cards');
   for (const id of S.order) {
     const card = document.createElement('div');
@@ -454,7 +465,9 @@ function updatePrinterCard(id) {
       ${activeMat ? `<span class="pc-chip"><span class="swatch" style="background:${esc(activeMat.color || '#888')}"></span>${esc(activeMat.type || activeMat.name || '')}</span>` : ''}
       ${queueCount ? `<span class="pc-chip">в очереди: ${queueCount}</span>` : ''}</div>
     ${st.error ? `<div class="msg err">⚠ ${esc(st.error)}</div>` : ''}
-    ${state === 'offline' && p.last_error ? `<div class="msg err small">${esc(p.last_error)}</div>` : ''}`);
+    ${state === 'offline' && p.last_error ? `<div class="msg err small">${esc(p.last_error.replace(/^\w+(Error|Exception): /, ''))}</div>
+      ${SECRET[cfg.kind] && /код доступа|401|ключ/i.test(p.last_error) ? '<button class="btn small primary pc-code" data-newcode>🔑 Вписать новый код</button>' : ''}` : ''}`);
+  if ($('[data-newcode]', card)) $('[data-newcode]', card).onclick = () => newCode(id);
 
   const kv = [];
   if (st.filename) kv.push(['Файл', `<span style="overflow-wrap:anywhere">${esc(st.filename)}</span>`]);
@@ -515,9 +528,14 @@ async function printerAction(id, a) {
     return refreshPrinters();
   }
   if (a === 'speed') {
-    const isBambu = p.config.kind === 'bambu';
-    const v = window.prompt(isBambu ? 'Режим скорости: 1 — тихий, 2 — стандарт, 3 — спорт, 4 — турбо' : 'Скорость печати, % (100 — норма)', isBambu ? '2' : '100');
-    if (v) return guard(() => api(`/printers/${id}/action`, { method: 'POST', json: { action: 'speed', value: v } }), 'Скорость изменена');
+    const now = p.status || {};
+    const opts = p.config.kind === 'bambu' ? [['1', 'Тихий', '50%'], ['2', 'Стандарт', '100%'], ['3', 'Спорт', '124%'], ['4', 'Турбо', '166%']]
+      : [['50', '50%', 'медленно'], ['75', '75%', ''], ['100', '100%', 'обычная'], ['125', '125%', ''], ['150', '150%', 'быстро']];
+    const cur = (o) => (p.config.kind === 'bambu' ? o[1].toLowerCase() === now.speed_level : +o[0] === Math.round(now.speed_pct || 0));
+    const m = modal('Скорость печати', `<div class="seg">${opts.map((o) => `<button class="${cur(o) ? 'active' : ''}" data-v="${o[0]}"><b>${o[1]}</b><span class="small">${o[2]}</span></button>`).join('')}</div>`);
+    $$('[data-v]', m.el).forEach((b) => { b.onclick = () => { m.close();
+      guard(() => api(`/printers/${id}/action`, { method: 'POST', json: { action: 'speed', value: b.dataset.v } }), 'Скорость изменена'); }; });
+    return undefined;
   }
   if (a === 'gcode') {
     const v = window.prompt('G-code команда (например G28 или M104 S200):');
@@ -716,163 +734,326 @@ const PRESETS = {
   'Anycubic Kobra 2 / Kobra (через OctoPrint)': { kind: 'octoprint', build_volume: [220, 220, 250], power_w: 130 },
 };
 
-async function renderDiscover() {
-  if (!S.drivers.length) S.drivers = await api('/drivers');
-  const el = view('add-panel');
-  el.innerHTML = `
-  <div class="cols">
-    <div>
-      <div class="panel">
-        <div class="row"><h3 style="margin:0">Поиск в локальной сети</h3><span class="spacer"></span>
-          <label class="row small muted"><input type="checkbox" id="scan" checked> сканировать подсеть</label>
-          <input id="subnet" value="${esc(S.discSubnet)}" placeholder="${esc(S.info.subnet || '192.168.1.0/24')}" style="width:160px" title="Подсеть для сканирования">
-          <button class="btn primary" id="discover-btn">🔍 Найти принтеры</button></div>
-        <p class="muted small">Bambu Lab находятся по SSDP, Elegoo — по SDCP и UDP-запросу Centauri 2, Anycubic, Klipper и OctoPrint — сканированием портов.
-          Программа должна работать на компьютере в той же сети, что и принтеры. Поиск занимает до 15 секунд.</p>
-        <div id="found"></div>
-      </div>
-    </div>
-    <div>
-      <div class="panel"><h3>Добавить вручную</h3>
-        <label class="field">Модель (заполнит тип и размеры)
-          <select id="preset"><option value="">— выберите —</option>${Object.keys(PRESETS).map((k) => `<option>${esc(k)}</option>`).join('')}</select></label>
-        <div style="margin-top:10px"><button class="btn primary" id="manual-btn">Заполнить данные…</button></div>
-        <details class="muted small" style="margin-top:12px"><summary>Какие принтеры поддерживаются и что для них нужно</summary>
-          ${S.drivers.map((d) => `<p><b>${esc(d.title)}</b> — ${esc(d.help)}</p>`).join('')}</details>
-      </div>
-    </div>
-  </div>`;
-  $('#discover-btn').onclick = runDiscovery;
-  $('#subnet').oninput = () => { S.discSubnet = $('#subnet').value; };
-  if (S.found) renderFound(S.found);
-  $('#manual-btn').onclick = () => {
-    const name = $('#preset').value;
-    const pr = PRESETS[name] || { kind: 'bambu' };
-    editPrinter({ name: name || '', model: name || '', technology: 'fdm', ...pr });
-  };
-}
+const BRANDS = [
+  ['Bambu Lab', 'enclosed', 'X1, P1, P2S, A1, H2'], ['Elegoo', 'bedslinger', 'Centauri, Neptune, Saturn, Mars'],
+  ['Anycubic', 'a1mini', 'Kobra, Photon'], ['', 'corexy-open', 'Klipper, OctoPrint, другие'],
+];
+/** Что сделать на самом принтере, чтобы он подключился: коротко, по шагам. */
+const CONNECT_STEPS = {
+  bambu: ['На экране принтера откройте <b>Настройки → Сеть (WLAN)</b>', 'Перепишите сюда <b>код доступа</b> (Access Code), 8 символов',
+    'Чтобы запускать и останавливать печать отсюда, там же включите <b>LAN Only</b> и <b>Режим разработчика</b>. После этого код меняется — впишите новый'],
+  elegoo_cc2: ['На экране принтера включите режим <b>LAN Only</b>', 'Если на принтере задан код доступа — впишите его, если нет — оставьте поле пустым'],
+  elegoo_sdcp: ['Принтер должен быть включён и подключён к той же сети. Пароль не нужен'],
+  anycubic_lan: ['На экране принтера откройте <b>Настройки → Сеть</b> и включите <b>LAN-режим</b>', 'Облако и приложение Anycubic в этом режиме не работают'],
+  anycubic_photon: ['Достаточно адреса. Печатать можно файлы, которые уже лежат на флешке принтера'],
+  moonraker: ['Достаточно адреса. API-ключ нужен, только если в Moonraker включена авторизация'],
+  octoprint: ['В OctoPrint откройте <b>Настройки → Application Keys</b> и создайте ключ', 'Вставьте его сюда'],
+};
+/** Какой секрет нужен этому типу подключения: [поле, подпись, обязателен ли, подсказка в поле]. */
+const SECRET = {
+  bambu: ['access_code', 'Код доступа', true, '8 символов с экрана'], elegoo_cc2: ['access_code', 'Код доступа', false, 'если задан на принтере'],
+  octoprint: ['api_key', 'API-ключ', true, ''], moonraker: ['api_key', 'API-ключ', false, 'если включена авторизация'],
+};
+const presetOf = (model) => PRESETS[Object.keys(PRESETS).find((k) => k.toLowerCase() === String(model || '').toLowerCase())];
+const isAdded = (d) => d.already_added || Object.values(S.printers).some(({ config: c }) => c.host === d.host && c.kind === d.kind && (!c.port || !d.port || c.port === d.port));
+const artImg = (d) => `<span class="aw-art"><img src="printers/${printerArt(d)}.svg" alt=""></span>`;
 
-async function runDiscovery() {
-  const btn = $('#discover-btn');
-  btn.disabled = true; btn.textContent = 'Ищу… (до 15 с)';
-  $('#found').innerHTML = '';
-  const q = new URLSearchParams({ scan: $('#scan').checked, subnet: $('#subnet').value.trim() });
-  const res = await guard(() => api('/discover?' + q));
-  if (!$('#discover-btn')) return;           // пользователь ушёл со страницы
-  btn.disabled = false; btn.textContent = '🔍 Найти принтеры';
-  if (!res) return;
-  S.found = res;
-  renderFound(res);
-}
+/** Окно «Добавить принтер»: поиск → (код доступа) → готово; или вручную: марка → модель → адрес. */
+async function addPrinterWizard() {
+  if ($('.aw')) return;
+  let ctl = null;                                   // идущий поиск
+  const m = modal('Добавить принтер', '<div class="aw"></div>', { onClose: () => { if (ctl) ctl.abort(); } });
+  const box = $('.aw', m.el);
+  const title = (s) => { $('.modal-title', m.root).textContent = s; };
+  const found = new Map();
+  let last = null;
+  if (!S.drivers.length) S.drivers = await guard(() => api('/drivers')) || [];
 
-function renderFound(res) {
-  if (!$('#found')) return;
-  if (!res.printers.length) {
-    $('#found').innerHTML = `<div class="msg">Ничего не найдено в ${esc(res.subnet || 'сети')} за ${res.took_s} с.
-      Проверьте, что компьютер и принтеры в одной сети и принтеры включены. Bambu Lab: включите «LAN Only» и «Режим разработчика».</div>`;
-    return;
+  function back(fn, text = 'Назад') {
+    const b = document.createElement('button');
+    b.className = 'btn small aw-back'; b.textContent = `← ${text}`; b.onclick = fn;
+    box.prepend(b);
   }
-  const kindTitle = Object.fromEntries(S.drivers.map((d) => [d.kind, d.title]));
-  $('#found').innerHTML = `<p class="muted small">Подсеть ${esc(res.subnet)}, ${res.took_s} с</p>
-    <div class="table-wrap"><table><thead><tr><th>Принтер</th><th>Адрес</th><th>Протокол</th><th></th></tr></thead><tbody>
-    ${res.printers.map((d, i) => `<tr><td><b>${esc(d.name || d.model || d.host)}</b><div class="small muted">${esc(d.model)} ${d.serial ? '· ' + esc(d.serial) : ''} ${d.firmware ? '· ' + esc(d.firmware) : ''}</div>
-      ${d.notes ? `<div class="small muted">${esc(d.notes)}</div>` : ''}</td>
-      <td>${esc(d.host)}</td><td class="small">${esc(kindTitle[d.kind] || d.kind)}</td>
-      <td>${d.already_added || Object.values(S.printers).some((p) => p.config.host === d.host) ? '<span class="muted small">добавлен</span>' : `<button class="btn small primary" data-add="${i}">Добавить</button>`}</td></tr>`).join('')}
-    </tbody></table></div>`;
-  $$('[data-add]').forEach((b) => {
-    b.onclick = () => {
-      const d = res.printers[+b.dataset.add];
-      const preset = Object.entries(PRESETS).find(([k]) => d.model && k.toLowerCase().includes(String(d.model).toLowerCase()));
-      editPrinter({ kind: d.kind, host: d.host, name: d.name || d.model || d.host, model: d.model, serial: d.serial,
-        technology: d.technology, port: d.port || 0, ...(preset ? { build_volume: preset[1].build_volume, power_w: preset[1].power_w } : {}) }, d.needs);
+
+  // ------------------------------------------------ шаг 1: поиск
+  function showSearch() {
+    title('Добавить принтер');
+    box.innerHTML = `<div class="aw-status" role="status"></div><div class="aw-list"></div>
+      <div class="aw-foot"><button class="btn" data-manual>Нет в списке? Добавить вручную</button><span class="spacer"></span>
+        <details class="aw-net"><summary>Искать в другой сети</summary><form class="row"><input name="net" aria-label="Адрес сети"
+          value="${esc(S.discSubnet)}" placeholder="${esc(S.info.subnet || '192.168.1.0/24')}"><button class="btn">Искать</button></form></details></div>`;
+    $('[data-manual]', box).onclick = showBrands;
+    $('form', box).onsubmit = (e) => { e.preventDefault(); S.discSubnet = e.target.net.value.trim(); search(); };
+    drawStatus(); drawList();
+  }
+  function drawStatus() {
+    const el = $('.aw-status', box);
+    if (!el) return;
+    const n = found.size;
+    const count = `${n} ${plural(n, 'принтер', 'принтера', 'принтеров')}`;
+    if (ctl) {
+      el.innerHTML = `<span class="radar" aria-hidden="true"><i></i><i></i><i></i></span><div><b>${n ? `Нашёл ${count}, ищу дальше…` : 'Ищу принтеры в сети…'}</b>
+        <div class="small muted">Обычно до 15 секунд</div></div>`;
+    } else if (last && last.error) {
+      el.innerHTML = `<span class="aw-ico">⚠️</span><div><b>Поиск не получился</b><div class="small muted">${esc(last.error)}</div></div>
+        <span class="spacer"></span><button class="btn small" data-again>↻ Ещё раз</button>`;
+    } else if (n) {
+      el.innerHTML = `<span class="aw-ico">✅</span><div><b>${plural(n, 'Найден', 'Найдено', 'Найдено')} ${count}</b>
+        <div class="small muted">Выберите, какой подключить</div></div><span class="spacer"></span><button class="btn small" data-again>↻ Ещё раз</button>`;
+    } else {
+      el.innerHTML = `<span class="aw-ico">🔍</span><div><b>Пока никого не нашёл</b><div class="small muted">Сеть ${esc((last && last.subnet) || '')}</div></div>
+        <span class="spacer"></span><button class="btn small primary" data-again>↻ Искать ещё раз</button>`;
+    }
+    if ($('[data-again]', el)) $('[data-again]', el).onclick = search;
+  }
+  function drawList() {
+    const el = $('.aw-list', box);
+    if (!el) return;
+    if (!found.size) {
+      el.innerHTML = ctl ? '<div class="aw-card aw-skel"></div><div class="aw-card aw-skel"></div>'
+        : `<div class="aw-tips"><b>Что проверить</b><ul><li>Принтер включён и подключён к Wi-Fi или кабелю</li>
+          <li>Компьютер с программой в той же сети: не гостевой Wi-Fi и без VPN</li>
+          <li>Anycubic и Centauri 2: на принтере включён режим LAN</li></ul></div>`;
+      return;
+    }
+    const seen = new Set($$('.aw-card', el).map((c) => c.dataset.k));
+    el.innerHTML = [...found].map(([k, d]) => {
+      const name = d.name || d.model || d.host;
+      const sub = [d.model && d.model !== name ? d.model : '', d.host].filter(Boolean).join(' · ');
+      return `<button class="aw-card ${seen.has(k) ? '' : 'aw-new'}" data-k="${esc(k)}" ${isAdded(d) ? 'disabled' : ''}>${artImg(d)}
+        <span class="aw-txt"><b>${esc(name)}</b><span class="small muted">${esc(sub)}</span></span>
+        ${isAdded(d) ? '<span class="badge idle">✓ Уже добавлен</span>' : '<span class="aw-go">Подключить ›</span>'}</button>`;
+    }).join('');
+    $$('.aw-card', el).forEach((c) => { c.onclick = () => pick(found.get(c.dataset.k)); });
+  }
+  async function search() {
+    if (ctl) ctl.abort();
+    const my = ctl = new AbortController();
+    found.clear(); last = null;
+    drawStatus(); drawList();
+    try {
+      const resp = await fetch('api/discover/stream?' + new URLSearchParams({ subnet: S.discSubnet }), { signal: my.signal });
+      if (resp.status === 401) showLock();
+      if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail || resp.statusText);
+      const rd = resp.body.getReader(), dec = new TextDecoder();
+      let buf = '';
+      const put = (d) => { const k = `${d.kind}:${d.host}`, was = found.get(k) || {};
+        found.set(k, { ...was, ...Object.fromEntries(Object.entries(d).filter(([, v]) => v !== '' && v != null)) }); };
+      for (;;) {
+        const { done, value } = await rd.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop();
+        for (const ln of lines.filter(Boolean)) {
+          const x = JSON.parse(ln);
+          if (x.printer) put(x.printer);
+          if (x.done) { x.done.printers.forEach(put); last = x.done; }
+          if (x.error) last = { error: x.error };
+        }
+        if (ctl === my) { drawStatus(); drawList(); }
+      }
+      if (!last) last = { error: 'Связь с программой прервалась' };
+    } catch (e) { if (my.signal.aborted) return; last = { error: e.message || String(e) }; }
+    if (ctl !== my) return;
+    ctl = null;
+    drawStatus(); drawList();
+  }
+
+  // ------------------------------------------------ найденный принтер
+  function pick(d) {
+    const pr = presetOf(d.model) || {};
+    showConnect({ code_saved: d.code_saved, kind: d.kind, host: d.host, name: d.saved_name || d.name || d.model || d.host, model: d.model || '', serial: d.serial || '',
+      technology: d.technology || pr.technology || 'fdm', port: d.port || 0, build_volume: pr.build_volume, power_w: pr.power_w }, showSearch, true);
+  }
+
+  // ------------------------------------------------ вручную: марка → модель
+  function showBrands() {
+    title('Какой у вас принтер?');
+    box.innerHTML = `<div class="aw-grid">${BRANDS.map(([b, art, sub], i) => `<button class="aw-tile" data-i="${i}"><img src="printers/${art}.svg" alt="">
+      <b>${esc(b || 'Другой')}</b><span class="small muted">${esc(sub)}</span></button>`).join('')}</div>`;
+    back(showSearch, 'К поиску');
+    $$('.aw-tile', box).forEach((x) => { x.onclick = () => (BRANDS[+x.dataset.i][0] ? showModels(BRANDS[+x.dataset.i][0]) : showOther()); });
+  }
+  function showModels(brand) {
+    title(brand);
+    const list = Object.entries(PRESETS).filter(([k]) => k.startsWith(brand));
+    box.innerHTML = `<div class="aw-grid aw-models">${list.map(([k, p]) => `<button class="aw-tile" data-m="${esc(k)}">
+      <img src="printers/${printerArt({ ...p, model: k })}.svg" alt=""><b>${esc(k.slice(brand.length + 1))}</b></button>`).join('')}</div>`;
+    back(showBrands);
+    $$('.aw-tile', box).forEach((x) => { x.onclick = () => { const k = x.dataset.m;
+      showConnect({ technology: 'fdm', ...PRESETS[k], name: k, model: k, host: '' }, () => showModels(brand)); }; });
+  }
+  function showOther() {
+    title('Другой принтер');
+    box.innerHTML = `<div class="aw-list">${[['moonraker', 'Принтер на Klipper', 'Creality K1 и K2 с root, Voron, самосборные. Подключение через Moonraker'],
+      ['octoprint', 'Принтер через OctoPrint', 'Старые принтеры без сети: к ним по USB подключён OctoPrint']]
+      .map(([k, n, s]) => `<button class="aw-card" data-kind="${k}">${artImg({})}<span class="aw-txt"><b>${n}</b><span class="small muted">${s}</span></span><span class="aw-go">›</span></button>`).join('')}</div>`;
+    back(showBrands);
+    $$('.aw-card', box).forEach((x) => { x.onclick = () => showConnect({ kind: x.dataset.kind, technology: 'fdm', name: '', model: '', host: '' }, showOther); });
+  }
+
+  // ------------------------------------------------ шаг 2: код доступа и подключение
+  function showConnect(cfg, goBack, wasFound = false) {
+    title('Подключение');
+    let sec = SECRET[cfg.kind];
+    if (sec && cfg.code_saved) sec = [sec[0], sec[1], false, 'сохранён с прошлого раза'];
+    box.innerHTML = `<form class="aw-form" novalidate><div class="aw-head">${artImg(cfg)}<div class="aw-txt"><b>${esc(cfg.model || cfg.name || 'Принтер')}</b>
+        <span class="small muted">${wasFound ? esc(cfg.host) : 'Нужен его адрес в сети'}</span></div></div>
+      <ol class="aw-steps">${(cfg.code_saved ? ['Этот принтер уже был в списке, <b>код помню</b>. Просто нажмите «Подключить»'] : CONNECT_STEPS[cfg.kind] || []).map((s) => `<li>${s}</li>`).join('')}</ol>
+      <div class="form form-2">
+        ${wasFound ? '' : '<label class="field">IP-адрес принтера<input name="host" inputmode="decimal" placeholder="192.168.1.50" autocomplete="off"></label>'}
+        ${sec ? `<label class="field">${sec[1]}${sec[2] ? '' : ' (необязательно)'}<input name="secret" class="aw-code" placeholder="${esc(sec[3])}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>` : ''}
+        <label class="field">Как назвать<input name="name" value="${esc(cfg.name)}" placeholder="Например: Bambu №1"></label></div>
+      <div class="aw-res" role="status"></div>
+      <div class="row"><span class="spacer"></span><button class="btn primary big" data-go>Подключить</button></div></form>`;
+    back(goBack);
+    const f = $('form', box), out = $('.aw-res', box), go = $('[data-go]', box);
+    (f.host || f.secret || f.elements.name).focus();
+    const body = () => ({ ...cfg, host: f.host ? f.host.value.trim() : cfg.host, name: f.elements.name.value.trim() || cfg.name || cfg.model || (f.host ? f.host.value.trim() : cfg.host),
+      ...(sec ? { [sec[0]]: f.secret.value.trim() } : {}) });
+    const need = (inp, text) => { inp.focus(); inp.setAttribute('aria-invalid', 'true'); out.innerHTML = `<div class="aw-bad">${esc(text)}</div>`; };
+    f.oninput = (e) => e.target.removeAttribute('aria-invalid');
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      if (f.host && !f.host.value.trim()) return need(f.host, 'Впишите IP-адрес: он есть на экране принтера, в настройках сети');
+      if (sec && sec[2] && !f.secret.value.trim()) return need(f.secret, `Впишите: ${sec[1].toLowerCase()}`);
+      const b = body();
+      if (isAdded(b)) return need(f.host || f.elements.name, 'Этот принтер уже добавлен');
+      go.disabled = true; go.textContent = 'Подключаю…';
+      out.innerHTML = '<div class="aw-wait"><span class="spin"></span> Проверяю связь с принтером, до 20 секунд</div>';
+      const res = await api('/printers/test', { method: 'POST', json: b }).catch((x) => ({ ok: false, error: x.message }));
+      if (!f.isConnected) return undefined;
+      go.disabled = false; go.textContent = 'Подключить';
+      if (res.ok) return add({ ...b, host: res.moved_to || b.host, serial: b.serial || res.serial || '', model: b.model || res.model || '' }, res.warning);
+      out.innerHTML = `<div class="aw-bad"><b>Не подключился</b><br>${esc(res.error || 'Принтер не ответил')}</div>
+        <div class="row"><button class="btn small" type="button" data-diag>🩺 Найти причину</button>
+          <button class="btn small" type="button" data-anyway>Добавить без проверки</button></div>`;
+      $('[data-diag]', out).onclick = () => diagnose(body(), (host) => { if (f.host) f.host.value = host; cfg.host = host; f.requestSubmit(); });
+      $('[data-anyway]', out).onclick = () => add(body());
+      return undefined;
     };
-  });
+  }
+  async function add(b, warning) {
+    const pr = presetOf(b.model);
+    if (pr && !b.build_volume) b = { ...b, build_volume: pr.build_volume, power_w: pr.power_w, technology: pr.technology || b.technology };
+    const res = await guard(() => api('/printers', { method: 'POST', json: b }));
+    if (!res) return;
+    await refreshPrinters();
+    found.forEach((d) => { if (d.host === b.host && d.kind === b.kind) d.already_added = true; });
+    title('Готово');
+    const left = [...found.values()].filter((d) => !isAdded(d)).length;
+    box.innerHTML = `<div class="aw-done"><div class="aw-ok">✓</div>${artImg(b)}<h2>${esc(b.name)}</h2><p class="muted">Принтер подключён</p>
+      ${warning ? `<div class="aw-warn small">${esc(warning)}</div>` : ''}
+      ${b.build_volume && b.build_volume[0] ? '' : '<p class="small muted">Размер стола неизвестен — его можно указать в настройках принтера.</p>'}
+      <div class="row" style="justify-content:center"><button class="btn" data-more>${left ? `Подключить ещё (${left})` : 'Добавить ещё один'}</button>
+        <button class="btn primary" data-close>Готово</button></div></div>`;
+    $('[data-more]', box).onclick = showSearch;
+    $('[data-close]', box).onclick = m.close;
+    $('[data-close]', box).focus();
+  }
+
+  showSearch();
+  search();
 }
 
-function editPrinter(cfg, needs = []) {
-  const isNew = !cfg.id;
-  const kinds = S.drivers.length ? S.drivers : [];
+/** Код на принтере сменился: одно поле, проверка и сохранение. Остальные настройки не трогаем. */
+function newCode(id) {
+  const cfg = S.printers[id].config, sec = SECRET[cfg.kind];
+  const m = modal('Новый код', `<form class="aw-form"><div class="aw-head">${artImg(cfg)}<div class="aw-txt"><b>${esc(cfg.name)}</b><span class="small muted">${esc(cfg.host)}</span></div></div>
+    <ol class="aw-steps">${CONNECT_STEPS[cfg.kind].map((s) => `<li>${s}</li>`).join('')}</ol>
+    <label class="field">${sec[1]}<input name="secret" class="aw-code" placeholder="${esc(sec[3])}" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
+    <div class="aw-res" role="status"></div><div class="row"><span class="spacer"></span><button class="btn primary big">Сохранить</button></div></form>`);
+  const f = $('form', m.el), out = $('.aw-res', f), go = $('.btn.primary', f);
+  f.secret.focus();
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const body = { ...cfg, [sec[0]]: f.secret.value.trim() };
+    go.disabled = true;
+    out.innerHTML = '<div class="aw-wait"><span class="spin"></span> Проверяю код, до 20 секунд</div>';
+    const r = await api('/printers/test', { method: 'POST', json: body }).catch((x) => ({ ok: false, error: x.message }));
+    go.disabled = false;
+    if (!r.ok) { out.innerHTML = `<div class="aw-bad">${esc(r.error || 'Принтер не ответил')}</div>`; f.secret.select(); return; }
+    if (await guard(() => api(`/printers/${id}`, { method: 'PUT', json: { [sec[0]]: body[sec[0]] } }), 'Код сохранён')) { m.close(); refreshPrinters(); }
+  };
+}
+
+/** Пошаговая проверка связи; useHost(адрес) — если принтер нашёлся по другому адресу. */
+async function diagnose(body, useHost) {
+  const d = modal('Почему не подключается', '<div class="aw-wait"><span class="spin"></span> Проверяю сеть, порты и вход. До минуты</div>');
+  const r = await guard(() => api('/printers/diagnose', { method: 'POST', json: body }));
+  if (!r) { d.close(); return; }
+  d.el.innerHTML = `<ul class="issues">${r.steps.map((s) => `<li class="${s.ok ? 'ok' : 'error'}">${s.ok ? '✓' : '✗'} <b>${esc(s.step)}</b>: ${esc(s.detail)}</li>`).join('')}</ul>
+    ${r.suggest_host ? `<p><button class="btn primary" id="diag-host">Использовать адрес ${esc(r.suggest_host)}</button></p>` : ''}
+    <p class="small muted" style="margin-top:10px">${r.ok ? 'Всё в порядке.' : 'Не получается исправить — пришлите снимок этого окна.'}</p>`;
+  if (r.suggest_host) $('#diag-host', d.el).onclick = () => { d.close(); useHost(r.suggest_host); };
+}
+
+/** Настройки уже добавленного принтера: главное сверху, остальное — под «Дополнительно». */
+function editPrinter(cfg) {
+  const kinds = S.drivers;
   const bv = cfg.build_volume || [0, 0, 0];
-  const m = modal(isNew ? 'Добавить принтер' : `Настройки — ${cfg.name}`, `
-    <div class="form">
-      <label class="field">Тип подключения<select name="kind">${kinds.map((d) => `<option value="${d.kind}" ${d.kind === cfg.kind ? 'selected' : ''}>${esc(d.title)}</option>`).join('')}</select></label>
-      <label class="field">Название<input name="name" value="${esc(cfg.name || '')}" placeholder="Например: Bambu #1"></label>
-      <label class="field">IP-адрес<input name="host" value="${esc(cfg.host || '')}" placeholder="192.168.1.50"></label>
-      <label class="field">Модель<input name="model" value="${esc(cfg.model || '')}"></label>
-      <label class="field" data-for="bambu elegoo_sdcp elegoo_cc2">Серийный номер (пусто — определить автоматически)<input name="serial" value="${esc(cfg.serial || '')}"></label>
-      <label class="field" data-for="bambu elegoo_cc2">Код доступа${cfg.kind === 'elegoo_cc2' ? ' (если задан на принтере)' : ' (LAN Access Code)'}<input name="access_code" value="${esc(cfg.access_code || '')}" ${needs.includes('access_code') ? 'autofocus' : ''}></label>
-      <label class="field" data-for="octoprint moonraker">API-ключ${cfg.kind === 'moonraker' ? ' (если включена авторизация)' : ''}<input name="api_key" value="${esc(cfg.api_key || '')}"></label>
-      <label class="field">Порт (0 — по умолчанию)<input name="port" type="number" value="${cfg.port || 0}"></label>
-      <label class="field">Технология<select name="technology"><option value="fdm" ${cfg.technology !== 'resin' ? 'selected' : ''}>FDM (пластик)</option><option value="resin" ${cfg.technology === 'resin' ? 'selected' : ''}>Фотополимер (смола)</option></select></label>
-      <label class="field">Область печати X × Y × Z, мм<span class="row"><input name="bx" type="number" value="${bv[0] || ''}" style="width:70px"><input name="by" type="number" value="${bv[1] || ''}" style="width:70px"><input name="bz" type="number" value="${bv[2] || ''}" style="width:70px"></span></label>
-      <label class="field">Мощность, Вт (для расчёта)<input name="power_w" type="number" value="${cfg.power_w || ''}"></label>
-      ${!isNew ? `<label class="field">Включён<select name="enabled"><option value="1" ${cfg.enabled !== false ? 'selected' : ''}>да</option><option value="0" ${cfg.enabled === false ? 'selected' : ''}>нет</option></select></label>` : ''}
+  const sec = SECRET[cfg.kind];
+  const field = (label, name, value, attrs = '') => `<label class="field">${label}<input name="${name}" value="${esc(value ?? '')}" ${attrs}></label>`;
+  const m = modal('Настройки принтера', `
+    <div class="aw-head">${artImg(cfg)}<div class="aw-txt"><b>${esc(cfg.name)}</b><span class="small muted">${esc(cfg.model || '')}</span></div><span class="spacer"></span>
+      <label class="switch"><input type="checkbox" name="enabled" ${cfg.enabled !== false ? 'checked' : ''}><i></i><span>Подключён</span></label></div>
+    <div class="form form-2" style="margin-top:16px">
+      ${field('Название', 'name', cfg.name)}
+      ${field('IP-адрес', 'host', cfg.host, 'inputmode="decimal"')}
+      ${sec ? field(sec[1], sec[0], cfg[sec[0]], `class="aw-code" autocomplete="off" placeholder="${esc(sec[3])}"`) : ''}
+      ${field('Мощность, Вт (для расчёта стоимости)', 'power_w', cfg.power_w || '', 'type="number" min="0"')}
     </div>
-    <div class="msg small" id="kind-help"></div>
-    <div class="row" style="margin-top:14px">
-      <button class="btn" id="test">Проверить соединение</button>
-      <button class="btn" id="diag" title="Пошаговая проверка: сеть, порты, вход, FTP">🩺 Диагностика</button>
-      <span id="test-res" class="small"></span><span class="spacer"></span>
-      ${!isNew ? '<button class="btn danger" id="del">Удалить</button>' : ''}
-      <button class="btn primary" id="save">${isNew ? 'Добавить' : 'Сохранить'}</button>
-    </div>`);
-  const f = m.el;
+    <div class="aw-res" role="status"></div>
+    <details class="aw-more"><summary>Дополнительно</summary><div class="form form-2">
+      <label class="field">Модель<input name="model" value="${esc(cfg.model || '')}" list="model-list"><datalist id="model-list">${Object.keys(PRESETS).map((k) => `<option>${esc(k)}</option>`).join('')}</datalist></label>
+      <label class="field">Тип подключения<select name="kind">${kinds.map((d) => `<option value="${d.kind}" ${d.kind === cfg.kind ? 'selected' : ''}>${esc(d.title)}</option>`).join('')}</select></label>
+      <label class="field">Чем печатает<select name="technology"><option value="fdm" ${cfg.technology !== 'resin' ? 'selected' : ''}>Пластик (FDM)</option><option value="resin" ${cfg.technology === 'resin' ? 'selected' : ''}>Смола</option></select></label>
+      <div class="field">Область печати, мм<span class="row aw-xyz">${['x', 'y', 'z'].map((a, i) => `<input name="b${a}" type="number" min="0" aria-label="${a.toUpperCase()}" placeholder="${a.toUpperCase()}" value="${bv[i] || ''}">`).join('<span>×</span>')}</span></div>
+      ${['bambu', 'elegoo_sdcp', 'elegoo_cc2'].includes(cfg.kind) ? field('Серийный номер', 'serial', cfg.serial, 'placeholder="определится сам"') : ''}
+      ${field('Порт', 'port', cfg.port || '', 'type="number" min="0" placeholder="обычный"')}
+    </div></details>
+    <div class="row aw-foot"><button class="btn danger" id="del">Удалить</button><span class="spacer"></span>
+      <button class="btn" id="test">Проверить связь</button><button class="btn primary" id="save">Сохранить</button></div>`);
+  const f = m.el, inp = (n) => $(`[name="${n}"]`, f), out = $('.aw-res', f);
   const val = () => {
-    const g = (n) => f.querySelector(`[name="${n}"]`)?.value ?? '';
-    return {
-      ...(cfg.id ? { id: cfg.id } : {}), kind: g('kind'), name: g('name') || g('host'), host: g('host').trim(), model: g('model'),
-      serial: g('serial').trim(), access_code: g('access_code').trim(), api_key: g('api_key').trim(), port: +g('port') || 0,
-      technology: g('technology'), build_volume: [+g('bx') || 0, +g('by') || 0, +g('bz') || 0], power_w: +g('power_w') || 0,
-      enabled: g('enabled') === '' ? true : g('enabled') === '1',
-    };
+    const g = (n, d = '') => (inp(n) ? inp(n).value.trim() : d);
+    return { id: cfg.id, kind: g('kind'), name: g('name') || g('host'), host: g('host'), model: g('model'), serial: g('serial', cfg.serial || ''),
+      access_code: g('access_code', cfg.access_code || ''), api_key: g('api_key', cfg.api_key || ''), port: +g('port') || 0, technology: g('technology'),
+      build_volume: [+g('bx') || 0, +g('by') || 0, +g('bz') || 0], power_w: +g('power_w') || 0, enabled: inp('enabled').checked };
   };
-  const updKind = () => {
-    const k = f.querySelector('[name=kind]').value;
-    f.querySelectorAll('[data-for]').forEach((el) => el.classList.toggle('hidden', !el.dataset.for.split(' ').includes(k)));
-    const d = kinds.find((x) => x.kind === k);
-    $('#kind-help', f).textContent = d ? d.help : '';
+  // выбрали модель из списка — размеры и мощность подставятся сами
+  inp('model').onchange = () => {
+    const p = presetOf(inp('model').value);
+    if (!p) return;
+    p.build_volume.forEach((v, i) => { inp('b' + 'xyz'[i]).value = v; });
+    inp('power_w').value = p.power_w; inp('technology').value = p.technology || 'fdm';
   };
-  f.querySelector('[name=kind]').onchange = updKind;
-  updKind();
-  $('#test', f).onclick = async () => {
-    $('#test-res', f).textContent = 'проверяю…';
-    const r = await guard(() => api('/printers/test', { method: 'POST', json: val() }));
-    if (r) {
-      $('#test-res', f).innerHTML = r.ok ? `<span style="color:var(--ok)">✓ Связь есть</span> ${esc(r.model || r.version || r.state || '')}${r.warning ? `<br><span style="color:var(--warn)">⚠ ${esc(r.warning)}</span>` : ''}` : `<span style="color:var(--err)">✗ ${esc(r.error)}</span>`;
-      if (r.ok && r.serial && !f.querySelector('[name=serial]').value) f.querySelector('[name=serial]').value = r.serial;
-      if (r.ok && r.model && !f.querySelector('[name=model]').value) f.querySelector('[name=model]').value = r.model;
-      if (r.ok && r.moved_to) f.querySelector('[name=host]').value = r.moved_to;
-    }
-    else $('#test-res', f).textContent = '';
-  };
-  $('#diag', f).onclick = async () => {
-    const d = modal('Диагностика подключения', '<p class="muted">Проверяю сеть, порты и вход… (до минуты)</p>');
-    const r = await guard(() => api('/printers/diagnose', { method: 'POST', json: val() }));
-    if (!r) { d.close(); return; }
-    d.el.innerHTML = `<ul class="issues">${r.steps.map((s) => `<li class="${s.ok ? 'ok' : 'error'}">${s.ok ? '✓' : '✗'} <b>${esc(s.step)}</b>: ${esc(s.detail)}</li>`).join('')}</ul>
-      ${r.suggest_host ? `<p><button class="btn primary" id="diag-host">Подставить адрес ${esc(r.suggest_host)}</button></p>` : ''}
-      <p class="small muted" style="margin-top:10px">${r.ok ? 'Всё в порядке.' : 'Пришлите скриншот этого окна, если не получается исправить самостоятельно.'}</p>`;
-    if (r.suggest_host) {
-      $('#diag-host', d.el).onclick = () => {
-        f.querySelector('[name=host]').value = r.suggest_host;
-        d.close();
-        $('#test-res', f).innerHTML = `<span style="color:var(--ok)">Адрес ${esc(r.suggest_host)} подставлен — нажмите «Сохранить»</span>`;
-      };
-    }
-  };
-  $('#save', f).onclick = async () => {
-    const body = val();
-    const r = await guard(() => (isNew ? api('/printers', { method: 'POST', json: body }) : api(`/printers/${cfg.id}`, { method: 'PUT', json: body })), 'Сохранено');
+  const save = async () => {
+    const r = await guard(() => api(`/printers/${cfg.id}`, { method: 'PUT', json: val() }), 'Сохранено');
     if (r) { m.close(); await refreshPrinters(); }
   };
-  if (!isNew) {
-    $('#del', f).onclick = async () => {
-      if (!confirmBox(`Удалить принтер «${cfg.name}» из списка?`)) return;
-      await guard(() => api(`/printers/${cfg.id}`, { method: 'DELETE' }), 'Удалён');
-      m.close(); refreshPrinters();
-    };
-  }
+  $('#test', f).onclick = async (e) => {
+    const b = e.currentTarget;
+    b.disabled = true;
+    out.innerHTML = '<div class="aw-wait"><span class="spin"></span> Проверяю связь, до 20 секунд</div>';
+    const r = await api('/printers/test', { method: 'POST', json: val() }).catch((x) => ({ ok: false, error: x.message }));
+    b.disabled = false;
+    if (r.ok) {
+      if (r.serial && inp('serial') && !inp('serial').value) inp('serial').value = r.serial;
+      if (r.model && !inp('model').value) inp('model').value = r.model;
+      if (r.moved_to) inp('host').value = r.moved_to;
+      out.innerHTML = `<div class="aw-good">✓ Связь есть</div>${r.warning ? `<div class="aw-warn small">${esc(r.warning)}</div>` : ''}`;
+      return;
+    }
+    out.innerHTML = `<div class="aw-bad"><b>Нет связи</b><br>${esc(r.error || 'Принтер не ответил')}</div><button class="btn small" data-diag>🩺 Найти причину</button>`;
+    $('[data-diag]', out).onclick = () => diagnose(val(), (host) => { inp('host').value = host; out.innerHTML = '<div class="aw-good">Новый адрес подставлен, нажмите «Сохранить»</div>'; });
+  };
+  $('#save', f).onclick = save;
+  $('#del', f).onclick = async () => {
+    if (!confirmBox(`Удалить принтер «${cfg.name}» из списка? История печати останется.`)) return;
+    if (await guard(() => api(`/printers/${cfg.id}`, { method: 'DELETE' }), 'Удалён')) { m.close(); refreshPrinters(); }
+  };
 }
 
 // ------------------------------------------------------------------ каталог моделей

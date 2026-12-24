@@ -123,6 +123,7 @@ class PrinterManager:
         self.cameras: dict[str, CameraHub] = {}
         self._bg: set[asyncio.Task] = set()
         self._seen_at: dict[str, float] = {}
+        self._learned: dict[str, tuple[str, str]] = {}      # серийный номер и модель, уже записанные в базу
         self._lost: dict[str, asyncio.Task] = {}
 
     # ------------------------------------------------------------------ жизненный цикл
@@ -163,6 +164,41 @@ class PrinterManager:
         drv = cls(cfg, on_update=self._on_update)
         drv.on_config_changed = self._on_config_changed
         return drv
+
+    def _remember(self, drv: PrinterDriver) -> None:
+        """Драйвер узнал серийный номер или модель — записать: по номеру принтер найдётся и на новом адресе."""
+        cfg = drv.cfg
+        now = (cfg.serial, cfg.model)
+        if self._learned.get(cfg.id) == now:
+            return
+        self._learned[cfg.id] = now
+        old = self.db.get_printer(cfg.id)
+        if old and (old.serial, old.model) != now:
+            old.serial, old.model = cfg.serial or old.serial, cfg.model or old.model
+            self.db.save_printer(old)
+
+    def known_as(self, kind: str, host: str, serial: str = "", port: int = 0) -> Optional[PrinterConfig]:
+        """Уже добавленный принтер: тот же серийный номер (адрес мог смениться) или тот же адрес."""
+        same = [p for p in self.db.list_printers() if p.kind == kind]
+        if serial and (p := next((p for p in same if p.serial and p.serial.upper() == serial.upper()), None)):
+            return p
+        return next((p for p in same if p.host == host and (not port or not p.port or port == p.port)
+                     and not (serial and p.serial and p.serial.upper() != serial.upper())), None)
+
+    async def moved(self, found: Any) -> bool:
+        """Поиск увидел знакомый принтер на новом адресе — поправить адрес, код доступа остаётся прежним."""
+        cfg = self.known_as(found.kind, found.host, found.serial or "")
+        if not cfg or cfg.host == found.host:
+            return False
+        drv = self.drivers.get(cfg.id)
+        if drv and drv.status.state != PrinterState.OFFLINE:
+            return False
+        old, cfg.host = cfg.host, found.host
+        self.db.save_printer(cfg)
+        if cfg.enabled:
+            await self.add_driver(cfg)
+        await self._on_config_changed(cfg, f"У принтера «{cfg.name}» сменился IP: {old} → {cfg.host}. Адрес обновлён.")
+        return True
 
     async def _on_config_changed(self, cfg: PrinterConfig, message: str) -> None:
         """Драйвер сам поправил настройки (нашёл принтер по новому IP) — сохранить и сообщить."""
@@ -241,6 +277,7 @@ class PrinterManager:
         st = drv.status
         prev = self.prev_state.get(pid, PrinterState.OFFLINE)
         self.prev_state[pid] = st.state
+        self._remember(drv)
         await self.broadcast({"type": "status", "printer_id": pid, "status": st.to_dict(),
                               "capabilities": drv.capabilities().to_dict()})
         seen = st.state in ACTIVE_STATES and (
