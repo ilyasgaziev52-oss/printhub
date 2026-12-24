@@ -292,6 +292,11 @@ def run_tray(url: str, lan_url: str, server: Any, app: Any, stop_event: threadin
     def toggle_autostart(icon: Any, item: Any) -> None:
         set_autostart(not autostart_enabled())
 
+    def reset_pin(icon: Any, item: Any) -> None:
+        app.state.db.update_settings({"auth_password": ""})
+        icon.notify("ПИН-код сброшен — придумайте новый", TITLE)
+        open_window(url)
+
     def quit_app(icon: Any, item: Any) -> None:
         stop_event.set()
         server.should_exit = True
@@ -304,6 +309,7 @@ def run_tray(url: str, lan_url: str, server: Any, app: Any, stop_event: threadin
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Проверить обновления", check_updates),
         pystray.MenuItem("Запускать вместе с Windows", toggle_autostart, checked=lambda item: autostart_enabled()),
+        pystray.MenuItem("Забыли ПИН-код — сбросить", reset_pin),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Выход", quit_app),
     )
@@ -336,6 +342,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--no-tray", action="store_true")
     ap.add_argument("--port", type=int, default=0, help="порт (по умолчанию — прошлый или 8080)")
     ap.add_argument("--data", default="")
+    ap.add_argument("--reset-pin", action="store_true", help="забыли ПИН-код: стереть его (новый спросит программа)")
     args = ap.parse_args(argv)
 
     d = Path(args.data) if args.data else data_dir()
@@ -348,6 +355,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             set_autostart(False)   # установщик при первой установке мог прописать свой автозапуск
         except OSError:
             pass
+
+    if args.reset_pin:
+        from .db import Database
+        Database(d / "printhub.sqlite3").update_settings({"auth_password": ""})
+        log.info("ПИН-код сброшен")
+        message_box("ПИН-код сброшен. Откройте REVER 3D и придумайте новый.", TITLE, error=False)
+        return 0
 
     if args.shutdown:
         ok = shutdown_running(d)

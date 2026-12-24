@@ -389,6 +389,7 @@ class BambuDriver(PrinterDriver):
                 raise DriverError(net_error_text(self.cfg.host, e)) from e
             self.mqtt = await self._connect()
         try:
+            self.report = {}            # старое состояние после обрыва связи не показываем
             self._publish("info", {"command": "get_version"})
             self._publish("pushing", {"command": "pushall", "version": 1, "push_target": 1})
             self._last_msg = time.monotonic()
@@ -453,6 +454,8 @@ class BambuDriver(PrinterDriver):
     async def _apply(self) -> None:
         r = self.report
         st = self.status
+        if "gcode_state" not in r:      # сразу после подключения приходят обрывки: состояние ещё неизвестно
+            return
         gs = str(r.get("gcode_state", "") or "")
         st.state_raw = gs
         err = int(r.get("print_error") or 0)

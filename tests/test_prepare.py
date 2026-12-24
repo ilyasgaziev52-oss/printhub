@@ -71,7 +71,7 @@ async def test_prepare_endpoint(tmp_path):
     cyl = trimesh.creation.cylinder(radius=8, height=60, sections=48)
     cyl.apply_transform(trimesh.transformations.rotation_matrix(1.5708, [1, 0, 0]))
     broken = trimesh.Trimesh(cyl.vertices, cyl.faces[3:], process=False)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t", timeout=120) as c:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost", timeout=120) as c:
         item = (await c.post("/api/library", files={"file": ("tube.stl", broken.export(file_type="stl"), "model/stl")})).json()
         r = (await c.post(f"/api/library/{item['id']}/prepare", json={"printer_id": "n4", "options": {}})).json()
         names = [s["step"] for s in r["steps"]]

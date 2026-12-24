@@ -42,10 +42,70 @@ async function api(path, opts = {}) {
     delete o.json;
   }
   const r = await fetch('api' + path, o);
+  if (r.status === 401) showLock();
   const ct = r.headers.get('content-type') || '';
   const data = ct.includes('json') ? await r.json() : await r.text();
   if (!r.ok) throw new Error((data && data.detail) || data || r.statusText);
   return data;
+}
+
+// ------------------------------------------------------------------ вход по ПИН-коду
+let lockShown = null;
+/** Экран ПИН-кода поверх программы. После входа страница открывается заново. */
+function showLock() {
+  lockShown = lockShown || drawLock().catch((e) => { lockShown = null; toast('Сервер недоступен: ' + e.message, 'error'); });
+  return lockShown;
+}
+async function drawLock() {
+  const a = await (await fetch('api/auth')).json();
+  if (a.state === 'ok') { lockShown = null; return; }
+  const setup = a.state === 'setup';
+  const box = document.createElement('div');
+  box.className = 'lock';
+  const pin = (name, label, auto) => `<label class="field">${label}<input name="${name}" type="password" required autocomplete="${auto}"
+    ${setup || a.digits ? 'inputmode="numeric" pattern="[0-9]*" maxlength="12"' : ''}></label>`;
+  box.innerHTML = a.state === 'setup_elsewhere' ? `<div class="panel lock-box"><div class="lock-ico">🔒</div><h2>Нужен ПИН-код</h2>
+      <p class="muted">Его ещё не придумали. Откройте REVER 3D на компьютере, где стоит программа, и задайте код —
+        после этого программа откроется и здесь.</p><button class="btn primary" type="button" id="lock-again">Проверить ещё раз</button></div>`
+    : `<form class="panel lock-box"><div class="lock-ico">🔒</div>
+      <h2>${setup ? 'Придумайте ПИН-код' : 'REVER 3D'}</h2>
+      <p class="muted">${setup ? 'От 4 до 12 цифр. Его нужно будет ввести на каждом устройстве, чтобы открыть программу.'
+    : a.digits ? 'Введите ПИН-код' : 'Введите пароль'}</p>
+      ${setup ? pin('pin', 'ПИН-код', 'new-password') + pin('again', 'Ещё раз', 'new-password') : pin('pin', a.digits ? 'ПИН-код' : 'Пароль', 'current-password')}
+      <div class="msg err hidden" role="alert"></div>
+      <button class="btn primary">${setup ? 'Сохранить и войти' : 'Войти'}</button></form>`;
+  document.body.appendChild(box);
+  $('.app').inert = true;
+  if (a.state === 'setup_elsewhere') { $('#lock-again', box).onclick = () => location.reload(); return; }
+  const f = $('form', box), msg = $('.msg', box);
+  f.pin.focus();
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const fail = (t) => { msg.textContent = t; msg.classList.remove('hidden'); f.pin.select(); };
+    if (setup && !/^[0-9]{4,12}$/.test(f.pin.value)) { fail('ПИН-код — от 4 до 12 цифр'); return; }
+    if (setup && f.pin.value !== f.again.value) { fail('Коды не совпадают'); return; }
+    const btn = $('button', f);
+    btn.disabled = true;
+    try {
+      const r = await fetch(setup ? 'api/auth/pin' : 'api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(setup ? { new: f.pin.value } : { pin: f.pin.value }) });
+      if (r.ok) { location.reload(); return; }
+      fail((await r.json()).detail || r.statusText);
+    } catch (err) { fail('Нет связи с программой'); }
+    btn.disabled = false;
+  };
+}
+function changePin() {
+  const f = (n, l, a) => `<label class="field">${l}<input name="${n}" type="password" autocomplete="${a}" maxlength="64"></label>`;
+  const m = modal('Сменить ПИН-код', `<div class="form" style="grid-template-columns:1fr">${f('current', 'Текущий код', 'current-password')}
+    ${f('new', 'Новый код (от 4 до 12 цифр)', 'new-password')}${f('again', 'Новый код ещё раз', 'new-password')}</div>
+    <p class="small muted">На остальных устройствах нужно будет войти с новым кодом.</p>
+    <div class="row"><span class="spacer"></span><button class="btn primary" id="ok">Сменить</button></div>`);
+  const v = (n) => $(`[name=${n}]`, m.el).value;
+  $('#ok', m.el).onclick = async () => {
+    if (v('new') !== v('again')) { toast('Новые коды не совпадают', 'error'); return; }
+    if (await guard(() => api('/auth/pin', { method: 'POST', json: { current: v('current'), new: v('new') } }), 'ПИН-код изменён')) m.close();
+  };
 }
 
 function toast(text, level = 'info', ms = 5000) {
@@ -109,8 +169,12 @@ function connectWs() {
   // относительный адрес: работает и напрямую, и через CRM по https://crm.rever.kz/r3d/
   ws = new WebSocket(new URL('api/ws', location.href).href.replace(/^http/, 'ws'));
   ws.onopen = () => { $('#conn').className = 'conn ok'; $('#conn').textContent = 'онлайн'; };
-  ws.onclose = () => {
+  ws.onclose = async (ev) => {
     $('#conn').className = 'conn bad'; $('#conn').textContent = 'нет связи';
+    if (ev.code === 4401) {        // нужен ПИН-код; если он только что сменён здесь же — просто подключиться снова
+      const a = await fetch('api/auth').then((r) => r.json()).catch(() => ({}));
+      if (a.state && a.state !== 'ok') { showLock(); return; }
+    }
     setTimeout(connectWs, 3000);
   };
   ws.onmessage = (ev) => {
@@ -138,8 +202,8 @@ function connectWs() {
       toast(m.text, m.level === 'error' ? 'error' : 'info', 10000);
     } else if (m.type === 'library_changed' && S.tab === 'models' && S.sub === 'list') {
       renderLibrary();
-    } else if (m.type === 'queue_changed' && S.tab === 'jobs') {
-      renderQueue();
+    } else if (m.type === 'queue_changed') {
+      if (S.tab === 'jobs') renderQueue(); else refreshPrinters();
     } else if (m.type === 'jobs_changed' && S.tab === 'jobs') {
       renderHistory();
     }
@@ -1165,6 +1229,7 @@ async function buildMoldPreview(keepCamera) {
   } catch (e) { toast('Не удалось показать форму: ' + e.message, 'error'); }
   if (seq !== M.seq) return;
   if (st) st.classList.add('hidden');
+  if (!M.viewer || !$('#mv-mold')) return;      // пока форма собиралась, ушли на другую страницу
   M.viewer.setMoldVisible(!M.pick && $('#mv-mold').checked);
   M.viewer.setSeamVisible($('#mv-seam') ? $('#mv-seam').checked : true);
   // ползунок шва — в пределах модели по оси шва
@@ -1724,7 +1789,7 @@ async function renderQueue() {
       <label class="field">Принтер<select id="q-printer"><option value="">— любой подходящий —</option>${printers.map((p) => `<option value="${p.config.id}">${esc(p.config.name)}</option>`).join('')}</select></label>
       <label class="row small"><input type="checkbox" id="q-auto"> автозапуск, когда стол свободен</label>
       <button class="btn primary" id="q-add" ${printable.length ? '' : 'disabled'}>Добавить</button></div>
-      <p class="small muted">Автозапуск срабатывает, только когда вы нажмёте «Стол очищен» на карточке принтера: программа не знает, сняли ли деталь со стола.</p></div>
+      <p class="small muted">Автозапуск срабатывает, только когда вы нажмёте «Стол очищен» на карточке принтера: программа не знает, сняли ли деталь со стола. «Любой подходящий» — свободный принтер той модели, под которую нарезан файл.</p></div>
     <div class="panel">${q.length ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>Файл</th><th>Принтер</th><th class="num">Время</th><th>Статус</th><th>Авто</th><th></th></tr></thead><tbody>
       ${q.map((x, i) => `<tr><td>${i + 1}</td><td>${esc(x.filename)}${x.plate > 1 ? ` <span class="small muted">пластина ${x.plate}</span>` : ''}</td>
         <td><select data-printer="${x.id}"><option value="">— любой —</option>${printers.map((p) => `<option value="${p.config.id}" ${p.config.id === x.printer_id ? 'selected' : ''}>${esc(p.config.name)}</option>`).join('')}</select></td>
@@ -1751,9 +1816,9 @@ async function renderQueue() {
   $$('[data-start]').forEach((b) => {
     b.onclick = async () => {
       const x = q.find((y) => y.id === +b.dataset.start);
-      let pid = x.printer_id;
-      if (!pid) { toast('Выберите принтер для задания', 'error'); return; }
-      if (!confirmBox('Стол принтера свободен? Запустить печать?')) return;
+      const pid = x.printer_id || x.suggest_printer_id;
+      if (!pid) { toast('Нет свободного принтера, под который нарезан этот файл. Выберите принтер сами.', 'error'); return; }
+      if (!confirmBox(`Стол принтера «${S.printers[pid] ? S.printers[pid].config.name : pid}» свободен? Запустить печать?`)) return;
       const r = await guard(() => api(`/queue/${x.id}/start`, { method: 'POST', json: { printer_id: pid } }), 'Отправка начата');
       if (r) renderQueue();
     };
@@ -1912,8 +1977,10 @@ async function renderSettings() {
     <div class="panel"><h3>Сеть и доступ</h3><div class="form">
       <label class="field">Подсеть для поиска<input name="discovery_subnet" value="${esc(s.discovery_subnet)}" placeholder="${esc(S.info.subnet || '192.168.1.0/24')}"></label>
       <label class="field">Кадров камеры в секунду<input name="camera_fps" type="number" step="0.5" value="${s.camera_fps}"></label>
-      <label class="field">Пароль на вход (пусто — без пароля)<input name="auth_password" type="password" value="${esc(s.auth_password)}"></label></div>
-      <p class="small muted">Пароль рекомендуется, если интерфейс открыт для всех устройств в сети. Логин — любой.</p></div>
+      </div>
+      <div class="row" style="margin-top:12px"><button class="btn" id="pin-change">🔒 Сменить ПИН-код</button>
+        <button class="btn" id="pin-out">Выйти на этом устройстве</button></div>
+      <p class="small muted">ПИН-код спрашивается на каждом устройстве раз в 30 дней. Забыли — сбросьте его в меню значка REVER 3D у часов.</p></div>
     <div class="panel"><h3>Обновления</h3><div id="update-panel"></div>
       <label class="row small" style="margin-top:10px"><input type="checkbox" name="auto_update" ${s.auto_update !== false ? 'checked' : ''}> устанавливать обновления автоматически</label>
       <details style="margin-top:8px"><summary class="small muted">Источник обновлений</summary><div class="form" style="grid-template-columns:1fr;margin-top:8px">
@@ -1932,6 +1999,8 @@ async function renderSettings() {
       renderSettings();
     }
   };
+  $('#pin-change').onclick = changePin;
+  $('#pin-out').onclick = async () => { if (await guard(() => api('/auth/logout', { method: 'POST' }))) location.reload(); };
   $('#recalc').onclick = async () => {
     const from = S.settings.currency || '₽';
     const rate = parseFloat(String(window.prompt(`Сколько новых единиц валюты в 1 ${from}?\nНапример, из рублей в тенге: 1 ₽ ≈ 6 ₸ — введите 6.\nВсе цены будут умножены на это число.`, '') || '').replace(',', '.'));
@@ -2017,6 +2086,10 @@ async function crmLinkConnect() {
 }
 
 (async () => {
+  try {
+    const a = await fetch('api/auth').then((r) => r.json());
+    if (a.state && a.state !== 'ok') { await showLock(); return; }
+  } catch (e) { /* сервер перезапускается — обычная загрузка ниже покажет ошибку и подключится снова */ }
   try {
     [S.info, S.drivers, S.settings] = await Promise.all([api('/info'), api('/drivers'), api('/settings')]);
     setPrinters(await api('/printers'));

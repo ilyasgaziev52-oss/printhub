@@ -26,6 +26,7 @@ from typing import Any, Callable, Optional
 import httpx
 
 from . import __version__
+from .auth import TUNNEL_HEADER
 
 log = logging.getLogger("printhub.tunnel")
 
@@ -63,7 +64,9 @@ class _Stream:
 
 
 class Tunnel:
-    def __init__(self, config: Callable[[], tuple[str, str]], local_url: Callable[[], Optional[str]]) -> None:
+    def __init__(self, config: Callable[[], tuple[str, str]], local_url: Callable[[], Optional[str]],
+                 token: str = "") -> None:
+        self.token = token                        # по нему программа узнаёт запросы из CRM (auth.py)
         self.config = config                      # → (адрес CRM, ключ)
         self.local_url = local_url                # → http://127.0.0.1:<порт> или None, пока сервер не поднят
         self.state: dict[str, Any] = {"state": "off", "message": "", "since": 0.0}
@@ -262,6 +265,7 @@ class Tunnel:
         headers = {k: v for k, v in src.items() if k not in HOP}
         headers["x-forwarded-prefix"] = PREFIX
         headers["x-forwarded-proto"] = "https"
+        headers[TUNNEL_HEADER] = self.token
         has_body = method not in ("GET", "HEAD", "OPTIONS") or "content-length" in src or "transfer-encoding" in src
 
         async def body():  # тело запроса кадрами DATA, окно возвращаем по мере отправки
@@ -307,6 +311,7 @@ class Tunnel:
         headers = {k: v for k, v in src.items() if k in WS_PASS}
         headers["X-Forwarded-Prefix"] = PREFIX
         headers["X-Forwarded-Proto"] = "https"
+        headers[TUNNEL_HEADER] = self.token
         protos = [str(p) for p in (req.get("protocols") or []) if p] or None
         try:
             lws = await connect(re.sub(r"^http", "ws", local) + path, additional_headers=headers,

@@ -31,11 +31,12 @@ class NoCacheStatic(StaticFiles):
         return r
 
 from . import __version__
+from .auth import Auth, PIN_RE, PinError
 from .analysis.lazy import mesh as meshmod
 from .analysis.lazy import mold as moldmod
 from .analysis.cost import calc_cost
 from .crm_sync import DEFAULT_URL as CRM_DEFAULT_URL, CrmSync
-from .db import Database
+from .db import DEFAULT_SETTINGS, Database
 from .tunnel import Tunnel
 from .discovery import default_subnet, discover_all
 from .drivers import all_driver_classes, get_driver_class
@@ -51,9 +52,6 @@ from . import slicer as slicermod
 log = logging.getLogger("printhub.app")
 
 
-def session_token(password: str) -> str:
-    import hashlib
-    return hashlib.sha256(("printhub:" + password).encode()).hexdigest()
 WEB_DIR = Path(__file__).parent / "web"
 
 
@@ -72,7 +70,8 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
     from .updater import Updater
 
     updater = Updater(data, db.get_settings,
-                      is_busy=lambda: any(t.get("status") in ("uploading", "starting") for t in mgr.transfers.values()),
+                      is_busy=lambda: app.state.working > 0 or
+                      any(t.get("status") in ("uploading", "starting") for t in mgr.transfers.values()),
                       broadcast=mgr.broadcast)
 
     @asynccontextmanager
@@ -97,7 +96,11 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
     app.state.mgr = mgr
     app.state.updater = updater
 
-    # ------------------------------------------------------------------ авторизация (опционально)
+    app.state.working = 0          # сколько сейчас идёт нарезок, сборок форм, загрузок: обновление их ждёт
+
+    # ------------------------------------------------------------------ вход по ПИН-коду (auth.py)
+    auth = Auth(data, lambda: str(db.get_settings().get("auth_password") or ""))
+    app.state.auth = auth
     app.state.shutdown_token = ""
     app.state.request_shutdown = None
 
@@ -112,27 +115,77 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
             app.state.request_shutdown()
         return {"ok": True}
 
+    # без входа: только состояние входа, сам вход, «жива ли программа» и остановка установщиком (по своему токену)
+    open_paths = {"/api/auth", "/api/auth/login", "/api/info", "/api/system/shutdown"}
+
     @app.middleware("http")
     async def auth_mw(request: Request, call_next):  # noqa: ANN001, ANN202
-        pwd = db.get_settings().get("auth_password") or ""
-        if pwd and request.url.path != "/api/system/shutdown":
-            hdr = request.headers.get("authorization", "")
-            ok = False
-            if hdr.lower().startswith("basic "):
-                try:
-                    _, _, given = base64.b64decode(hdr[6:]).decode().partition(":")
-                    ok = secrets.compare_digest(given, pwd)
-                except Exception:  # noqa: BLE001
-                    ok = False
-            if not ok and secrets.compare_digest(request.cookies.get("ph_session", ""), session_token(pwd)):
-                ok = True
-            if not ok:
-                return Response("Требуется пароль", status_code=401,
-                                headers={"WWW-Authenticate": 'Basic realm="REVER 3D"'})
-            resp = await call_next(request)
-            resp.set_cookie("ph_session", session_token(pwd), httponly=True, samesite="strict")
-            return resp
-        return await call_next(request)
+        path = request.scope["path"]      # не request.url: его путь можно подменить заголовком Host
+        guarded = path.startswith(("/api", "/docs", "/redoc", "/openapi"))
+        if guarded:
+            try:
+                if path in open_paths:
+                    if request.method != "GET" and auth.foreign_page(request):
+                        raise PinError("Запрос с чужого сайта отклонён", 403)
+                else:
+                    auth.allow(request)
+            except PinError as e:
+                return pin_response(e)
+        work = guarded and not path.startswith(("/api/update", "/api/auth")) and \
+            (request.method not in ("GET", "HEAD") or path.endswith("/files/download"))
+        app.state.working += work
+        try:
+            return await call_next(request)
+        finally:
+            app.state.working -= work
+
+    def pin_response(e: PinError) -> JSONResponse:
+        return JSONResponse({"detail": str(e)}, status_code=e.status,
+                            headers={"Retry-After": str(e.retry_after)} if e.retry_after else None)
+
+    @app.get("/api/auth")
+    async def auth_state(request: Request) -> dict[str, Any]:
+        pin = auth.get_pin()
+        return {"state": auth.state(request), "digits": not pin or pin.isdigit(), "version": __version__}
+
+    @app.post("/api/auth/login")
+    async def auth_login(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        try:
+            auth.check_pin(request, str(body.get("pin") or ""))
+        except PinError as e:
+            return pin_response(e)
+        resp = JSONResponse({"state": "ok"})
+        auth.set_cookies(resp, request, auth.get_pin())
+        return resp
+
+    @app.post("/api/auth/pin")
+    async def auth_set_pin(request: Request, body: dict[str, Any] = Body(...)) -> Response:
+        """Придумать код (только на этом компьютере или из CRM) или сменить его — зная прежний."""
+        new = str(body.get("new") or "").strip()
+        if not PIN_RE.fullmatch(new):
+            raise HTTPException(400, "ПИН-код — от 4 до 12 цифр")
+        if auth.get_pin():
+            try:
+                auth.check_pin(request, str(body.get("current") or ""))
+            except PinError as e:
+                return JSONResponse({"detail": str(e).replace("Неверный", "Неверный текущий")},
+                                    status_code=400 if e.status == 401 else e.status)
+        db.update_settings({"auth_password": new})
+        await mgr.broadcast({"type": "auth_changed"})      # остальные устройства войдут заново
+        resp = JSONResponse({"state": "ok"})
+        auth.set_cookies(resp, request, new)
+        return resp
+
+    @app.post("/api/auth/logout")
+    async def auth_logout(request: Request) -> Response:
+        resp = JSONResponse({"state": "locked"})
+        auth.set_cookies(resp, request, None)
+        return resp
+
+    @app.exception_handler(ValueError)
+    async def bad_value(request: Request, e: ValueError) -> JSONResponse:
+        log.warning("%s: %s", request.scope["path"], e, exc_info=True)
+        return JSONResponse({"detail": f"Неверное значение: {e}"[:300]}, status_code=400)
 
     # Защита от внедрения скриптов (CSP). Через CRM интерфейс живёт на одном адресе с CRM
     # (crm.rever.kz/r3d/), поэтому чужой скрипт в имени файла или принтера мог бы добраться до входа
@@ -171,7 +224,11 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
 
     # ------------------------------------------------------------------ общее
     @app.get("/api/info")
-    async def info() -> dict[str, Any]:
+    async def info(request: Request) -> dict[str, Any]:
+        try:
+            auth.allow(request)
+        except PinError:        # без входа — только «программа работает» (проверяют REVER CRM и второй запуск)
+            return {"version": __version__, "locked": True}
         s = db.get_settings()
         return {"version": __version__, "data_dir": str(data), "subnet": default_subnet(),
                 "update": dict(updater.state),
@@ -200,6 +257,11 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         cls = get_driver_class(d["kind"])
         if cls and "technology" not in body:
             d["technology"] = cls.technology
+        if d.get("port") is not None:
+            try:
+                d["port"] = int(d["port"] or 0)
+            except (TypeError, ValueError) as e:
+                raise HTTPException(400, "Порт — это число") from e
         bv = d.get("build_volume")
         if isinstance(bv, list):
             d["build_volume"] = [float(x or 0) for x in (bv + [0, 0, 0])[:3]]
@@ -1007,7 +1069,10 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
     async def save_material(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         if not body.get("name"):
             raise HTTPException(400, "Укажите название")
-        return db.save_material(body)
+        old = db.get_material(int(body["id"])) if body.get("id") else None
+        base = old or {"technology": "fdm", "type": "PLA", "color": "", "price": 0, "density": 1.24, "diameter": 1.75,
+                       "remaining_g": 1000, "notes": ""}
+        return db.save_material({**base, **{k: v for k, v in body.items() if v is not None}})
 
     @app.delete("/api/materials/{mid}")
     async def delete_material(mid: int) -> dict[str, Any]:
@@ -1032,6 +1097,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
             li = lib.get(q["library_id"])
             q["filename"] = li["filename"] if li else "(файл удалён)"
             q["summary"] = summarize_analysis(li["analysis"], q["plate"] or 1) if li else {}
+            q["suggest_printer_id"] = "" if q["printer_id"] or not li else mgr.suggest_printer(li)
         return items
 
     @app.post("/api/queue")
@@ -1064,7 +1130,6 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
             tid = await mgr.start_queue_item(qid, body.get("printer_id"))
             return {"transfer_id": tid}
         except Exception as e:  # noqa: BLE001
-            db.update_queue(qid, status="queued")
             raise err(e) from e
 
     # ------------------------------------------------------------------ обновления
@@ -1240,7 +1305,7 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
     app.state.crm = crm
     # удалённый доступ через CRM: адрес этого сервера задаёт запуск (desktop.py / __main__.py)
     app.state.local_url = None
-    tunnel = Tunnel(crm.config, lambda: app.state.local_url)
+    tunnel = Tunnel(crm.config, lambda: app.state.local_url, auth.tunnel_token)
     app.state.tunnel = tunnel
 
     async def crm_add_printer(body: dict[str, Any]) -> dict[str, Any]:
@@ -1309,8 +1374,22 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         return s
 
     @app.put("/api/settings")
-    async def put_settings(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    async def put_settings(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         body = {k: v for k, v in body.items() if v != "••••"}
+        body.pop("auth_password", None)          # ПИН-код меняется отдельно, со старым кодом: /api/auth/pin
+        cur = db.get_settings()
+        # эти строки решают, какие программы запускает компьютер: с телефона и других ПК их не меняем
+        exe = ("slicer_path", "slicer_profiles_dir", "prusaslicer_path", "uvtools_path", "resin_profiles_dir",
+               "update_repo", "update_url")
+        if not auth.is_trusted(request) and any(k in body and (body[k] or "") != (cur.get(k) or "") for k in exe):
+            raise HTTPException(403, "Пути к слайсерам и источник обновлений меняются только на компьютере с REVER 3D")
+        for k, v in body.items():
+            d = DEFAULT_SETTINGS.get(k)
+            if isinstance(d, (int, float)) and not isinstance(d, bool):
+                try:
+                    body[k] = float(v or 0)
+                except (TypeError, ValueError) as e:
+                    raise HTTPException(400, f"Нужно число: {k}") from e
         db.update_settings(body)
         if "crm_url" in body or "crm_key" in body:
             crm.kick()
@@ -1327,8 +1406,13 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
     # ------------------------------------------------------------------ события
     @app.websocket("/api/ws")
     async def ws(websocket: WebSocket) -> None:
-        pwd = db.get_settings().get("auth_password") or ""
-        if pwd and not secrets.compare_digest(websocket.cookies.get("ph_session", ""), session_token(pwd)):
+        try:
+            auth.allow(websocket)
+        except PinError as e:
+            if e.status == 403:
+                await websocket.close(code=4403)
+                return
+            await websocket.accept()           # иначе браузер не увидит код 4401 «нужен ПИН-код»
             await websocket.close(code=4401)
             return
         await websocket.accept()
@@ -1340,6 +1424,9 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
                                                  ensure_ascii=False, default=str))
             while True:
                 msg = await q.get()
+                if msg.get("type") == "auth_changed":
+                    await websocket.close(code=4401)
+                    break
                 await websocket.send_text(json.dumps(msg, ensure_ascii=False, default=str))
         except (WebSocketDisconnect, RuntimeError):
             pass

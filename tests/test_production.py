@@ -88,7 +88,7 @@ def test_production_api(tmp_path):
     async def main():
         app = create_app(str(tmp_path / "data"))
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://t/api") as c:
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost/api") as c:
             d = (await c.get("/production")).json()
             gyps = next(m for m in d["materials"] if m["type"] == "гипс")
             await c.post("/materials", json={**gyps, "price": 500, "remaining_g": 10000})

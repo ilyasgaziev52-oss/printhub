@@ -235,7 +235,7 @@ class Updater:
     async def install_when_safe(self, max_wait: float = 3600) -> None:
         deadline = time.monotonic() + max_wait
         while self.is_busy() and time.monotonic() < deadline:
-            await self._set(status="waiting", error="Ждём окончания передачи файлов на принтеры")
+            await self._set(status="waiting", error="Ждём окончания работы: передача файлов, нарезка, сборка формы")
             await asyncio.sleep(15)
         await self.install()
 

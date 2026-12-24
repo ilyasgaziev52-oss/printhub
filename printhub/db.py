@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -74,6 +75,10 @@ CREATE TABLE IF NOT EXISTS queue (
 );
 """
 
+# появились позже таблицы jobs: пластина, задание очереди и что было известно при последней связи с принтером
+JOB_COLUMNS = {"plate": "INTEGER DEFAULT 1", "queue_id": "INTEGER", "seen_at": "REAL", "eta_at": "REAL",
+               "progress": "REAL"}
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "currency": "₸",
     "electricity_price": 6.0,          # за кВт·ч
@@ -110,6 +115,10 @@ class Database:
         self.conn.row_factory = sqlite3.Row
         with self._lock:
             self.conn.executescript(SCHEMA)
+            have = {r["name"] for r in self.conn.execute("PRAGMA table_info(jobs)")}
+            for col, typ in JOB_COLUMNS.items():         # базы прежних версий
+                if col not in have:
+                    self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {typ}")
             self.conn.commit()
 
     # ---------------------------------------------------------- утилиты
@@ -127,6 +136,26 @@ class Database:
         with self._lock:
             r = self.conn.execute(sql, args).fetchone()
             return dict(r) if r else None
+
+    def backup(self, folder: Path, keep: int = 14) -> Optional[Path]:
+        """Копия базы за сегодня (одна в день, последние 14). Восстановить: закрыть программу и положить копию
+        на место printhub.sqlite3."""
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"printhub-{time.strftime('%Y-%m-%d')}.sqlite3"
+        if target.exists():
+            return None
+        part = target.with_suffix(".part")
+        part.unlink(missing_ok=True)
+        src, dst = sqlite3.connect(self.path), sqlite3.connect(part)   # своё соединение: не держать программу
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        os.replace(part, target)
+        for old in sorted(folder.glob("printhub-*.sqlite3"))[:-keep]:
+            old.unlink(missing_ok=True)
+        return target
 
     # ---------------------------------------------------------- принтеры
     def list_printers(self) -> list[PrinterConfig]:
@@ -246,11 +275,23 @@ class Database:
 
     # ---------------------------------------------------------- история
     def start_job(self, printer_id: str, printer_name: str, filename: str, library_id: str = "",
-                  material_id: Optional[int] = None) -> int:
-        cur = self._exec("INSERT INTO jobs(printer_id, printer_name, filename, library_id, started_at, status, material_id) "
-                         "VALUES(?,?,?,?,?,?,?)",
-                         (printer_id, printer_name, filename, library_id, time.time(), "printing", material_id))
+                  material_id: Optional[int] = None, plate: int = 1, queue_id: Optional[int] = None,
+                  started_at: Optional[float] = None) -> int:
+        cur = self._exec("INSERT INTO jobs(printer_id, printer_name, filename, library_id, started_at, status, material_id, "
+                         "plate, queue_id) VALUES(?,?,?,?,?,?,?,?,?)",
+                         (printer_id, printer_name, filename, library_id, started_at or time.time(), "printing",
+                          material_id, plate, queue_id))
         return int(cur.lastrowid)
+
+    def job_seen(self, printer_id: str, eta_at: Optional[float], progress: Optional[float]) -> None:
+        """Принтер на связи и печатает: запомнить, когда ждать конца (пригодится, если связь пропадёт)."""
+        self._exec("UPDATE jobs SET seen_at=?, eta_at=?, progress=? WHERE printer_id=? AND status='printing'",
+                   (time.time(), eta_at, progress, printer_id))
+
+    def set_job_usage(self, job_id: int, material_g: Optional[float], cost: Optional[float],
+                      material_id: Optional[int]) -> None:
+        self._exec("UPDATE jobs SET material_g=?, cost=?, material_id=COALESCE(material_id, ?) WHERE id=?",
+                   (material_g, cost, material_id, job_id))
 
     def finish_job(self, job_id: int, status: str, duration_s: Optional[float] = None,
                    material_g: Optional[float] = None, material_ml: Optional[float] = None,
@@ -260,6 +301,8 @@ class Database:
             return
         now = time.time()
         dur = duration_s if duration_s is not None else now - (job["started_at"] or now)
+        if duration_s is not None and job["started_at"]:
+            now = min(now, job["started_at"] + duration_s)
         self._exec("UPDATE jobs SET ended_at=?, status=?, duration_s=?, material_g=COALESCE(?, material_g), "
                    "material_ml=COALESCE(?, material_ml), cost=COALESCE(?, cost) WHERE id=?",
                    (now, status, dur, material_g, material_ml, cost, job_id))
@@ -314,6 +357,13 @@ class Database:
             fields["auto_start"] = 1 if fields["auto_start"] else 0
         cols = ", ".join(f"{k}=?" for k in fields)
         self._exec(f"UPDATE queue SET {cols} WHERE id=?", tuple(fields.values()) + (qid,))
+
+    def recover_queue(self) -> None:
+        """После перезапуска: отправка оборвалась — в «ошибку» (сама печать не начнётся), отпечатанное — убрать."""
+        self._exec("UPDATE queue SET status='failed', message='Программа перезапустилась во время отправки — "
+                   "проверьте принтер и запустите ещё раз' WHERE status IN ('uploading', 'uploaded')")
+        self._exec("UPDATE queue SET status='done' WHERE status='started' AND printer_id NOT IN "
+                   "(SELECT printer_id FROM jobs WHERE status='printing')")
 
     def delete_queue(self, qid: int) -> None:
         self._exec("DELETE FROM queue WHERE id=?", (qid,))

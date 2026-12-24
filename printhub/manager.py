@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
 import re
@@ -17,7 +18,7 @@ from .analysis.gcode import format_duration
 from .db import Database
 from .drivers import get_driver_class
 from .drivers.base import DriverError, NotSupported, PrinterDriver
-from .models import ACTIVE_STATES, PrinterConfig, PrinterState
+from .models import ACTIVE_STATES, FileEntry, PrinterConfig, PrinterState
 from .notify import send_telegram
 
 log = logging.getLogger("printhub.manager")
@@ -27,6 +28,12 @@ STATE_RU = {
     "paused": "пауза", "finished": "готово", "cancelled": "отменено", "error": "ошибка",
     "busy": "занят", "unknown": "неизвестно",
 }
+
+
+OFFLINE_NOTIFY_S = 180.0      # короткие обрывы Wi-Fi не повод для уведомления
+SEEN_EVERY_S = 30.0
+USAGE_DELAY_S = 20.0          # граммы чужого задания читаем с принтера не сразу: сначала пусть уйдёт очередь
+BACKUP_CHECK_S = 3600.0
 
 
 class CameraHub:
@@ -115,9 +122,13 @@ class PrinterManager:
         self.prev_state: dict[str, PrinterState] = {}
         self.cameras: dict[str, CameraHub] = {}
         self._bg: set[asyncio.Task] = set()
+        self._seen_at: dict[str, float] = {}
+        self._lost: dict[str, asyncio.Task] = {}
 
     # ------------------------------------------------------------------ жизненный цикл
     async def start(self) -> None:
+        self.db.recover_queue()
+        self._spawn(self._backup_loop())
         for cfg in self.db.list_printers():
             if cfg.enabled:
                 await self.add_driver(cfg)
@@ -126,6 +137,18 @@ class PrinterManager:
         for d in list(self.drivers.values()):
             await d.stop()
         self.drivers.clear()
+        for t in list(self._bg):
+            t.cancel()
+
+    async def _backup_loop(self) -> None:
+        while True:
+            try:
+                p = await asyncio.to_thread(self.db.backup, self.data_dir / "backups")
+                if p:
+                    log.info("резервная копия базы: %s", p)
+            except Exception:  # noqa: BLE001
+                log.exception("резервная копия базы не получилась")
+            await asyncio.sleep(BACKUP_CHECK_S)
 
     def _spawn(self, coro: Any) -> asyncio.Task:
         t = asyncio.create_task(coro)
@@ -159,6 +182,8 @@ class PrinterManager:
     async def remove_driver(self, pid: str) -> None:
         drv = self.drivers.pop(pid, None)
         self.cameras.pop(pid, None)
+        if t := self._lost.pop(pid, None):
+            t.cancel()
         if drv:
             await drv.stop()
 
@@ -203,7 +228,8 @@ class PrinterManager:
             d["capabilities"] = {}
             d["accepts"] = []
         d["ready_for_next"] = self.ready_flags.get(pid, False)
-        d["queue"] = [q for q in self.db.list_queue() if q["printer_id"] == pid]
+        d["queue"] = [q for q in self.db.list_queue() if q["printer_id"] == pid or
+                      (drv and not q["printer_id"] and q["status"] == "queued" and self._fits_queue(drv, q))]
         return d
 
     def all_snapshots(self) -> list[dict[str, Any]]:
@@ -217,33 +243,49 @@ class PrinterManager:
         self.prev_state[pid] = st.state
         await self.broadcast({"type": "status", "printer_id": pid, "status": st.to_dict(),
                               "capabilities": drv.capabilities().to_dict()})
+        seen = st.state in ACTIVE_STATES and (
+            prev != st.state or time.monotonic() - self._seen_at.get(pid, -1e9) > SEEN_EVERY_S)
         if prev != st.state:
             try:
                 await self._on_transition(drv, prev, st.state)
             except Exception:  # noqa: BLE001
                 log.exception("ошибка обработки смены статуса")
+        if seen:
+            self._seen_at[pid] = time.monotonic()
+            eta = time.time() + st.remaining_s if st.state != PrinterState.PAUSED and st.remaining_s else None
+            self.db.job_seen(pid, eta, st.progress)
 
     async def _on_transition(self, drv: PrinterDriver, prev: PrinterState, new: PrinterState) -> None:
         pid, cfg, st = drv.cfg.id, drv.cfg, drv.status
         log.info("%s: %s → %s", cfg.name, prev.value, new.value)
         job = self.db.open_job(pid)
+        back = prev == PrinterState.OFFLINE          # пока не было связи, печать могла закончиться без нас
+        if new != PrinterState.OFFLINE and (t := self._lost.pop(pid, None)):
+            t.cancel()
 
         if new in (PrinterState.PRINTING, PrinterState.PREPARING):
             fname = st.filename or "(без имени)"
             if job and job["filename"] != fname and st.filename:
-                self.db.finish_job(job["id"], "cancelled")
+                was_done, dur = self._after_gap(job) if back else (False, None)
+                self.db.finish_job(job["id"], "finished" if was_done else "cancelled", duration_s=dur)
+                self._close_queue(job, "finished" if was_done else "cancelled")
                 job = None
             if not job:
                 sent = self.last_sent.get(pid, {})
                 lib_id = sent.get("library_id", "") if sent.get("remote_name") and \
                     _same_file(sent.get("remote_name", ""), fname) else ""
-                self.db.start_job(pid, cfg.name, fname, lib_id, sent.get("material_id") if lib_id else None)
+                # подключились посреди печати — начало считаем по принтеру
+                began = time.time() - st.elapsed_s if back and st.elapsed_s and 0 < st.elapsed_s < 14 * 86400 else None
+                self.db.start_job(pid, cfg.name, fname, lib_id, sent.get("material_id") if lib_id else None,
+                                  plate=int(sent.get("plate") or 1) if lib_id else 1,
+                                  queue_id=sent.pop("queue_id", None) if lib_id else None, started_at=began)
                 self.ready_flags[pid] = False
             return
 
         if job and new in (PrinterState.FINISHED, PrinterState.CANCELLED, PrinterState.ERROR, PrinterState.IDLE):
-            progress = st.progress or 0.0
-            if new == PrinterState.FINISHED or (new == PrinterState.IDLE and progress >= 99.5):
+            progress = st.progress or job.get("progress") or 0.0       # после отмены принтер часто показывает 0%
+            was_done, dur = self._after_gap(job) if back else (False, None)
+            if new == PrinterState.FINISHED or (new == PrinterState.IDLE and (progress >= 99.5 or was_done)):
                 status = "finished"
                 frac = 1.0
             elif new == PrinterState.ERROR:
@@ -260,14 +302,16 @@ class PrinterManager:
                 if est.get("material_ml") is not None:
                     mat_ml = est["material_ml"] * frac
                 material = self.db.get_material(job["material_id"]) if job.get("material_id") else None
-                dur = time.time() - (job["started_at"] or time.time())
-                c = calc_cost(technology=cfg.technology, time_s=dur, material_g=mat_g, material_ml=mat_ml,
+                spent = dur if dur is not None else time.time() - (job["started_at"] or time.time())
+                c = calc_cost(technology=cfg.technology, time_s=spent, material_g=mat_g, material_ml=mat_ml,
                               material=material, settings=self.db.get_settings(), power_w=cfg.power_w)
                 cost = c["total"]
-                if job.get("material_id") and mat_g:
-                    self.db.consume_material(job["material_id"], mat_g if cfg.technology == "fdm"
-                                             else (mat_ml or 0) * float((material or {}).get("density") or 1.1))
-            self.db.finish_job(job["id"], status, material_g=mat_g, material_ml=mat_ml, cost=cost)
+                if job.get("material_id") and c["material_g"]:
+                    self.db.consume_material(job["material_id"], c["material_g"])      # смола: мл × плотность
+            self.db.finish_job(job["id"], status, duration_s=dur, material_g=mat_g, material_ml=mat_ml, cost=cost)
+            self._close_queue(job, status)
+            if not est and drv.capabilities().previews:
+                self._spawn(self._usage_from_printer(drv, job, frac))
             if new != PrinterState.IDLE:
                 await self._notify(drv, {"finished": "finished", "error": "error", "cancelled": "cancelled"}[status])
             await self.broadcast({"type": "jobs_changed"})
@@ -275,12 +319,77 @@ class PrinterManager:
         if new == PrinterState.PAUSED and prev == PrinterState.PRINTING:
             await self._notify(drv, "paused")
         if new == PrinterState.OFFLINE and prev in ACTIVE_STATES:
-            await self._notify(drv, "offline")
-        if new == PrinterState.ERROR and not job:
+            self._lost[pid] = self._spawn(self._notify_lost(drv))
+        # старая ошибка на экране принтера после перезапуска программы — не новость
+        if new == PrinterState.ERROR and not job and not back:
             await self._notify(drv, "error")
 
         if new in (PrinterState.IDLE, PrinterState.FINISHED, PrinterState.CANCELLED):
             await self.check_queue(pid)
+
+    async def _notify_lost(self, drv: PrinterDriver) -> None:
+        await asyncio.sleep(OFFLINE_NOTIFY_S)
+        self._lost.pop(drv.cfg.id, None)
+        if drv.status.state == PrinterState.OFFLINE:
+            await self._notify(drv, "offline")
+
+    def _after_gap(self, job: dict[str, Any]) -> tuple[bool, Optional[float]]:
+        """Печать закончилась, пока не было связи (или программа была закрыта): (допечаталась ли, сколько шла).
+        Конец — когда его обещал принтер при последней связи, а не когда связь вернулась."""
+        now = time.time()
+        start = job.get("started_at") or now
+        seen = job.get("seen_at") or start
+        eta = job.get("eta_at")
+        if eta is None and (job.get("seen_at") is None):
+            t = (self._job_estimate(job) or {}).get("time_s")
+            eta = start + t if t else None
+        if eta is None:
+            return False, None
+        return now >= eta - 60, max(min(now, max(seen, eta)) - start, 0.0)
+
+    def _close_queue(self, job: dict[str, Any], status: str) -> None:
+        if not job.get("queue_id"):
+            return
+        if status == "finished":
+            self.db.update_queue(job["queue_id"], status="done", message="")
+        else:
+            self.db.update_queue(job["queue_id"], status="failed",
+                                 message="Печать отменена" if status == "cancelled" else "Печать остановилась с ошибкой")
+        self._spawn(self.broadcast({"type": "queue_changed"}))
+
+    async def _usage_from_printer(self, drv: PrinterDriver, job: dict[str, Any], frac: float) -> None:
+        """Печать запустили не отсюда (Bambu Studio, экран принтера): граммы берём из файла на самом принтере."""
+        slot = next((m for m in drv.status.materials if m.active), None)
+        if slot is None and len(drv.status.materials) == 1:
+            slot = drv.status.materials[0]
+        await asyncio.sleep(USAGE_DELAY_S)
+        try:
+            files = await asyncio.wait_for(drv.list_files(), 60)
+            want = _norm_name(job["filename"])
+            # .3mf раньше .gcode: в plate_N.gcode из кэша веса может не быть
+            same = sorted((f for f in files if want and _norm_name(f.name) == want),
+                          key=lambda f: (not f.name.lower().endswith(".3mf"), -(f.modified or 0)))
+            if not same:
+                return
+            f: FileEntry = same[0]
+            info = (await asyncio.wait_for(drv.file_previews([f]), 600)).get(f.path) or {}
+        except Exception as e:  # noqa: BLE001
+            log.info("%s: расход «%s» узнать не удалось: %s", drv.cfg.name, job["filename"], e)
+            return
+        if not info.get("weight_g"):
+            return
+        grams = float(info["weight_g"]) * frac
+        # материал — только если на складе ровно один такого типа, иначе это угадывание
+        mats = [m for m in self.db.list_materials() if m["technology"] == drv.cfg.technology and slot and slot.type
+                and (m["type"] or "").strip().lower() == slot.type.strip().lower()]
+        material = mats[0] if len(mats) == 1 else None
+        done = next((j for j in self.db.list_jobs(50, drv.cfg.id) if j["id"] == job["id"]), job)
+        c = calc_cost(technology=drv.cfg.technology, time_s=done.get("duration_s") or 0, material_g=grams,
+                      material=material, settings=self.db.get_settings(), power_w=drv.cfg.power_w)
+        if material:
+            self.db.consume_material(material["id"], grams)
+        self.db.set_job_usage(job["id"], grams, c["total"], material["id"] if material else None)
+        await self.broadcast({"type": "jobs_changed"})
 
     def _job_estimate(self, job: dict[str, Any]) -> Optional[dict[str, Any]]:
         if not job.get("library_id"):
@@ -288,7 +397,7 @@ class PrinterManager:
         item = self.db.get_library_item(job["library_id"])
         if not item:
             return None
-        return summarize_analysis(item["analysis"], plate=self.last_sent.get(job["printer_id"], {}).get("plate", 1))
+        return summarize_analysis(item["analysis"], plate=job.get("plate") or 1)
 
     async def _notify(self, drv: PrinterDriver, event: str) -> None:
         s = self.db.get_settings()
@@ -298,15 +407,16 @@ class PrinterManager:
         icons = {"finished": "✅", "error": "❌", "paused": "⏸", "offline": "📡", "cancelled": "⏹"}
         names = {"finished": "Печать завершена", "error": "Ошибка", "paused": "Печать на паузе",
                  "offline": "Принтер пропал из сети во время печати", "cancelled": "Печать отменена"}
-        text = f"{icons.get(event, '')} <b>{drv.cfg.name}</b>: {names.get(event, event)}"
+        # имена экранируем: из-за «<» в имени файла Telegram отверг бы всё сообщение
+        text = f"{icons.get(event, '')} <b>{html.escape(drv.cfg.name)}</b>: {names.get(event, event)}"
         if st.filename:
-            text += f"\nФайл: {st.filename}"
+            text += f"\nФайл: {html.escape(st.filename)}"
         if st.error:
-            text += f"\nОшибка: {st.error}"
+            text += f"\nОшибка: {html.escape(st.error)}"
         if event == "paused" and st.progress is not None:
             text += f"\nПрогресс: {st.progress:.0f}%, осталось {format_duration(st.remaining_s)}"
         await self.broadcast({"type": "toast", "level": "error" if event in ("error", "offline") else "info",
-                              "text": re.sub(r"<[^>]+>", "", text)})
+                              "text": html.unescape(re.sub(r"</?b>", "", text))})
         token, chat = s.get("telegram_token"), s.get("telegram_chat_id")
         if token and chat:
             photo = None
@@ -384,9 +494,11 @@ class PrinterManager:
                 last[0] = now
                 loop.call_soon_threadsafe(lambda: self._spawn(self.broadcast({"type": "transfer", "transfer": dict(tr)})))
 
+        uploaded = False
         try:
             remote_path = await drv.upload(local, remote, progress)
             tr["sent"] = tr["total"]
+            uploaded = True
             if queue_id:
                 self.db.update_queue(queue_id, status="uploaded", message="Файл загружен")
             if start:
@@ -400,7 +512,8 @@ class PrinterManager:
                     if pl and pl.get("filaments"):
                         opts.setdefault("filaments", pl["filaments"])
                 self.last_sent[drv.cfg.id] = {"remote_name": remote_path, "library_id": item["id"],
-                                              "material_id": material_id, "plate": plate, "at": time.time()}
+                                              "material_id": material_id, "plate": plate, "queue_id": queue_id,
+                                              "at": time.time()}
                 await drv.start_print(remote_path, opts)
                 if queue_id:
                     self.db.update_queue(queue_id, status="started", message="Печать запущена")
@@ -411,6 +524,8 @@ class PrinterManager:
             log.warning("отправка %s на %s: %s", remote, drv.cfg.name, tr["error"])
             if queue_id:
                 self.db.update_queue(queue_id, status="failed", message=tr["error"])
+                if not uploaded:
+                    self.ready_flags[drv.cfg.id] = True      # печать не начиналась — стол по-прежнему свободен
         finally:
             if is_tmp:
                 try:
@@ -432,9 +547,15 @@ class PrinterManager:
         if drv.status.state not in (PrinterState.IDLE, PrinterState.FINISHED, PrinterState.CANCELLED):
             return
         for q in self.db.list_queue():
-            if q["status"] == "queued" and q["auto_start"] and q["printer_id"] == pid:
-                await self.start_queue_item(q["id"])
+            if q["status"] != "queued" or not q["auto_start"]:
+                continue
+            if q["printer_id"] != pid and (q["printer_id"] or not self._fits_queue(drv, q)):
+                continue
+            try:
+                await self.start_queue_item(q["id"], pid)
                 break
+            except Exception as e:  # noqa: BLE001 — файл не подошёл: отмечен ошибкой, пробуем следующий
+                log.warning("очередь, задание %s: %s", q["id"], e)
 
     async def start_queue_item(self, qid: int, printer_id: Optional[str] = None) -> str:
         q = next((x for x in self.db.list_queue() if x["id"] == qid), None)
@@ -443,18 +564,63 @@ class PrinterManager:
         pid = printer_id or q["printer_id"]
         if not pid:
             raise DriverError("Выберите принтер для задания")
+        if q["status"] in ("uploading", "uploaded"):
+            raise DriverError("Это задание уже отправляется на принтер")
+        if self.get(pid).status.state in ACTIVE_STATES:       # задание не виновато — остаётся ждать
+            raise DriverError("Принтер уже печатает")
+        was_ready = self.ready_flags.get(pid, False)
         self.db.update_queue(qid, status="uploading", printer_id=pid, message="Загрузка файла…")
         self.ready_flags[pid] = False
         opts = q["options"] or {}
-        return await self.send_file(pid, q["library_id"], True, q["plate"] or 1, opts,
-                                    opts.get("material_id"), queue_id=qid)
+        try:
+            return await self.send_file(pid, q["library_id"], True, q["plate"] or 1, opts,
+                                        opts.get("material_id"), queue_id=qid)
+        except Exception as e:
+            self.ready_flags[pid] = was_ready
+            text = "Файл или принтер удалён" if isinstance(e, KeyError) else str(e) or type(e).__name__
+            self.db.update_queue(qid, status="failed", printer_id=q["printer_id"], message=text)
+            await self.broadcast({"type": "queue_changed"})
+            raise
+
+    def _fits_queue(self, drv: PrinterDriver, q: dict[str, Any]) -> bool:
+        item = self.db.get_library_item(q["library_id"])
+        return bool(item) and self.fits(drv, item)
+
+    @staticmethod
+    def fits(drv: PrinterDriver, item: dict[str, Any]) -> bool:
+        """Можно ли отдать файл этому принтеру без вопросов: файл нарезан именно под его модель.
+        G-code от другой модели опасен (размер стола, стартовый код), поэтому при сомнении — нет."""
+        a = item.get("analysis") or {}
+        model = (a.get("threemf") or {}).get("printer_model") or \
+            ((a.get("gcode") or {}).get("slicer") or {}).get("printer_model") or (a.get("resin") or {}).get("machine") or ""
+        accepts = tuple(e.lower() for e in drv.accepted_extensions())
+        low = item["filename"].lower()
+        return bool(model) and _norm_model(model) == _norm_model(drv.cfg.model) and \
+            (low.endswith(accepts) or (low.endswith(".3mf") and ".gcode" in accepts))
+
+    def suggest_printer(self, item: dict[str, Any]) -> str:
+        """Свободный принтер, под который нарезан файл ('' — такого нет)."""
+        free = (PrinterState.IDLE, PrinterState.FINISHED, PrinterState.CANCELLED)
+        return next((pid for pid, d in self.drivers.items() if d.status.state in free and self.fits(d, item)), "")
+
+
+def _norm_model(s: str) -> str:
+    s = re.sub(r"\(.*?\)|\b0\.\d+\s*(mm)?\s*nozzle\b|bambu\s*lab|elegoo|anycubic|creality", " ", (s or "").lower())
+    return re.sub(r"[\s_\-]+", "", s)
+
+
+def _norm_name(s: str) -> str:
+    s = os.path.basename((s or "").replace("\\", "/")).lower()
+    s = re.sub(r"(\.gcode)?\.3mf$|\.(gcode|gco|g|goo|ctb|pwmx|pm\w+)$", "", s)
+    return re.sub(r"[\s_\-]+", "", s)
 
 
 def _same_file(remote: str, reported: str) -> bool:
-    def norm(s: str) -> str:
-        s = os.path.basename(s.replace("\\", "/")).lower()
-        return re.sub(r"(\.gcode)?(\.3mf)?$|\.(gcode|goo|ctb|pwmx|pm\w+)$", "", s)
-    return norm(remote) == norm(reported) or norm(remote) in norm(reported) or norm(reported) in norm(remote)
+    """Принтер печатает то, что мы отправили? Он может обрезать длинное имя или дописать номер пластины."""
+    a, b = sorted((_norm_name(remote), _norm_name(reported)), key=len)
+    if not a:
+        return False
+    return a == b or (b.startswith(a) and (len(a) >= 24 or re.fullmatch(r"plate\d+", b[len(a):]) is not None))
 
 
 def summarize_analysis(analysis: dict[str, Any], plate: int = 1) -> dict[str, Any]:

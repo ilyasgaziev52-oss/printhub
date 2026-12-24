@@ -136,7 +136,7 @@ def test_open_mesh_is_rejected():
 
 async def test_mold_endpoint(tmp_path):
     app = create_app(str(tmp_path / "data"))
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t", timeout=120) as c:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost", timeout=120) as c:
         item = (await c.post("/api/library", files={"file": ("vase.stl", vase().export(file_type="stl"), "model/stl")})).json()
         mats = (await c.get("/api/mold/materials")).json()
         assert any(m["id"] == "plaster" for m in mats)
@@ -411,7 +411,7 @@ async def test_mold_preview_endpoints(tmp_path):
     import io
     import zipfile
     app = create_app(str(tmp_path / "data"))
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t", timeout=120) as c:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost", timeout=120) as c:
         item = (await c.post("/api/library", files={"file": ("vase.stl", vase().export(file_type="stl"), "model/stl")})).json()
         n0 = len((await c.get("/api/library")).json())
         r = (await c.post(f"/api/library/{item['id']}/mold/preview",
@@ -480,3 +480,20 @@ def test_upper_tiers_print_upside_down_with_support():
     import io, zipfile
     model = zipfile.ZipFile(io.BytesIO(data)).read("3D/3dmodel.model").decode()
     assert "с опорой, печать вверх ногами" in model
+
+
+def test_thin_spire_with_3mm_gap():
+    # антенна/шпиль: кончик в сечении — доли миллиметра; упрощение контура стирало его, полость над моделью
+    # пропадала, и при отступе 3 мм одна половина стенок выходила пустой (TypeError в _part)
+    spire = trimesh.util.concatenate([trimesh.creation.cone(radius=1.6, height=60, sections=32),
+                                      trimesh.creation.cylinder(radius=4, height=3, sections=32).apply_translation([0, 0, 1.5])])
+    spire = mold.to_trimesh(mold.to_manifold(spire))
+    r = mold.make_mold(spire, "silicone_box", {"shape": "contour", "gap": 3, "wall": 2.0})
+    walls = walls_of(r)
+    assert len(walls) == 2
+    H = r.info["inner_mm"][2]
+    for p in walls:
+        assert p.mesh.is_watertight and len(p.mesh.split(only_watertight=False)) == 1, p.name
+        assert p.mesh.extents[2] == pytest.approx(H, abs=0.1), p.name          # стенка до самого верха
+        assert p.overhang_cm2 < 0.2, p.name
+    assert r.info["silicone_cm3"] > 0

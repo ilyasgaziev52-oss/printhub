@@ -139,15 +139,33 @@ a { color: var(--accent); }
 .main.page-anim { animation: pageEnter .34s cubic-bezier(.32, .72, 0, 1); }
 @keyframes pageEnter { from { opacity: 0; transform: translateY(8px) scale(.985); } to { opacity: 1; transform: none; } }
 @media (max-width: 860px) {
-  .app { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 100vh; padding: 10px; gap: 10px; }
-  .sidebar { flex-direction: row; align-items: center; padding: 8px; overflow-x: auto; gap: 8px; position: sticky; top: 10px; z-index: 30; }
-  .brand { border: 0; margin: 0; padding: 0 6px; flex-direction: row; }
-  .brand-sub, .nav-section-lbl, .sidebar-footer .theme-switch { display: none; }
-  #nav { flex-direction: row; }
-  #nav button { padding: 8px 10px; white-space: nowrap; }
-  .sidebar-footer { margin: 0 0 0 auto; border: 0; padding: 0 4px; }
+  .app { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 100vh; padding: 10px; gap: 10px; align-content: start; }
   .main { overflow: visible; }
+  /* телефон: все разделы видны сразу — панелью снизу, как в приложениях */
+  html:not(.embedded) .app { padding-bottom: calc(84px + env(safe-area-inset-bottom)); }
+  html:not(.embedded) .sidebar { position: fixed; left: 8px; right: 8px; bottom: calc(8px + env(safe-area-inset-bottom)); z-index: 30;
+    display: block; padding: 5px; overflow: visible; border-radius: 20px; background: var(--glass-strong); }
+  html:not(.embedded) :is(.brand, .nav-section-lbl, .sidebar-footer .theme-switch) { display: none; }
+  html:not(.embedded) #nav { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 0; }
+  html:not(.embedded) #nav button { flex-direction: column; justify-content: center; gap: 3px; padding: 7px 0; min-height: 50px; }
+  html:not(.embedded) #nav button svg { width: 22px; height: 22px; }
+  html:not(.embedded) #nav button span { font-size: 0; line-height: 1; }
+  html:not(.embedded) #nav button span::after { content: attr(data-short); font-size: clamp(8.5px, 2.5vw, 11px); letter-spacing: -.02em; }
+  html:not(.embedded) .sidebar-footer { display: none; }
+  html:not(.embedded) .sidebar:has(.conn.bad) .sidebar-footer { display: block; position: absolute; bottom: calc(100% + 6px); left: 50%;
+    transform: translateX(-50%); margin: 0; padding: 4px 12px; border: 0; border-radius: 999px; background: var(--surface); box-shadow: var(--shadow); }
+  html:not(.embedded) .toasts { bottom: calc(88px + env(safe-area-inset-bottom)); }
 }
+
+/* ---------------------------------------------------------------- экран ПИН-кода */
+.lock { position: fixed; inset: 0; z-index: 200; display: grid; place-items: center; padding: 16px; overflow: auto;
+  background: var(--page-bg); }
+.lock-box { width: min(340px, 100%); display: flex; flex-direction: column; gap: 12px; text-align: center; background: var(--surface); }
+.lock-box h2, .lock-box p { margin: 0; }
+.lock-box .field { text-align: left; }
+.lock-box input { width: 100%; font-size: 22px; letter-spacing: .25em; text-align: center; }
+.lock-box .btn { justify-content: center; padding: 11px; }
+.lock-ico { font-size: 34px; line-height: 1; }
 
 /* ---------------------------------------------------------------- внутри REVER CRM
    Вкладка «Программа REVER 3D» в CRM: без своего логотипа, бокового меню, фона и переключателя темы -
