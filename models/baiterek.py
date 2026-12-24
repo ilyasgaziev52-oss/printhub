@@ -1,7 +1,8 @@
-"""Статуэтка «Байтерек», 200 мм, одноцветная, PLA (FDM). Одна деталь, печатается стоя, без поддержек.
+"""Статуэтка «Байтерек», 200 мм, PLA (FDM). Две детали без клея: башня и шар со шпилем, чтобы красить отдельно.
+Шар надевается на штырь башни сверху и защёлкивается. Обе детали печатаются стоя, без поддержек.
 
 Пропорции сняты с фото башни (шар 22 м, верх шара 97 м). Детали рассчитаны на сопло 0,4: ни одного элемента и ни одной
-канавки тоньше двух линий (0,8 мм), под каждой перемычкой свод под 48°, шар стоит на конусе 45°.
+канавки тоньше двух линий (0,8 мм), под перемычками решётки свод под 48°, шар стоит на конусе 45°; прямые перемычки только у окошек и входа, до 1,8 мм.
 На дне гравировка: БӘЙТЕРЕК и логотип REVER (rever_logo.json). Орнаменты — из каталога REVER (yurt_ornaments.json).
 
     python3 models/baiterek.py [папка]     # с BAMBU_CLI ещё и проект Bambu A2L
@@ -15,7 +16,8 @@ import os
 from pathlib import Path
 
 import numpy as np
-from manifold3d import CrossSection, FillRule, JoinType, Manifold, OpType
+import trimesh
+from manifold3d import CrossSection, FillRule, JoinType, Manifold, Mesh, OpType
 from scipy.interpolate import PchipInterpolator
 from scipy.ndimage import distance_transform_edt, gaussian_filter, label, maximum
 from skimage.measure import find_contours
@@ -66,7 +68,7 @@ def around(m: Manifold, shift: float = 0.0, n: int = N, every: int = 1) -> Manif
 
 def strip(path, width) -> CrossSection:
     """Полоса на оболочке: path — [(z, угол)], width — [(z, мм)]."""
-    z = np.linspace(path[0][0], path[-1][0], 40)
+    z = np.unique(np.concatenate([np.linspace(path[0][0], path[-1][0], 40), [q for q, _ in width]]))
     a = np.interp(z, *zip(*path))
     w = np.interp(z, *zip(*width)) / 2 / rad(z)
     return poly(np.concatenate([np.stack([(a - w) * 10, z], 1), np.stack([(a + w) * 10, z], 1)[::-1]]))
@@ -139,6 +141,42 @@ def spire() -> Manifold:
     return m - around(notch, 0, 12)
 
 
+# ================================================================ разъём: шар снимается, его красят отдельно
+SEAT_R = 10.0                                                # площадка, на которой стоит шар
+_K = R_BALL / math.sqrt(2)
+SEAT = Z_BALL - _K - (_K - SEAT_R) * 1.05
+PEG, SOCKET, CATCH = 4.5, 4.75, 17.6                         # радиусы штыря и гнезда, высота защёлки над площадкой
+
+
+def peg() -> Manifold:
+    """Штырь башни: разрезан вдоль, половинки пружинят, пологий буртик 0,15 мм мягко защёлкивается
+    в канавке шара: снимается и надевается рукой, около 5 Н."""
+    z = SEAT
+    m = ring_solid([(0, z - 1), (PEG + 0.6, z - 1), (PEG + 0.6, z), (PEG, z + 0.01), (PEG, z + CATCH - 1.4), (PEG + 0.4, z + CATCH - 0.2), (PEG + 0.4, z + CATCH + 0.2),
+                    (PEG, z + CATCH + 1.4), (PEG, z + 19.8), (3.4, z + 22), (0, z + 22)], 96)
+    return m
+
+
+def slot() -> Manifold:
+    return Manifold.cube((3.0, 30, 30), True).translate((0, 0, SEAT + 15 - 0.2))
+
+
+def ball_part() -> Manifold:
+    """Шар со шпилем: снизу конус 45° и круглое гнездо под штырь, поэтому шар встаёт в любом повороте."""
+    z, zc = SEAT, Z_BALL - _K
+    m = (ball() + spire()).trim_by_plane((0, 0, 1), z) + ring_solid([(0, z), (SEAT_R - 0.4, z), (SEAT_R, z + 0.4), (_K, zc), (_K - 2, zc + 3), (0, zc + 3)], 150)
+    # нижний скат канавки на 0,03 мм выше буртика: защёлка поджимает шар к площадке, он не болтается
+    hole = ring_solid([(0, z - 1), (SOCKET + 1.5, z - 1), (SOCKET, z + 0.5), (SOCKET, z + CATCH - 0.62), (SOCKET + 0.3, z + CATCH + 0.28), (SOCKET + 0.3, z + CATCH + 0.6),
+                       (SOCKET, z + CATCH + 1.5), (SOCKET, z + 22.6), (0, z + 22.6 + SOCKET)], 96)
+    return m - hole
+
+
+def envelope(gap: float) -> Manifold:
+    """Место, которое нужно шару, чтобы опуститься внутрь короны."""
+    arc = [(((R_BALL + 0.55 + gap) * math.cos(a)), Z_BALL + (R_BALL + 0.55 + gap) * math.sin(a)) for a in np.linspace(-math.pi / 4, 0, 24)]
+    return ring_solid([(0, SEAT), (SEAT_R + gap, SEAT), *arc, (R_BALL + 0.55 + gap, TOP + 5), (0, TOP + 5)], 128)
+
+
 # ================================================================ постамент
 def base() -> Manifold:
     m = ring_solid([(0, 0), (35.2, 0), (36, 0.8), (36, 1.5), (35.5, 2.0), (35.5, 2.5), (36, 3.0), (36, 3.6), (35.4, STEP1), (0, STEP1)], 240)
@@ -196,10 +234,15 @@ def logo(w: float, line: float) -> CrossSection:
 
 def bottom() -> Manifold:
     """Гравировка дна: канавки 0,85–0,95 мм, сверху двускатный свод. Рисунок зеркальный: читается снизу."""
-    cs = letters("БӘЙТЕРЕК", 8.6, 4.9, 0.95, 1.75).translate((0, 1.2)) + logo(34, 0.85).translate((0, -15.6))
-    cs += catalog("0095", 20, 12, 14.2, bold=0, line=0.85, gap=0.75) + catalog("0181", 14.5, 8.2, -28.3, bold=0, line=0.85, gap=0.75)
+    h, line = 6.5, 0.75                                       # высота букв одна у надписи и логотипа; мельче сопло 0,4 перемычки не возьмёт
+    lg = logo(1.0, 0.0127)
+    b = lg.bounds()
+    cs = letters("БӘЙТЕРЕК", h, 3.85, line, 1.4).translate((0, 0.8))
+    cs += logo(h / (b[3] - b[1]), line).translate((0, -10.8))
+    horns = catalog("0095", 15.5, 9.6, 11.2, bold=0, line=0.75, gap=0.65)
+    cs += max(horns.decompose(), key=lambda c: c.area()) + catalog("0181", 11.5, 6.6, -20.4, bold=0, line=0.75, gap=0.65)
     cs += disc(0, 0, 33.0, 160) - disc(0, 0, 32.1, 160)
-    cs += poly([(-17, -3.2), (17, -3.2), (17, -2.3), (-17, -2.3)])
+    cs += poly([(-11, -2.4), (11, -2.4), (11, -1.6), (-11, -1.6)])
     cs = cs.mirror((1, 0)).simplify(0.01)
     out = [cs.extrude(1.4).translate((0, 0, -1.0))]
     for i in range(1, 14):
@@ -211,11 +254,10 @@ def bottom() -> Manifold:
 
 
 # ================================================================ сборка
-def build() -> Manifold:
+def build() -> tuple[Manifold, Manifold]:
+    """Башня и шар со шпилем, в собранном положении."""
     z_solid, z_ring = zy(620), zy(308)
-    k = R_BALL / math.sqrt(2)
-    zc = Z_BALL - k                                          # здесь касательная к шару идёт под 45°
-    body = ring_solid([(0, BASE - 1), (SHAFT, BASE - 1), (SHAFT, zc - (k - SHAFT) * 1.05), (k, zc), (k - 2, zc + 3), (0, zc + 3)], 96) + ball() + spire()
+    body = ring_solid([(0, BASE - 1), (SHAFT, BASE - 1), (SHAFT, SEAT - (SEAT_R - SHAFT) * 1.05), (SEAT_R, SEAT), (0, SEAT)], 96) + peg() - slot()
     # ---------------------------------------------------- корни, ствол с каннелюрами и окошками
     z = np.linspace(BASE - 0.5, z_solid, 80)
     out = [(float(rad(q)), float(q)) for q in z]
@@ -223,15 +265,16 @@ def build() -> Manifold:
     shell = ring_solid(out + inn[::-1], 192)
     gap = strip([(zy(1228), 0), (zy(975), 0)], [(zy(1228), 3.0), (zy(1000), 1.1), (zy(975), 0.15)])
     shell -= around(wrap(gap, -T - 1, 1.5), 0.5)
-    flute = strip([(zy(1070), 0), (z_solid + 1, 0)], [(zy(1070), 0.2), (zy(975), 2.1), (z_solid + 1, 2.1)])
+    zf = zy(950)                                             # желобки начинаются выше проёмов: детали не накладываются
+    flute = strip([(zf, 0), (z_solid + 1, 0)], [(zf, 0.3), (zf + 1.1, 2.1), (z_solid + 1, 2.1)])
     shell -= around(wrap(flute, -0.6, 1.0), 0.5)
     rows = []
     for q in np.linspace(zy(850), zy(640), 9):
         e = 1.35 / 2 / rad(q) * 10                           # заметно уже желобка (2,1 мм): стенки не накладываются
-        rows.append(poly([(-e, q - 1.2), (e, q - 1.2), (e, q + 0.8), (e * 0.35, q + 1.2), (-e * 0.35, q + 1.2), (-e, q + 0.8)]))
+        rows.append(poly([(-e, q - 1.2), (e, q - 1.2), (e, q + 1.2), (-e, q + 1.2)]))
     shell -= around(wrap(union2(rows), -1.5, 1.0), 0.5)
-    e = 2.0 / 2 / rad(BASE) * 10                             # стеклянный вестибюль: проёмы между стойками
-    door = poly([(-e, BASE + 0.01), (e, BASE + 0.01), (e, BASE + 1.7), (e * 0.3, BASE + 2.4), (-e * 0.3, BASE + 2.4), (-e, BASE + 1.7)])
+    e = 1.8 / 2 / rad(BASE) * 10                             # стеклянный вестибюль: проёмы между стойками
+    door = poly([(-e, BASE - 0.3), (e, BASE - 0.3), (e, BASE + 2.3), (-e, BASE + 2.3)])
     shell -= around(wrap(door, -1.0, 1.0), 0.5)
     # ---------------------------------------------------- решётка: рёбра выступают, раскосы и пояса в глубине
     z0 = z_solid - 1.5
@@ -252,17 +295,40 @@ def build() -> Manifold:
     body += ring_solid([(rr - 2.2, z_ring + 1.2), (rr - 0.6, z_ring + 1.2), (rr + 1.5, z_ring + 3.4), (rr + 1.5, z_ring + 4.0), (rr + 1.2, z_ring + 4.3), (rr - 2.2, z_ring + 4.3)], 192)
     # восемь косынок держат корону изнутри: растут от ствола под 45°
     ro = float(rad(z_ring)) - T + 0.4
-    web = poly([(SHAFT - 1, z_ring - (ro - SHAFT) * 1.08 - 1.08), (ro - 1.2, z_ring), (ro - 1.2, z_ring + 1.6), (k - 3, z_ring + 1.6), (SHAFT - 1, z_ring - 4)])
-    web = web.extrude(1.8).translate((0, 0, -0.9)).rotate((90, 0, 0))
+    web = poly([(SHAFT - 1, z_ring - (ro + 0.5 - SHAFT + 1) * 1.05), (ro + 0.5, z_ring), (ro + 0.5, z_ring + 1.6), (SHAFT - 1, z_ring + 1.6)])
+    web = web.extrude(1.8).translate((0, 0, -0.9)).rotate((90, 0, 0)) - envelope(0.45)
     body += around(web, -2, 8)
-    return tidy(body.rotate((0, 0, 180 / N)) + base() - bottom(), 0.005)
+    return tidy(body.rotate((0, 0, 180 / N)) + base() - bottom(), 0.005), tidy(ball_part().rotate((0, 0, 180 / N)), 0.005)
 
 
-def check(m: Manifold) -> None:
+def remesh(m: Manifold, size: float = 1.6) -> trimesh.Trimesh:
+    """Ровные треугольники вместо иголок, которые оставляют булевы операции: просмотрщики сглаживают такую сетку чисто.
+    Кромки острее 25° сохраняются, отклонение формы до 0,03 мм."""
+    import tempfile
+
+    import pymeshlab as pm
+    with tempfile.TemporaryDirectory() as d:
+        to_trimesh(m, reduce=False).export(d + "/a.stl")
+        s = pm.MeshSet()
+        s.load_new_mesh(d + "/a.stl")
+        s.meshing_merge_close_vertices(threshold=pm.PureValue(0.0005))
+        s.meshing_isotropic_explicit_remeshing(iterations=6, adaptive=False, targetlen=pm.PureValue(size), featuredeg=25, checksurfdist=True,
+                                               maxsurfdist=pm.PureValue(0.03), reprojectflag=True)
+        s.save_current_mesh(d + "/b.stl")
+        t = trimesh.load(d + "/b.stl")
+    assert t.is_watertight and len(t.split(only_watertight=False)) == 1
+    return t
+
+
+def solid(t: trimesh.Trimesh) -> Manifold:
+    return Manifold(Mesh(t.vertices.astype(np.float32), t.faces.astype(np.uint32)))
+
+
+def check(name: str, m: Manifold, z0: float = 0.1) -> None:
     t = to_trimesh(m, reduce=False)
-    print(f"тел {len(m.decompose())}, замкнута {t.is_watertight}, {t.volume / 1000:.1f} см³, {len(t.faces)} гр., " + "×".join(f"{x:.1f}" for x in np.ptp(t.bounds, axis=0)) + " мм")
+    print(f"{name}: тел {len(m.decompose())}, замкнута {t.is_watertight}, {t.volume / 1000:.1f} см³, {len(t.faces)} гр., " + "×".join(f"{x:.1f}" for x in np.ptp(t.bounds, axis=0)) + " мм")
     prev, n, isl, worst = None, [], 0, 0.0
-    for z in np.arange(1.2, TOP, 0.16):                       # ниже — гравировка дна, её свод шириной 0,95 мм
+    for z in np.arange(z0, m.bounding_box()[5], 0.16):
         c = m.slice(float(z))
         if prev is not None:
             for p in (c - prev.offset(0.3, RND)).decompose():
@@ -275,18 +341,25 @@ def check(m: Manifold) -> None:
     print(f"нависаний больше 0,3 мм за слой: {len(n)} {sorted(set(n))[:12]}, самое большое {worst:.2f} мм²; островов в воздухе: {isl}")
 
 
-def bambu(out: Path, t) -> None:
+def check_fit(tower: Manifold, ball: Manifold) -> None:
+    """Шар на месте не задевает башню; сверху вниз ему мешает только буртик защёлки."""
+    print(f"собрано: пересечение {(tower ^ ball).volume():.3f} мм³, наименьший зазор у короны {tower.trim_by_plane((0, 0, 1), SEAT + 23).min_gap(ball, 5):.2f} мм")
+    path = [(round(float(d), 1), round((tower ^ ball.translate((0, 0, d))).volume(), 2)) for d in np.arange(0, 40, 0.5)]
+    print("по пути вниз мешает:", [q for q in path if q[1] > 0.01])
+
+
+def bambu(out: Path, parts) -> None:
+    """Проект Bambu A2L: две пластины, башня и шар."""
     from bambu_project import build as build_project
     from sulzer_pump import write_3mf
-    name = "Байтерек 200 мм"
-    write_3mf(out / "g.3mf", [(name, [(name, t)], (0.0, 0.0))], "Baiterek")
-    spec = {"colors": ["#F3EFE3"], "bed": (330, 320), "bed_type": "Textured PEI Plate", "plate_names": {"1": name},
+    write_3mf(out / "g.3mf", [(n, [(n, t)], (90.0 * i, 0.0)) for i, (n, t) in enumerate(parts)], "Baiterek")
+    spec = {"colors": ["#F3EFE3"], "bed": (330, 320), "bed_type": "Textured PEI Plate", "plate_names": {str(i + 1): n for i, (n, _) in enumerate(parts)},
             "process_overrides": {"wall_loops": "3", "sparse_infill_density": "12%", "wall_generator": "arachne", "outer_wall_speed": "80",
-                                  "enable_support": "0", "brim_type": "outer_only", "brim_width": "4", "seam_position": "back"},
-            "objects": [{"name": name, "plate": 1, "height": TOP, "parts": [{"name": name, "filament": 1}]}]}
+                                  "enable_support": "0", "brim_type": "outer_only", "brim_width": "5", "seam_position": "back"},
+            "objects": [{"name": n, "plate": i + 1, "height": float(np.ptp(t.bounds[:, 2])), "parts": [{"name": n, "filament": 1}]} for i, (n, t) in enumerate(parts)]}
     for p in build_project(out / "g.3mf", out / "Baiterek_A2L.3mf", spec, os.environ["BAMBU_CLI"].split(), "Bambu Lab A2L 0.4 nozzle",
                            "0.16mm Standard @BBL A2L", "Bambu PLA Basic @BBL A2L 0.4 nozzle", sliced_dst=out / "Baiterek_A2L.gcode.3mf"):
-        print(f"{p['time_s'] // 60} мин, {p['weight_g']} г, высота {p['max_z']} мм")
+        print(f"пластина {p['plate']}: {p['time_s'] // 60} мин, {p['weight_g']} г, высота {p['max_z']} мм")
 
 
 def main() -> None:
@@ -294,12 +367,18 @@ def main() -> None:
     ap.add_argument("out", nargs="?", default=str(ROOT / "dist"))
     out = Path(ap.parse_args().out)
     out.mkdir(parents=True, exist_ok=True)
-    m = build()
-    t = to_trimesh(m, reduce=False)
-    t.export(out / "baiterek.stl")
-    check(m)
+    tower, ball = build()
+    flat = ball.translate((0, 0, -SEAT))                     # на стол шар ставится площадкой вниз
+    meshes = [("Башня", remesh(tower)), ("Шар со шпилем", remesh(flat, 1.2))]
+    tower, flat = (solid(t) for _, t in meshes)              # дальше проверяется ровно то, что пойдёт в файл
+    ball = flat.translate((0, 0, SEAT))
+    for (_, t), f in zip(meshes, ("baiterek_tower.stl", "baiterek_ball.stl")):
+        t.export(out / f)
+    check("башня", tower, 1.2)                               # ниже — гравировка дна, её свод шириной 0,95 мм
+    check("шар", flat)
+    check_fit(tower, ball)
     if os.environ.get("BAMBU_CLI"):
-        bambu(out, t)
+        bambu(out, meshes)
 
 
 if __name__ == "__main__":
