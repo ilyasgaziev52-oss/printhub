@@ -14,15 +14,16 @@ planshet_vysota  = 124.7;
 planshet_tolsh   = 8.0;     // толщина планшета (с чехлом - толщина в чехле)
 
 /* [Главные размеры] */
-zazor            = 1.0;     // паз шире планшета на столько
+zazor            = 0.3;     // паз шире планшета на столько; выбирается по пробе, меньше - плотнее
 ugol             = 65;      // угол экрана к столу, градусы
 shirina          = 140;     // ширина подставки
 glubina          = 110;     // глубина основания
 opora_vysota     = 89;      // верх опоры по вертикали над нижним краем планшета (касание на 3 мм ниже: верх скруглён)
 
 /* [Толщины] */
-osnovanie_tolsh  = 7;       // плита основания
-opora_tolsh      = 6;       // задняя опора
+osnovanie_tolsh  = 8;       // плита основания
+opora_tolsh      = 6;       // задняя опора вверху
+opora_koren      = 11;      // задняя опора у основания: толще - не пружинит
 upor_tolsh       = 5;       // передние упоры
 pod_pazom        = 8;       // от стола до самой низкой точки паза
 
@@ -35,7 +36,7 @@ seredina_uklon   = 36;      // уклон вниз перед экраном в 
 /* [Скругления] */
 r_kromka         = 1.5;     // кромки упора у планшета
 r_ugol           = 3;       // внешние углы
-r_vnutr          = 12;      // переход опоры в основание сзади
+r_vnutr          = 18;      // переход опоры в основание сзади
 r_bok            = 2.3;     // боковые торцы (к столу принтера идёт под 45 градусов)
 
 /* [Отверстия в опоре] */
@@ -58,6 +59,7 @@ nozhka_kraj      = 9.5;     // от центра ножки до края осн
 /* [Проба] */
 proba_shirina    = 20;
 proba_opora      = 35;      // длина куска опоры
+proba_zazory     = [0.2, 0.3, 0.5];   // три куска, на них 1, 2 и 3 отверстия
 
 /* [Служебное] */
 N = 16;                     // отрезков на скругление
@@ -94,19 +96,24 @@ function ugol_duga(a, p, b, r) =
 function skrugl(P) = let (k = len(P))
     [for (i = [0:k-1]) each ugol_duga(P[(i+k-1)%k][0], P[i][0], P[(i+1)%k][0], P[i][1])];
 
-// сечение с упором; обход против часовой стрелки в (Y, Z)
-y_vn = W(-opora_tolsh, 0)[0] + (osnovanie_tolsh - W(-opora_tolsh, 0)[1])/tan(ugol);
-sech_upor = skrugl([
-    [[y_ug, 0],                      r_ugol],
-    [[glubina, 0],                   2],
-    [[glubina, osnovanie_tolsh],     r_ugol],
-    [[y_vn, osnovanie_tolsh],        r_vnutr],
-    [W(-opora_tolsh, opora_dlina),   opora_tolsh/2 - 0.05],
-    [W(0, opora_dlina),              opora_tolsh/2 - 0.05],
-    [W(0, 0),                        0.5],
-    [W(paz, 0),                      0.5],
-    [W(paz, upor_vysota),            r_kromka],
-    [W(n_per, upor_vysota),          r_ugol - 0.5]]);
+// задняя грань опоры: толщина на высоте u вдоль экрана
+function tolsh(u) = opora_koren - (opora_koren - opora_tolsh)*u/opora_dlina;
+ugol_zad = ugol + atan((opora_koren - opora_tolsh)/opora_dlina);        // её угол к столу
+y_vn = W(-opora_koren, 0)[0] + (osnovanie_tolsh - W(-opora_koren, 0)[1])/tan(ugol_zad);
+
+// сечение с упором при ширине паза p; обход против часовой стрелки в (Y, Z)
+function sech(p) = let (sh = [(p - paz)/su, 0], np = p + upor_tolsh) skrugl([
+    [[y_ug, 0],                          r_ugol],
+    [[glubina, 0],                       2],
+    [[glubina, osnovanie_tolsh],         r_ugol],
+    [[y_vn, osnovanie_tolsh] + sh,       r_vnutr],
+    [W(-opora_tolsh, opora_dlina) + sh,  opora_tolsh/2 - 0.05],
+    [W(0, opora_dlina) + sh,             opora_tolsh/2 - 0.05],
+    [W(0, 0) + sh,                       0.5],
+    [W(p, 0) + sh,                       0.5],
+    [W(p, upor_vysota) + sh,             r_kromka],
+    [W(np, upor_vysota) + sh,            r_ugol - 0.5]]);
+sech_upor = sech(paz);
 
 // сечение в открытой середине: те же точки, но вместо упора - пол паза и плавный уклон вниз
 r_sk = 4;
@@ -156,29 +163,36 @@ module na_ekran() multmatrix([[1, 0, 0, 0],
                               [0, 0, 0, 1]]) children();
 
 // ---------------------------------------------------------------- ромбы
-// ромб в плоскости (X, u), острым углом вдоль X; кромки с обеих сторон скруглены радиусом 1
-module romb() {
+// ромб в плоскости (X, u) с центром на высоте uc, острым углом вдоль X; кромки с обеих сторон скруглены
+module romb(uc) {
     a = romb_dlina/2;  b = romb_shirina/2;  r = 1;
     s = skrugl([[[-a, 0], 1.5], [[0, -b], 1.5], [[a, 0], 1.5], [[0, b], 1.5]]);
-    pr = concat([[-opora_tolsh - 1, r]],
-                [for (i = [0:3]) [-opora_tolsh + r*(1 - cos(30*i)), r*(1 - sin(30*i))]],
-                [for (i = [3:-1:0]) [-r*(1 - cos(30*i)), r*(1 - sin(30*i))]],
-                [[1, r]]);
-    // кольца вдоль n; obolochka растит по X, поэтому поворачиваем оси (x,y,z)->(y,z,x)
-    multmatrix([[0, 1, 0, 0], [0, 0, 1, 0], [1, 0, 0, 0], [0, 0, 0, 1]])
-        obolochka([for (q = pr) [q[0], [for (p = s) p[0] + q[1]*p[1]]]]);
+    // [от какой грани (1 - задняя), отступ от неё, расширение]
+    pr = concat([[1, -1, r]],
+                [for (i = [0:3]) [1, r*(1 - cos(30*i)), r*(1 - sin(30*i))]],
+                [for (i = [3:-1:0]) [0, -r*(1 - cos(30*i)), r*(1 - sin(30*i))]],
+                [[0, 1, r]]);
+    m = len(s);  k = len(pr);
+    polyhedron(
+        points = [for (q = pr) for (p = s) let (v = p[0] + q[2]*p[1])
+                  [v[0], v[1], q[1] - q[0]*tolsh(uc + v[1])]],
+        faces = concat(
+            [[for (i = [0:m-1]) i]], [[for (i = [m-1:-1:0]) (k-1)*m + i]],
+            [for (j = [0:k-2]) for (i = [0:m-1]) let (a = j*m+i, b = j*m+(i+1)%m) [a, a+m, b+m]],
+            [for (j = [0:k-2]) for (i = [0:m-1]) let (a = j*m+i, b = j*m+(i+1)%m) [a, b+m, b]]),
+        convexity = 4);
 }
 module romby() {
     a = romb_dlina/2;  b = romb_shirina/2;
     k = 1 + romb_peremychka/2*sqrt(a*a + b*b)/(a*b);      // шаг сетки с нужной перемычкой
     A = a*k;  B = b*k;
-    u1 = (osnovanie_tolsh - W(-opora_tolsh, 0)[1])/su + r_vnutr/tan(ugol/2) + 2 + b;   // выше скругления
+    u1 = (osnovanie_tolsh - W(-opora_koren, 0)[1])/su + r_vnutr/tan(ugol_zad/2) + 1 + b;   // выше скругления
     u2 = opora_dlina - romb_kraj - b;
     ryady = floor((u2 - u1)/B);
     kol = floor((shirina/2 - romb_kraj - a)/A);
     for (m = [0:ryady]) for (i = [-kol:kol])
         if ((m + i + kol) % 2 == 0)
-            na_ekran() translate([i*A, u2 - (ryady - m)*B, 0]) romb();
+            let (uc = u2 - (ryady - m)*B) na_ekran() translate([i*A, uc, 0]) romb(uc);
 }
 
 // ---------------------------------------------------------------- зажим кабеля
@@ -210,13 +224,17 @@ module podstavka() difference() {
     nozhki();
 }
 
-// кусок паза: то же сечение, обрезанное по основанию и опоре
-module proba() rotate([90, 0, 90]) linear_extrude(proba_shirina)
+// три куска паза с разным зазором: то же сечение, обрезанное по основанию и опоре
+module kusok(p, metok) rotate([90, 0, 90]) linear_extrude(proba_shirina) difference() {
     offset(r = 1) offset(delta = -1) intersection() {
-        polygon([for (q = sech_upor) q[0]]);
-        polygon([[-1, -1], [W(-opora_tolsh, 0)[0] + 12, -1], W(-opora_tolsh - 12, 6), 
-                 W(-opora_tolsh - 12, proba_opora), W(paz + 40, proba_opora)]);
+        polygon([for (q = sech(p)) q[0]]);
+        polygon([[-1, -1], [y_vn + 6, -1], W(-opora_koren - 8, 6),
+                 W(-opora_koren - 8, proba_opora), W(paz + 40, proba_opora)]);
     }
+    for (i = [1:metok]) translate(W(-opora_koren/2, proba_opora - 1 - 5*i)) rotate(45) circle(d = 3, $fn = 4);
+}
+module proba() for (i = [0:len(proba_zazory)-1])
+    translate([0, 48*i, 0]) na_bok() kusok(planshet_tolsh + proba_zazory[i], i + 1);
 
 module planshet() na_ekran() color("DimGray") translate([-planshet_dlina/2, 0, 0])
     cube([planshet_dlina, planshet_vysota, planshet_tolsh]);
@@ -224,6 +242,6 @@ module planshet() na_ekran() color("DimGray") translate([-planshet_dlina/2, 0, 0
 module na_bok() rotate([0, -90, 0]) children();          // левым боком на стол принтера
 
 if (detal == "podstavka")   translate([0, 0, shirina/2]) na_bok() podstavka();
-else if (detal == "proba")  na_bok() proba();
+else if (detal == "proba")  proba();
 else if (detal == "telo")   podstavka();                 // в рабочем положении, для проверки
 else { podstavka(); %planshet(); }

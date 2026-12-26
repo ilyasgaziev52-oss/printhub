@@ -1,7 +1,7 @@
 """Проверка подставки под Galaxy Tab A9: сетка, посадка планшета, стенки, печать без поддержек, устойчивость.
 
     openscad -D 'detal="podstavka"' -o podstavka_tab_a9.stl podstavka_tab_a9.scad
-    openscad -D 'detal="proba"' -o proba_paza_20mm.stl podstavka_tab_a9.scad
+    openscad -D 'detal="proba"' -o proba_paza_3_zazora.stl podstavka_tab_a9.scad
     python3 models/tab_a9_stand/proverka.py --ochistit     # с ключом ещё и чистит сетку STL
 """
 from __future__ import annotations
@@ -18,13 +18,13 @@ sys.path.insert(0, str(HERE.parent.parent))
 from printhub.analysis.printcheck import check_print  # noqa: E402
 
 # те же размеры, что в начале .scad
-T, GAP, ANG, WIDTH, DEPTH, REST = 8.0, 1.0, 65.0, 140.0, 110.0, 89.0
-LIP_T, Z_SLOT, REST_T, LIP_H = 5.0, 8.0, 6.0, 3.8
+T, GAP, ANG, WIDTH, DEPTH, REST = 8.0, 0.3, 65.0, 140.0, 110.0, 89.0
+LIP_T, Z_SLOT, REST_T, ROOT_T, BASE_T, LIP_H = 5.0, 8.0, 6.0, 11.0, 8.0, 3.8
 TAB = (211.0, 124.7, 333.0)
 BED = (330.0, 320.0, 325.0)          # Bambu Lab A2L
 FOOT_D, FOOT_IN = 10.0, 9.5
 PLA = 1.24
-FILL = 0.62                          # доля пластика при 4 периметрах и 20 %; сверено с нарезкой
+FILL = 0.53                          # доля пластика при 4 периметрах и 20 %; сверено с нарезкой
 
 c, s = np.cos(np.radians(ANG)), np.sin(np.radians(ANG))
 nper = T + GAP + LIP_T
@@ -49,7 +49,7 @@ def thin_area(cs: CrossSection, w: float) -> float:
     return sum(p.area() for p in (cs - core).decompose() if p.area() > 0.3)
 
 
-for title, file in (("Подставка", "podstavka_tab_a9.stl"), ("Проба паза", "proba_paza_20mm.stl")):
+for title, file in (("Подставка", "podstavka_tab_a9.stl"), ("Проба паза", "proba_paza_3_zazora.stl")):
     m = trimesh.load(HERE / file)
     if "--ochistit" in sys.argv:         # убрать нулевые треугольники, которые оставляет OpenSCAD
         q = man(m).simplify(0.002).to_mesh()
@@ -60,7 +60,8 @@ for title, file in (("Подставка", "podstavka_tab_a9.stl"), ("Проба
     e = np.unique(np.sort(m.edges, axis=1), axis=0, return_counts=True)[1]
     ok("замкнута, каждое ребро у двух граней", m.is_watertight and bool((e == 2).all()), f"рёбер {len(e)}")
     ok("нормали наружу", m.is_winding_consistent and m.volume > 0, f"объём {m.volume / 1000:.1f} см³")
-    ok("одно тело", m.body_count == 1, str(m.body_count))
+    n = 1 if file.startswith("pod") else 3
+    ok("тел в файле", m.body_count == n, f"{m.body_count} из {n}")
     mm = man(m)
     ok("сетка принята ядром Manifold", mm.status().name == "NoError", mm.status().name)
     # самопересечения: объединение с собой не должно менять объём
@@ -96,7 +97,7 @@ L, H = TAB[0], TAB[1]
 clash = [(wm ^ on_screen(-L / 2, L / 2, 0.02, H, g + 0.02, g + T - 0.02)).volume() for g in (0, GAP / 2, GAP)]
 # у самого угла паза радиус 0,5 мм; у планшета рёбра скруглены сильнее
 ok("планшет входит в паз", max(clash) < 0.12 * WIDTH, "пересечение " + ", ".join(f"{v:.1f}" for v in clash) + " мм³ (только угол паза)")
-ok("паз шире планшета", (wm ^ on_screen(-60, 60, 1, 2, 0.02, T + GAP - 0.02)).volume() < 0.01, f"{T + GAP} мм свободно")
+ok("паз шире планшета", (wm ^ on_screen(-60, 60, 1, 2, 0.02, T + GAP - 0.02)).volume() < 0.01, f"{T + GAP:.1f} мм свободно, зазор {GAP} мм")
 hi = (wm ^ on_screen(-WIDTH, WIDTH, -50, 200, T + GAP - 0.5, 60)).transform(np.linalg.inv(np.vstack([A, [0, 0, 0, 1]]))[:3]).bounding_box()
 ok("упор не выше 4 мм", hi[4] <= 4, f"{hi[4]:.2f} мм над нижним краем")
 ok("середина открыта", (wm ^ on_screen(-37, 37, 0.02, 50, 0.5, 60)).volume() < 1, "74 мм без выступов перед экраном")
@@ -138,6 +139,28 @@ for name, u in (("верхний край экрана", H), ("5 мм от кр�
         ok("не скользит при 1,5 Н", F2 * s / (W_ + F2 * c) < 0.5, f"нужно трение {F2 * s / (W_ + F2 * c):.2f}")
         side = W_ * (60.5 + 5) / (c * (L / 2 - 65.5))
         ok("не кренится вбок при нажатии на край", side > 5, f"нужно {side:.0f} Н")
+
+print("\n== Жёсткость (оценка: балка по сечению, PLA 2500 МПа, 80 % жёсткости сплошного)")
+E, PRESS = 2500 * 0.8, 1.5
+
+
+def flex(root: float, top: float, base: float, gap: float) -> tuple[float, float]:
+    """Уход верхнего края экрана при нажатии PRESS: прогиб опоры с основанием и люфт в пазу."""
+    lr = REST / s
+    x = np.linspace(0, lr - 3, 400)                     # от основания до верха опоры
+    t = root + (top - root) * x / lr
+    I = WIDTH * 0.72 * t ** 3 / 12                      # 28 % ширины уходит на ромбы
+    M = PRESS * (H - x)
+    d = np.trapezoid(M / (E * I) * (H - x), x)
+    d += PRESS * H * 70 / (3 * E * WIDTH * base ** 3 / 12) * H      # поворот плиты между пазом и задними ножками
+    lr -= 3
+    return d, gap * (H - lr) / lr
+
+
+d, play = flex(ROOT_T, REST_T, BASE_T, GAP)
+d0, play0 = flex(6, 6, 7, 1.0)
+print(f"       нажатие {PRESS} Н на верхний край: прогиб {d:.2f} мм (было {d0:.2f}), люфт паза даёт до {play:.2f} мм (было {play0:.2f})")
+ok("верх экрана уходит меньше 0,5 мм", d + play < 0.5, f"{d + play:.2f} мм (было {d0 + play0:.2f})")
 
 print("\nИТОГ:", "все проверки пройдены" if not bad else "НЕ ПРОШЛО: " + ", ".join(bad))
 sys.exit(bool(bad))
