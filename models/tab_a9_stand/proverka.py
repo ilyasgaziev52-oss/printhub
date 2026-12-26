@@ -1,7 +1,6 @@
 """Проверка подставки под Galaxy Tab A9: сетка, посадка планшета, стенки, печать без поддержек, устойчивость.
 
     openscad -D 'detal="podstavka"' -o podstavka_tab_a9.stl podstavka_tab_a9.scad
-    openscad -D 'detal="klin"' -o klin.stl podstavka_tab_a9.scad
     openscad -D 'detal="proba"' -o proba_paza_3_zazora.stl podstavka_tab_a9.scad
     python3 models/tab_a9_stand/proverka.py --ochistit     # с ключом ещё и чистит сетку STL
 """
@@ -51,7 +50,7 @@ def thin_area(cs: CrossSection, w: float) -> float:
     return sum(p.area() for p in (cs - core).decompose() if p.area() > 0.3)
 
 
-for title, file in (("Подставка", "podstavka_tab_a9.stl"), ("Клин", "klin.stl"), ("Проба паза", "proba_paza_3_zazora.stl")):
+for title, file in (("Подставка", "podstavka_tab_a9.stl"), ("Проба паза", "proba_paza_3_zazora.stl")):
     m = trimesh.load(HERE / file)
     if "--ochistit" in sys.argv:         # убрать нулевые треугольники, которые оставляет OpenSCAD
         q = man(m).simplify(0.002).to_mesh()
@@ -79,8 +78,6 @@ for title, file in (("Подставка", "podstavka_tab_a9.stl"), ("Клин",
         print("       *", a)
     if file.startswith("pod"):
         stand = m
-    if file.startswith("klin"):
-        wedge = m
 
 # --- в рабочее положение: X вправо, Y назад, Z вверх
 w = stand.copy()
@@ -115,20 +112,15 @@ def box(x0, x1, u0, u1, n0, n1) -> Manifold:
     return Manifold.cube([x1 - x0, u1 - u0, n1 - n0]).translate([x0, u0, n0])
 
 
-print("\n== Верхний зацеп и клин")
-nose = (sc ^ box(-60, 60, 100, H, T + 0.2, 40)).bounding_box()
-ok("зацеп заходит на экран не больше 2 мм", 1 <= H - nose[1] <= 2, f"{H - nose[1]:.1f} мм на рамку, ширина {nose[3] - nose[0]:.0f} мм")
-over = (sc ^ box(-105, 105, H - 1, 200, 1.5, 6.5)).bounding_box()
-ok("кнопки не закрыты", over[0] - BUTTONS[1] >= 3, f"до кнопок {over[0] - BUTTONS[1]:.1f} мм")
-wd = man(wedge)
-touch = []
-for x0 in np.arange(-12, 18, 0.25):                       # вдвигаем клин справа, пока не упрётся
-    v = (sc ^ wd.translate([x0, H, 0.35])).volume()
-    touch.append((x0, v))
-stop = min(x for x, v in touch if v < 0.05)
-ok("клин упирается в рабочем месте", -8 < stop < 6, f"левый конец на X = {stop:.1f}, до кнопок {stop - BUTTONS[1]:.1f} мм")
-print(f"       запас клина: планшет может быть на {(stop + 12) * np.tan(np.radians(4)):.1f} мм ниже или на {(18 - stop) * np.tan(np.radians(4)):.1f} мм выше расчётного")
+flat = [(sc ^ box(x - 1, x + 1, 12, 114, -0.06, 0.05)).volume() / (2 * 102 * 0.06) for x in (-28, 5, 30)]
+ok("передняя грань опоры плоская", min((sc ^ box(x - 1, x + 1, 90, 92, -0.06, 0.05)).volume() / (4 * 0.06) for x in (-28, 5, 30)) > 0.95
+   and max(flat) <= 1.01, "планшет лежит на ней и в середине, и по краям")
 
+print("\n== Загиб над планшетом")
+nose = (sc ^ box(-60, 60, 100, H, T + 0.2, 40)).bounding_box()
+ok("загиб заходит на экран не больше 2 мм", 1 <= H - nose[1] <= 2, f"{H - nose[1]:.1f} мм на рамку, ширина {nose[3] - nose[0]:.0f} мм")
+over = (sc ^ box(-105, 105, H - 1, 200, 2.5, 5.5)).bounding_box()   # кнопка посередине толщины
+ok("кнопки не закрыты", over[0] - BUTTONS[1] >= 3, f"до кнопок {over[0] - BUTTONS[1]:.1f} мм")
 # вставка: перебор положений планшета (сдвиг и наклон) от «стоит на месте» до «снят»
 S2 = sc.transform([[0, 1, 0, 0], [0, 0, 1, 0], [1, 0, 0, 0]])   # (X, u, n) -> (u, n, X)
 sect = CrossSection()
@@ -150,7 +142,7 @@ def is_free(k) -> bool:
     return free[k]
 
 
-# наклон: низ уходит вперёд (к пользователю), верх остаётся под зацепом
+# наклон: низ уходит вперёд (к пользователю), верх остаётся под загибом
 queue, prev, out = deque([seat]), {seat: None}, None
 assert (tab2.translate([0.02, 0.12]) ^ sect).area() < 0.05
 while queue:
@@ -168,16 +160,18 @@ if out:
     while k:
         path.append(k)
         k = prev[k]
-    ok("без клина планшет вынимается и вставляется", True,
+    ok("планшет вынимается и вставляется", True,
        f"приподнять на {max(p[0] for p in path) * DU:.1f} мм, наклон до {max(p[2] for p in path) * DA:.1f}°")
 else:
-    ok("без клина планшет вынимается и вставляется", False, f"путь не найден, проверено {len(prev)}")
-# с клином: сдвиги на 0,6 мм в любую сторону должны упираться
-full = sc + wd.translate([stop, H, 0.35])
+    ok("планшет вынимается и вставляется", False, f"путь не найден, проверено {len(prev)}")
+# на месте: сдвиги на 0,6 мм вниз, вперёд и назад должны упираться
 tb = box(-L / 2, L / 2, 0.05, H - 0.02, 0.05, T - 0.05)
-held = {n: (full ^ tb.translate(d)).volume() for n, d in
-        (("вверх", [0, 0.6, 0]), ("вниз", [0, -0.6, 0]), ("вперёд", [0, 0, 0.6]), ("назад", [0, 0, -0.6]))}
-ok("с клином сдвинуть нельзя", min(held.values()) > 1, ", ".join(held))
+held = {n: (sc ^ tb.translate(d)).volume() for n, d in
+        (("вниз", [0, -0.6, 0]), ("вперёд", [0, 0, 0.6]), ("назад", [0, 0, -0.6]))}
+ok("планшет упирается", min(held.values()) > 1, ", ".join(held) + "; вверх - только если приподнять рукой")
+for name, u0, u1 in (("низ", 0, 8), ("верх", H - 3, H)):     # отдельно держатся и низ, и верх
+    part = box(-L / 2, L / 2, u0 + 0.05, u1 - 0.02, 0.05, T - 0.05).translate([0, 0, 0.6])
+    ok(f"вперёд не выйдет {name}", (sc ^ part).volume() > 0.5, f"зазор {GAP} мм")
 
 print("\n== Остальное")
 half = L / 2 - WIDTH / 2
@@ -255,9 +249,9 @@ for PRESS in (1.5, 3.0):
     load[15:17] = PRESS * s, -PRESS * c
     x = frame(nodes, bars, [0, 1, 10], load)
     d = x[15] * s - x[16] * c
-    print(f"       нажатие {PRESS} Н на верхний край: верх уходит на {d:.2f} мм, люфта нет (клин)")
+    print(f"       нажатие {PRESS} Н на верхний край: верх уходит на {d:.2f} мм, без учёта зазора в пазу")
     if PRESS == 1.5:
-        ok("верх экрана уходит меньше 0,2 мм", d < 0.2, f"{d:.2f} мм (без ноги и клина было 0,21)")
+        ok("верх экрана уходит меньше 0,2 мм", d < 0.2, f"{d:.2f} мм (без ноги было 0,12)")
 
 print("\nИТОГ:", "все проверки пройдены" if not bad else "НЕ ПРОШЛО: " + ", ".join(bad))
 sys.exit(bool(bad))
