@@ -432,18 +432,23 @@ def forces() -> None:
         print(f"{name}: башня {4 * out(n, SLOPE):.1f} Н, язычок гнётся на {150 * t * x / el ** 2:.2f} %; шар {2 * out(q, 1 / 3):.1f} Н, штырь {150 * tp * y / CATCH ** 2:.2f} %")
 
 
-def bambu(out: Path, parts) -> None:
-    """Проект Bambu A2L: три пластины: башня, шар, основание."""
+def bambu(out: Path, parts, together: bool = False) -> None:
+    """Проект Bambu A2L: башня, шар и основание на трёх пластинах или, если together, все на одном столе."""
     from bambu_project import build as build_project
     from sulzer_pump import write_3mf
+    spots = ((45.0, -30.0), (38.0, 52.0), (-60.0, 0.0)) if together else ((0.0, 0.0),) * 3           # между деталями не меньше 20 мм
+    plate = lambda i: 1 if together else i + 1  # noqa: E731
+    name = "Baiterek_A2L_all" if together else "Baiterek_A2L"
     write_3mf(out / "g.3mf", [(n, [(n, t)], (90.0 * i, 0.0)) for i, (n, t) in enumerate(parts)], "Baiterek")
-    spec = {"colors": ["#F3EFE3"], "bed": (330, 320), "bed_type": "Textured PEI Plate", "plate_names": {str(i + 1): n for i, (n, _) in enumerate(parts)},
+    spec = {"colors": ["#F3EFE3"], "bed": (330, 320), "bed_type": "Textured PEI Plate",
+            "plate_names": {"1": "Байтерек целиком"} if together else {str(i + 1): n for i, (n, _) in enumerate(parts)},
             "process_overrides": {"wall_loops": "3", "sparse_infill_density": "12%", "wall_generator": "arachne", "outer_wall_speed": "80",
                                   "enable_support": "0", "brim_type": "outer_only", "brim_width": "8", "seam_position": "back"},
-            "objects": [{"name": n, "plate": i + 1, "height": float(np.ptp(t.bounds[:, 2])), "parts": [{"name": n, "filament": 1}]} for i, (n, t) in enumerate(parts)]}
-    for p in build_project(out / "g.3mf", out / "Baiterek_A2L.3mf", spec, os.environ["BAMBU_CLI"].split(), "Bambu Lab A2L 0.4 nozzle",
-                           "0.16mm Standard @BBL A2L", "Bambu PLA Basic @BBL A2L 0.4 nozzle", sliced_dst=out / "Baiterek_A2L.gcode.3mf"):
-        print(f"пластина {p['plate']}: {p['time_s'] // 60} мин, {p['weight_g']} г, высота {p['max_z']} мм")
+            "objects": [{"name": n, "plate": plate(i), "offset": spots[i], "height": float(np.ptp(t.bounds[:, 2])), "parts": [{"name": n, "filament": 1}]}
+                        for i, (n, t) in enumerate(parts)]}
+    for p in build_project(out / "g.3mf", out / f"{name}.3mf", spec, os.environ["BAMBU_CLI"].split(), "Bambu Lab A2L 0.4 nozzle",
+                           "0.16mm Standard @BBL A2L", "Bambu PLA Basic @BBL A2L 0.4 nozzle", sliced_dst=out / f"{name}.gcode.3mf"):
+        print(f"{name}, пластина {p['plate']}: {p['time_s'] // 60} мин, {p['weight_g']} г, высота {p['max_z']} мм")
 
 
 def main() -> None:
@@ -464,6 +469,7 @@ def main() -> None:
     forces()
     if os.environ.get("BAMBU_CLI"):
         bambu(out, meshes)
+        bambu(out, meshes, together=True)
 
 
 if __name__ == "__main__":
