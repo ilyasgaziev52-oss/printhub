@@ -53,6 +53,12 @@ def test_backup_and_restore_on_another_computer(tmp_path):
     assert any(p.name.startswith("before-restore-") for p in new.iterdir())   # прежние данные не удалены
 
 
+def test_backup_only_on_this_computer(tmp_path):
+    c = TestClient(create_app(str(tmp_path / "d")), base_url="http://192.168.0.20:8080", client=("192.168.0.30", 5000))
+    assert c.get("/api/backup").status_code in (401, 403)
+    assert c.post("/api/backup/restore", files={"file": ("x.zip", io.BytesIO(b"x"), "application/zip")}).status_code in (401, 403)
+
+
 def test_restore_rejects_bad_files(tmp_path):
     c = _client(tmp_path / "d")
     r = c.post("/api/backup/restore", files={"file": ("x.zip", io.BytesIO(b"not a zip"), "application/zip")})

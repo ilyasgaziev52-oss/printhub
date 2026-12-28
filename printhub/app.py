@@ -1550,17 +1550,24 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         return dict(updater.state)
 
     # ------------------------------------------------------------------ перенос на другой компьютер
+    def backup_allowed(request: Request) -> None:
+        # в копии открытым текстом коды доступа принтеров, ключ CRM, токен Telegram и ПИН-код
+        if not auth.is_trusted(request):
+            raise HTTPException(403, "Перенос — только на компьютере, где стоит REVER 3D, или из REVER CRM")
+
     @app.get("/api/backup")
-    async def backup_download() -> StreamingResponse:
+    async def backup_download(request: Request) -> StreamingResponse:
         """Копия всех данных: база (принтеры с кодами, настройки, история, изделия) и каталог файлов."""
+        backup_allowed(request)
         name = f"REVER3D-perenos-{time.strftime('%Y-%m-%d')}.zip"
         return StreamingResponse(backupmod.iter_backup(data / "printhub.sqlite3", data), media_type="application/zip",
                                  headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}",
                                           "Cache-Control": "no-store"})
 
     @app.post("/api/backup/restore")
-    async def backup_restore(file: UploadFile = File(...)) -> dict[str, Any]:
+    async def backup_restore(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
         """Восстановить из копии: данные заменятся при перезапуске (текущие отложатся в before-restore-*)."""
+        backup_allowed(request)
         fd, tmp = tempfile.mkstemp(dir=data, suffix=".zip")
         try:
             with os.fdopen(fd, "wb") as out:
