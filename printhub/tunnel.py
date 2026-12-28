@@ -161,8 +161,17 @@ class Tunnel:
         from websockets.asyncio.client import connect
 
         ws_url = re.sub(r"^http", "ws", url.rstrip("/")) + "/api/rever3d/tunnel"
+        tls = None
+        if ws_url.startswith("wss:"):
+            # сертификаты certifi (как у httpx): Python на macOS (uv) может не видеть системные
+            import ssl
+            try:
+                import certifi
+                tls = ssl.create_default_context(cafile=certifi.where())
+            except ImportError:
+                tls = ssl.create_default_context()
         async with connect(ws_url, additional_headers={"X-Rever3d-Key": key, "X-Rever3d-Version": __version__},
-                           max_size=None, open_timeout=20, ping_interval=30, ping_timeout=60,
+                           max_size=None, open_timeout=20, ping_interval=30, ping_timeout=60, ssl=tls,
                            user_agent_header=f"REVER-3D/{__version__}") as ws:
             self._ws = ws
             self._opened = True

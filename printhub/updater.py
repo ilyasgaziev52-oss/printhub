@@ -28,6 +28,9 @@ log = logging.getLogger("printhub.updater")
 # установщик по-прежнему называется PrintHub-Setup-*.exe (так его находят уже установленные копии);
 # на будущее понимаем и SEBE3D-Setup-*.exe
 ASSET_RE = re.compile(r"^(PrintHub|SEBE[-_ ]?3D)[-_]Setup[-_].*\.exe$", re.I)
+# macOS (Mac mini как сервер): архив исходников, ставится packaging/macos/install.sh
+MAC_ASSET_RE = re.compile(r"^REVER3D-macOS-.*\.tar\.gz$", re.I)
+MAC = sys.platform == "darwin"
 CHECK_INTERVAL = 3600            # фоновая проверка раз в час
 KICK_MIN_AGE = 600               # при открытии программы — не чаще раза в 10 минут
 FIRST_CHECK_DELAY = 60
@@ -39,9 +42,13 @@ def parse_version(v: str) -> tuple[int, ...]:
 
 
 def install_root() -> Optional[Path]:
-    """Папка установки, если PrintHub установлен установщиком (рядом лежит installed.json)."""
-    root = Path(__file__).resolve().parents[2]
-    return root if (root / "installed.json").is_file() else None
+    """Папка установки, если программа поставлена установщиком (рядом лежит installed.json).
+    Windows: <папка>/app/printhub/…; macOS: REVER3D/versions/<версия>/printhub/…"""
+    here = Path(__file__).resolve()
+    for root in (here.parents[2], here.parents[1]):
+        if (root / "installed.json").is_file():
+            return root
+    return None
 
 
 class Updater:
@@ -148,9 +155,11 @@ class Updater:
                         r.raise_for_status()
                         rel = r.json()
                         assets = rel.get("assets") or []
-                        exe = next((a for a in assets if ASSET_RE.match(a.get("name", ""))), None)
+                        rx = MAC_ASSET_RE if MAC else ASSET_RE
+                        exe = next((a for a in assets if rx.match(a.get("name", ""))), None)
                         if not exe:
-                            raise RuntimeError("В последнем релизе нет файла PrintHub-Setup-*.exe")
+                            raise RuntimeError("В последнем релизе нет файла " +
+                                               ("REVER3D-macOS-*.tar.gz" if MAC else "PrintHub-Setup-*.exe"))
                         sha = ""
                         digest = str(exe.get("digest") or "")
                         if digest.startswith("sha256:"):
@@ -225,7 +234,7 @@ class Updater:
             await self._set(status="error", error="Контрольная сумма обновления не совпала — файл удалён")
             raise RuntimeError("SHA-256 не совпадает")
         os.replace(part, target)
-        for old in self.dir.glob("PrintHub*Setup*.exe"):
+        for old in [*self.dir.glob("PrintHub*Setup*.exe"), *self.dir.glob("REVER3D-macOS-*.tar.gz")]:
             if old != target:
                 old.unlink(missing_ok=True)
         await self._set(status="ready", progress=100.0)
@@ -241,20 +250,86 @@ class Updater:
 
     async def install(self) -> None:
         root = install_root()
-        if root is None or sys.platform != "win32":
-            await self._set(error="Автоустановка работает только в установленной версии для Windows")
+        if root is None or sys.platform not in ("win32", "darwin"):
+            await self._set(error="Автоустановка работает только в установленной версии (Windows или macOS)")
             raise RuntimeError("не установленная версия")
         if self.request_shutdown is None:
             raise RuntimeError("перезапуск недоступен в этом режиме")
         target = self._target()
         if not target.exists() or _sha256(target) != self._asset.get("sha256", "").lower():
             target = await self.download()
+        if MAC:
+            await self._set(status="installing", error="")
+            try:
+                await asyncio.to_thread(install_macos, target, str(self._asset.get("version") or ""), root)
+            except Exception as e:  # noqa: BLE001
+                await self._set(status="error", error=f"Обновление не установилось: {e}")
+                raise
+            log.info("обновление %s установлено, перезапуск", self._asset.get("version"))
+            await asyncio.sleep(0.5)
+            self.request_shutdown()          # launchd (KeepAlive) поднимет уже новую версию
+            return
         await self._set(status="installing", error="")
         log.info("запуск установщика %s", target)
         flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         subprocess.Popen([str(target), "/S", "/UPDATE"], close_fds=True, creationflags=flags)
         await asyncio.sleep(1.0)
         self.request_shutdown()
+
+
+def install_macos(archive: Path, version: str, root: Path) -> Path:
+    """macOS: новая версия рядом со старой (versions/<версия>), библиотеки — тем же uv, затем ссылка
+    current переключается на неё. Не получилось — current остаётся на прежней версии."""
+    import shutil
+    import tarfile
+    base = Path(os.environ.get("REVER3D_ROOT") or root.parent.parent)
+    if not re.fullmatch(r"[0-9A-Za-z.\-]+", version or ""):
+        raise RuntimeError(f"странный номер версии: {version!r}")
+    versions = base / "versions"
+    work = versions / f".{version}.unpack"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    with tarfile.open(archive) as t:
+        try:
+            t.extractall(work, filter="data")                 # без ссылок наружу и «../»
+        except TypeError:                                     # Python без filter=
+            for m in t.getmembers():
+                if m.name.startswith(("/", "..")) or ".." in Path(m.name).parts or m.issym() or m.islnk():
+                    raise RuntimeError(f"подозрительный файл в архиве: {m.name}")
+            t.extractall(work)
+    inner = [p for p in work.iterdir() if p.is_dir()]
+    src = inner[0] if len(inner) == 1 and not (work / "printhub").is_dir() else work
+    if not (src / "printhub" / "__init__.py").is_file():
+        raise RuntimeError("в архиве нет программы")
+    (src / "installed.json").write_text(json.dumps({"version": version, "platform": "macos"}), encoding="utf-8")
+    py = base / "venv" / "bin" / "python"
+    uv_file = base / "uv-path.txt"
+    uv = uv_file.read_text(encoding="utf-8").strip() if uv_file.is_file() else (shutil.which("uv") or "")
+    req = src / "packaging" / "macos" / "requirements-mac.txt"
+    if not req.is_file():
+        req = src / "requirements.txt"
+    cmd = ([uv, "pip", "install", "--python", str(py), "-q", "-r", str(req)] if uv and Path(uv).exists()
+           else [str(py), "-m", "pip", "install", "-q", "-r", str(req)])
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    if r.returncode:
+        raise RuntimeError("библиотеки не поставились: " + (r.stderr or r.stdout)[-500:])
+    dest = versions / version
+    if dest.exists() and dest.resolve() != root.resolve():
+        shutil.rmtree(dest, ignore_errors=True)
+    if dest.exists():                                        # переустановка той же версии
+        dest = versions / f"{version}-{int(time.time())}"
+    os.replace(src, dest)
+    shutil.rmtree(work, ignore_errors=True)
+    link_tmp = base / ".current.new"
+    if link_tmp.is_symlink() or link_tmp.exists():
+        link_tmp.unlink()
+    os.symlink(dest, link_tmp)
+    os.replace(link_tmp, base / "current")                   # переключение одним шагом
+    keep = {dest.resolve(), root.resolve()}
+    for old in versions.iterdir():                           # кроме новой и предыдущей — убрать
+        if old.is_dir() and not old.name.startswith(".") and old.resolve() not in keep:
+            shutil.rmtree(old, ignore_errors=True)
+    return dest
 
 
 def _sha256(p: Path) -> str:

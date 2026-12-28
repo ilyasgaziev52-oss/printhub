@@ -37,6 +37,7 @@ from .analysis.lazy import mesh as meshmod
 from .analysis.lazy import mold as moldmod
 from .analysis.cost import calc_cost
 from .crm_sync import DEFAULT_URL as CRM_DEFAULT_URL, CrmSync
+from . import backup as backupmod
 from .db import DEFAULT_SETTINGS, Database
 from .tunnel import Tunnel
 from .discovery import default_subnet, discover_all, parse_subnet
@@ -59,9 +60,11 @@ WEB_DIR = Path(__file__).parent / "web"
 def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
     data = Path(data_dir or os.environ.get("PRINTHUB_DATA", Path.cwd() / "data")).resolve()
     data.mkdir(parents=True, exist_ok=True)
+    restored = backupmod.apply_pending_restore(data)      # перенос с другого компьютера — до открытия базы
     db = Database(data / "printhub.sqlite3")
     db.seed_materials()
     mgr = PrinterManager(db, data)
+    backupmod.fix_moved_paths(db, mgr.library_dir)       # пути каталога после переноса папки данных
 
     demo_obj = None
     if demo:
@@ -1396,6 +1399,41 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
             raise HTTPException(400, str(e)) from e
         asyncio.create_task(updater.install_when_safe())
         return dict(updater.state)
+
+    # ------------------------------------------------------------------ перенос на другой компьютер
+    @app.get("/api/backup")
+    async def backup_download() -> StreamingResponse:
+        """Копия всех данных: база (принтеры с кодами, настройки, история, изделия) и каталог файлов."""
+        name = f"REVER3D-perenos-{time.strftime('%Y-%m-%d')}.zip"
+        return StreamingResponse(backupmod.iter_backup(data / "printhub.sqlite3", data), media_type="application/zip",
+                                 headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}",
+                                          "Cache-Control": "no-store"})
+
+    @app.post("/api/backup/restore")
+    async def backup_restore(file: UploadFile = File(...)) -> dict[str, Any]:
+        """Восстановить из копии: данные заменятся при перезапуске (текущие отложатся в before-restore-*)."""
+        fd, tmp = tempfile.mkstemp(dir=data, suffix=".zip")
+        try:
+            with os.fdopen(fd, "wb") as out:
+                shutil.copyfileobj(file.file, out, 1 << 20)
+            try:
+                info = await asyncio.to_thread(backupmod.stage_restore, Path(tmp), data)
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from e
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        restart = app.state.request_shutdown is not None
+        if restart:   # служба (macOS launchd, программа REVER CRM) поднимет программу снова уже с новыми данными
+            asyncio.get_running_loop().call_later(1.5, app.state.request_shutdown)
+        return {"ok": True, "restart": restart, "from": info.get("from") or "", "version": info.get("version") or "",
+                "files": info.get("files", 0)}
+
+    @app.get("/api/backup/info")
+    async def backup_info() -> dict[str, Any]:
+        return {"restored_on_start": restored, "pending": (data / backupmod.PENDING).is_dir()}
 
     # ------------------------------------------------------------------ настройки
     @app.get("/api/support/report")

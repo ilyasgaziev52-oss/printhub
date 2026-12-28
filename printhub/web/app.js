@@ -2278,6 +2278,12 @@ async function renderSettings() {
       <div class="row" style="margin-top:12px"><button class="btn" id="pin-change">🔒 Сменить ПИН-код</button>
         <button class="btn" id="pin-out">Выйти на этом устройстве</button></div>
       <p class="small muted">ПИН-код спрашивается на каждом устройстве раз в 30 дней. Забыли — сбросьте его в меню значка REVER 3D у часов.</p></div>
+    <div class="panel" id="move-panel"><h3>Перенос на другой компьютер</h3>
+      <p class="small muted" style="margin:0 0 10px">Например, с офисного ПК на Mac mini. В копии — принтеры с кодами доступа,
+        настройки, история, изделия и формы, весь каталог файлов. Храните её у себя.</p>
+      <div class="row"><a class="btn" href="api/backup" download>⬇ Скачать копию</a>
+        <label class="btn" style="cursor:pointer">⬆ Восстановить из копии…<input type="file" id="restore-file" accept=".zip" hidden></label></div>
+      <div class="small muted" id="restore-msg" style="margin-top:8px"></div></div>
     <div class="panel"><h3>Обновления</h3><div id="update-panel"></div>
       <label class="row small" style="margin-top:10px"><input type="checkbox" name="auto_update" ${s.auto_update !== false ? 'checked' : ''}> устанавливать обновления автоматически</label>
       <details style="margin-top:8px"><summary class="small muted">Источник обновлений</summary><div class="form" style="grid-template-columns:1fr;margin-top:8px">
@@ -2287,6 +2293,7 @@ async function renderSettings() {
   </div></div>
   <div class="row" style="margin-top:14px"><span class="spacer"></span><button class="btn primary" id="save">Сохранить</button></div>`;
   if (!EMBED) renderCrmPanel();   // внутри CRM связь с ней настраивать незачем
+  $('#restore-file').onchange = (e) => restoreBackup(e.target.files[0]);
   $('#save').onclick = async () => {
     const body = {};
     $$('#main [name]').forEach((el) => { body[el.name] = el.type === 'number' ? +el.value : el.type === 'checkbox' ? el.checked : el.value; });
@@ -2368,6 +2375,36 @@ async function renderCrmPanel() {
     renderCrmPanel();
   };
 }
+// ------------------------------------------------------------------ перенос на другой компьютер
+// Копия: api/backup (zip). Восстановление: данные из копии встают на место при перезапуске программы,
+// прежние откладываются в папку before-restore-… (не удаляются).
+function restoreBackup(file) {
+  if (!file) return;
+  const msg = $('#restore-msg');
+  if (!confirmBox(`Восстановить REVER 3D из копии «${file.name}»?\n\nПринтеры, настройки, история и каталог этого компьютера ` +
+    'заменятся данными из копии (нынешние не удалятся, а отложатся в папку before-restore). Программа перезапустится.\n\n' +
+    'На старом компьютере REVER 3D нужно выключить: два сервера с одним ключом CRM мешают друг другу.')) return;
+  const fd = new FormData();
+  fd.append('file', file);
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', 'api/backup/restore');
+  xhr.upload.onprogress = (e) => { if (e.lengthComputable) msg.textContent = `Загружаю копию: ${Math.round((e.loaded / e.total) * 100)}%`; };
+  xhr.onload = () => {
+    let r = {};
+    try { r = JSON.parse(xhr.responseText); } catch { /* */ }
+    if (xhr.status >= 300) { msg.textContent = '✗ ' + (r.detail || xhr.responseText || xhr.statusText); return; }
+    if (r.restart) {
+      msg.textContent = `✓ Копия${r.from ? ' с компьютера «' + r.from + '»' : ''} принята. Программа перезапускается…`;
+      setTimeout(() => location.reload(), 9000);
+    } else {
+      msg.textContent = '✓ Копия принята. Перезапустите REVER 3D, чтобы данные встали на место.';
+    }
+  };
+  xhr.onerror = () => { msg.textContent = '✗ Ошибка сети при загрузке копии'; };
+  msg.textContent = 'Загружаю копию…';
+  xhr.send(fd);
+}
+
 // Кнопка «Подключить этот компьютер» в CRM открывает REVER 3D с адресом и ключом в ссылке.
 async function crmLinkConnect() {
   const m = location.hash.match(/^#crm-connect\?(.+)$/);

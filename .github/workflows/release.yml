@@ -59,6 +59,10 @@ jobs:
           UPDATE_REPO: ${{ github.repository }}
         run: ./packaging/build_windows.sh "${{ steps.v.outputs.version }}"
 
+      - name: Архив для macOS (Mac mini как сервер)
+        if: steps.v.outputs.skip != '1'
+        run: ./packaging/build_macos.sh "${{ steps.v.outputs.version }}"
+
       - name: Публикация релиза
         if: steps.v.outputs.skip != '1'
         env:
@@ -66,4 +70,5 @@ jobs:
         run: |
           V="${{ steps.v.outputs.version }}"
           gh release create "v$V" "dist/PrintHub-Setup-$V.exe" "dist/PrintHub-Setup-$V.exe.sha256" \
+            "dist/REVER3D-macOS-$V.tar.gz" "dist/REVER3D-macOS-$V.tar.gz.sha256" \
             --target "$GITHUB_SHA" --title "REVER 3D $V" --generate-notes
