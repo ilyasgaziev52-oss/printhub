@@ -165,7 +165,8 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
     @app.get("/api/auth")
     async def auth_state(request: Request) -> dict[str, Any]:
         pin = auth.get_pin()
-        return {"state": auth.state(request), "digits": not pin or pin.isdigit(), "version": __version__}
+        return {"state": auth.state(request), "digits": not pin or pin.isdigit(), "version": __version__,
+                "pin": bool(pin), "trusted": auth.is_trusted(request)}
 
     @app.post("/api/auth/login")
     async def auth_login(request: Request, body: dict[str, Any] = Body(...)) -> Response:

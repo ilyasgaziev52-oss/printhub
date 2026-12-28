@@ -57,21 +57,18 @@ function showLock() {
 async function drawLock() {
   const a = await (await fetch('api/auth')).json();
   if (a.state === 'ok') { lockShown = null; return; }
-  const setup = a.state === 'setup';
   const box = document.createElement('div');
   box.className = 'lock';
-  const pin = (name, label, auto) => `<label class="field">${label}<input name="${name}" type="password" required autocomplete="${auto}"
-    ${setup || a.digits ? 'inputmode="numeric" pattern="[0-9]*" maxlength="12"' : ''}></label>`;
   box.innerHTML = a.state === 'setup_elsewhere' ? `<div class="panel lock-box"><div class="lock-ico">🔒</div><h2>Нужен ПИН-код</h2>
-      <p class="muted">Его ещё не придумали. Откройте REVER 3D на компьютере, где стоит программа, и задайте код —
-        после этого программа откроется и здесь.</p><button class="btn primary" type="button" id="lock-again">Проверить ещё раз</button></div>`
+      <p class="muted">Его ещё не задали. Откройте REVER 3D на компьютере, где стоит программа, или в REVER CRM:
+        «Настройки → Сеть и доступ» → «Задать ПИН-код». После этого программа откроется и здесь.</p><button class="btn primary" type="button" id="lock-again">Проверить ещё раз</button></div>`
     : `<form class="panel lock-box"><div class="lock-ico">🔒</div>
-      <h2>${setup ? 'Придумайте ПИН-код' : 'REVER 3D'}</h2>
-      <p class="muted">${setup ? 'От 4 до 12 цифр. Его нужно будет ввести на каждом устройстве, чтобы открыть программу.'
-    : a.digits ? 'Введите ПИН-код' : 'Введите пароль'}</p>
-      ${setup ? pin('pin', 'ПИН-код', 'new-password') + pin('again', 'Ещё раз', 'new-password') : pin('pin', a.digits ? 'ПИН-код' : 'Пароль', 'current-password')}
+      <h2>REVER 3D</h2>
+      <p class="muted">${a.digits ? 'Введите ПИН-код' : 'Введите пароль'}</p>
+      <label class="field">${a.digits ? 'ПИН-код' : 'Пароль'}<input name="pin" type="password" required autocomplete="current-password"
+        ${a.digits ? 'inputmode="numeric" pattern="[0-9]*" maxlength="12"' : ''}></label>
       <div class="msg err hidden" role="alert"></div>
-      <button class="btn primary">${setup ? 'Сохранить и войти' : 'Войти'}</button></form>`;
+      <button class="btn primary">Войти</button></form>`;
   document.body.appendChild(box);
   $('.app').inert = true;
   if (a.state === 'setup_elsewhere') { $('#lock-again', box).onclick = () => location.reload(); return; }
@@ -80,30 +77,40 @@ async function drawLock() {
   f.onsubmit = async (e) => {
     e.preventDefault();
     const fail = (t) => { msg.textContent = t; msg.classList.remove('hidden'); f.pin.select(); };
-    if (setup && !/^[0-9]{4,12}$/.test(f.pin.value)) { fail('ПИН-код — от 4 до 12 цифр'); return; }
-    if (setup && f.pin.value !== f.again.value) { fail('Коды не совпадают'); return; }
     const btn = $('button', f);
     btn.disabled = true;
     try {
-      const r = await fetch(setup ? 'api/auth/pin' : 'api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(setup ? { new: f.pin.value } : { pin: f.pin.value }) });
+      const r = await fetch('api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: f.pin.value }) });
       if (r.ok) { location.reload(); return; }
       fail((await r.json()).detail || r.statusText);
     } catch (err) { fail('Нет связи с программой'); }
     btn.disabled = false;
   };
 }
-function changePin() {
+/** has — код уже задан: сменить его можно, зная прежний. */
+function changePin(has) {
   const f = (n, l, a) => `<label class="field">${l}<input name="${n}" type="password" autocomplete="${a}" maxlength="64"></label>`;
-  const m = modal('Сменить ПИН-код', `<div class="form" style="grid-template-columns:1fr">${f('current', 'Текущий код', 'current-password')}
+  const m = modal(has ? 'Сменить ПИН-код' : 'Задать ПИН-код', `<div class="form" style="grid-template-columns:1fr">${has ? f('current', 'Текущий код', 'current-password') : ''}
     ${f('new', 'Новый код (от 4 до 12 цифр)', 'new-password')}${f('again', 'Новый код ещё раз', 'new-password')}</div>
-    <p class="small muted">На остальных устройствах нужно будет войти с новым кодом.</p>
-    <div class="row"><span class="spacer"></span><button class="btn primary" id="ok">Сменить</button></div>`);
-  const v = (n) => $(`[name=${n}]`, m.el).value;
+    <p class="small muted">С этим кодом программу откроют телефоны и компьютеры в сети офиса.</p>
+    <div class="row"><span class="spacer"></span><button class="btn primary" id="ok">${has ? 'Сменить' : 'Сохранить'}</button></div>`);
+  const v = (n) => $(`[name=${n}]`, m.el)?.value || '';
   $('#ok', m.el).onclick = async () => {
     if (v('new') !== v('again')) { toast('Новые коды не совпадают', 'error'); return; }
-    if (await guard(() => api('/auth/pin', { method: 'POST', json: { current: v('current'), new: v('new') } }), 'ПИН-код изменён')) m.close();
+    if (await guard(() => api('/auth/pin', { method: 'POST', json: { current: v('current'), new: v('new') } }), has ? 'ПИН-код изменён' : 'ПИН-код задан')) { m.close(); renderPinPanel(); }
   };
+}
+
+async function renderPinPanel() {
+  const a = await fetch('api/auth').then((r) => r.json()).catch(() => null), box = $('#pin-panel');
+  if (!a || !box) return;
+  box.innerHTML = `<div class="row" style="margin-top:12px"><button class="btn" type="button" id="pin-change">🔒 ${a.pin ? 'Сменить' : 'Задать'} ПИН-код</button>
+      ${a.trusted ? '' : '<button class="btn" type="button" id="pin-out">Выйти на этом устройстве</button>'}</div>
+    <p class="small muted">${a.pin ? 'Телефоны и компьютеры в сети офиса вводят его раз в 30 дней.' : 'Пока кода нет, с других устройств сети программа не открывается.'}
+      В REVER CRM и на компьютере с программой ПИН-код не нужен.</p>`;
+  $('#pin-change').onclick = () => changePin(a.pin);
+  if (!a.trusted) $('#pin-out').onclick = async () => { if (await guard(() => api('/auth/logout', { method: 'POST' }))) location.reload(); };
 }
 
 function toast(text, level = 'info', ms = 5000) {
@@ -2349,9 +2356,7 @@ async function renderSettings() {
       <label class="field">Подсеть для поиска<input name="discovery_subnet" value="${esc(s.discovery_subnet)}" placeholder="${esc(S.info.subnet || '192.168.1.0/24')}"></label>
       <label class="field">Кадров камеры в секунду<input name="camera_fps" type="number" step="0.5" value="${s.camera_fps}"></label>
       </div>
-      <div class="row" style="margin-top:12px"><button class="btn" id="pin-change">🔒 Сменить ПИН-код</button>
-        <button class="btn" id="pin-out">Выйти на этом устройстве</button></div>
-      <p class="small muted">ПИН-код спрашивается на каждом устройстве раз в 30 дней. Забыли — сбросьте его в меню значка REVER 3D у часов.</p></div>
+      <div id="pin-panel"></div></div>
     <div class="panel" id="move-panel"><h3>Перенос на другой компьютер</h3>
       <p class="small muted" style="margin:0 0 10px">Например, с офисного ПК на Mac mini. В копии — принтеры с кодами доступа,
         настройки, история, изделия и формы, весь каталог файлов. Храните её у себя.</p>
@@ -2377,8 +2382,7 @@ async function renderSettings() {
       renderSettings();
     }
   };
-  $('#pin-change').onclick = changePin;
-  $('#pin-out').onclick = async () => { if (await guard(() => api('/auth/logout', { method: 'POST' }))) location.reload(); };
+  renderPinPanel();
   $('#recalc').onclick = async () => {
     const from = S.settings.currency || '₽';
     const rate = parseFloat(String(window.prompt(`Сколько новых единиц валюты в 1 ${from}?\nНапример, из рублей в тенге: 1 ₽ ≈ 6 ₸ — введите 6.\nВсе цены будут умножены на это число.`, '') || '').replace(',', '.'));

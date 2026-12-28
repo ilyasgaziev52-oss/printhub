@@ -37,7 +37,7 @@ def remote(app, ip="192.168.1.77"):
 
 async def test_no_pin_only_this_computer(tmp_path):
     async with running(tmp_path) as (app, url), httpx.AsyncClient(base_url=url) as pc, remote(app) as phone:
-        assert (await pc.get("/api/auth")).json()["state"] == "setup"
+        assert (await pc.get("/api/auth")).json()["state"] == "ok"
         assert (await pc.get("/api/printers")).status_code == 200
         assert (await phone.get("/api/auth")).json()["state"] == "setup_elsewhere"
         for method, path in (("GET", "/api/printers"), ("PUT", "/api/settings"), ("GET", "/docs"), ("GET", "/openapi.json"),
@@ -54,10 +54,14 @@ async def test_pin_flow(tmp_path):
         for bad in ("123", "12ab", "", "1234567890123"):
             assert (await pc.post("/api/auth/pin", json={"new": bad})).status_code == 400
         r = await pc.post("/api/auth/pin", json={"new": PIN})
-        assert r.status_code == 200 and COOKIE in r.cookies
-        # на том же компьютере без входа — тоже нельзя
+        assert r.status_code == 200 and COOKIE not in r.cookies
+        # на том же компьютере код не спрашивается, но сменить его можно, только зная прежний
         async with httpx.AsyncClient(base_url=url) as other:
-            assert (await other.get("/api/printers")).status_code == 401
+            assert (await other.get("/api/printers")).status_code == 200
+            assert (await other.get("/api/auth")).json() | {"version": ""} == {
+                "state": "ok", "digits": True, "version": "", "pin": True, "trusted": True}
+            assert (await other.post("/api/auth/pin", json={"new": "9999"})).status_code == 400
+            assert (await other.get("/api/printers", headers={"Host": "evil.example"})).status_code == 401
             # «Host: a/?» не должен увести проверку на другой путь
             r = await other.get("/api/printers", headers={"Host": "x/api/auth?"})
             assert r.status_code in (400, 401, 403)
@@ -101,12 +105,16 @@ async def test_foreign_pages_rejected(tmp_path):
                 pass
         async with websockets.connect(ws, origin=url) as w:
             assert json.loads(await w.recv())["type"] == "hello"
-            await pc.post("/api/auth/pin", json={"new": PIN})      # код появился — открытые окна входят заново
+            await pc.post("/api/auth/pin", json={"new": PIN})      # код сменился — открытые окна подключаются заново
             with pytest.raises(websockets.exceptions.ConnectionClosed) as e:
                 while True:
                     await asyncio.wait_for(w.recv(), 5)
             assert e.value.rcvd.code == 4401
-        async with websockets.connect(ws, origin=url) as w:
+        async with websockets.connect(ws, origin=url) as w:        # на этом компьютере — без кода
+            assert json.loads(await w.recv())["type"] == "hello"
+        # не этот компьютер (имя сайта чужое) — нужен код
+        async with websockets.connect("ws://192.168.1.10:8080/api/ws", host="127.0.0.1", port=int(url.rsplit(":", 1)[1]),
+                                      proxy=None) as w:
             with pytest.raises(websockets.exceptions.ConnectionClosed) as e:
                 await w.recv()
             assert e.value.rcvd.code == 4401
@@ -145,17 +153,18 @@ def test_limiter_growing_pause_and_network_cap():
 
 
 async def test_crm_tunnel_requests(tmp_path):
-    """Запросы из CRM узнаются по секрету туннеля; cookie — только для /r3d."""
+    """Из CRM (узнаётся по секрету туннеля) ПИН-код не нужен, а с чужим секретом и с чужой страницы — отказ."""
     async with running(tmp_path) as (app, url), remote(app) as net, httpx.AsyncClient(base_url=url) as pc:
         assert (await net.get("/api/printers", headers={TUNNEL_HEADER: "угадал".encode()})).status_code == 403
         crm = {TUNNEL_HEADER: app.state.auth.tunnel_token, "Origin": "https://crm.rever.kz", "Sec-Fetch-Site": "same-origin"}
         await pc.post("/api/auth/pin", json={"new": PIN})
         async with httpx.AsyncClient(base_url=url) as c:
-            assert (await c.get("/api/printers", headers=crm)).status_code == 401
-            r = await c.post("/api/auth/login", json={"pin": PIN}, headers=crm)
-            assert r.status_code == 200 and "Path=/r3d" in r.headers["set-cookie"] and "Secure" in r.headers["set-cookie"]
-            tok = r.headers["set-cookie"].split(";")[0]
-            assert (await c.get("/api/printers", headers={**crm, "Cookie": tok})).status_code == 200
+            assert (await c.get("/api/printers", headers=crm)).status_code == 200
+            assert (await c.get("/api/auth", headers=crm)).json()["state"] == "ok"
+            assert (await c.get("/api/printers", headers={**crm, "Sec-Fetch-Site": "cross-site"})).status_code == 403
+        assert (await net.get("/api/printers", headers=crm)).status_code == 200
+        assert (await net.get("/api/printers", headers={TUNNEL_HEADER: "0" * 32})).status_code == 401
+        assert (await net.get("/api/printers")).status_code == 401
 
 
 async def test_bad_values_are_400(tmp_path):

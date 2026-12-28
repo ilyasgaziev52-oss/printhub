@@ -1,9 +1,9 @@
 """Вход по ПИН-коду: сессии, защита от перебора, проверка «свой ли это компьютер и своя ли страница».
 
 Правила:
-* ПИН-код задан — любой запрос к /api требует входа (cookie сессии или Basic).
-* ПИН-код ещё не задан — программа доступна только с этого же компьютера и через REVER CRM
-  (там вход уже по сессии CRM), остальным устройствам сети — отказ. Интерфейс сразу просит придумать код.
+* С этого же компьютера и через REVER CRM ПИН-код не нужен: в CRM уже вошли по своей учётной записи
+  (программу целиком она открывает владельцу и администратору).
+* Остальным устройствам сети нужен ПИН-код (cookie сессии или Basic). Пока его не задали — отказ.
 * Запросы со страниц чужих сайтов отклоняются всегда.
 """
 from __future__ import annotations
@@ -21,7 +21,6 @@ from typing import Any, Callable, Mapping, Optional
 from urllib.parse import urlsplit
 
 COOKIE = "ph_session"
-COOKIE_FRAME = "ph_session_f"     # та же сессия для окна REVER CRM: там программа открыта во фрейме другого адреса
 SESSION_DAYS = 30
 TUNNEL_HEADER = "x-r3d-tunnel"
 PIN_RE = re.compile(r"[0-9]{4,12}")
@@ -152,14 +151,10 @@ class Auth:
         return hmac.compare_digest(sig.encode(), self._sign(pin, int(exp)).encode())
 
     def set_cookies(self, resp: Any, conn: Any, pin: Optional[str]) -> None:
-        crm = self.via_crm(conn.headers)
-        path = "/r3d" if crm else "/"
+        if self.is_trusted(conn):      # здесь вход не нужен
+            return
         value, age = (self.token(pin), SESSION_DAYS * 86400) if pin else ("", 0)
-        resp.set_cookie(COOKIE, value, max_age=age, path=path, httponly=True, samesite="strict", secure=crm)
-        if not crm and self.is_trusted(conn):
-            # окно REVER CRM на этом компьютере: фрейм с другого адреса, Strict-cookie там не работает.
-            # От чужих страниц защищает foreign_page().
-            resp.set_cookie(COOKIE_FRAME, value, max_age=age, path=path, httponly=True, samesite="none", secure=True)
+        resp.set_cookie(COOKIE, value, max_age=age, path="/", httponly=True, samesite="strict")
 
     # ------------------------------------------------------------------ проверка
     def check_pin(self, conn: Any, given: str) -> None:
@@ -177,24 +172,25 @@ class Auth:
         self.limiter.ok(who)
 
     def state(self, conn: Any) -> str:
-        """ok — вход выполнен; setup — кода нет, можно задать; setup_elsewhere — задать можно только
-        на компьютере с программой; locked — нужен код."""
+        """ok — можно работать; setup_elsewhere — кода нет, задать его можно только на компьютере
+        с программой или из CRM; locked — нужен код."""
+        if self.is_trusted(conn):
+            return "ok"
         pin = self.get_pin()
         if not pin:
-            return "setup" if self.is_trusted(conn) else "setup_elsewhere"
-        if any(self.valid_token(conn.cookies.get(c, ""), pin) for c in (COOKIE, COOKIE_FRAME)):
-            return "ok"
-        return "locked"
+            return "setup_elsewhere"
+        return "ok" if self.valid_token(conn.cookies.get(COOKIE, ""), pin) else "locked"
 
     def allow(self, conn: Any) -> None:
         """Пропустить запрос к API или поднять PinError."""
         if self.foreign_page(conn):
             raise PinError("Запрос с чужого сайта отклонён", 403)
         st = self.state(conn)
-        if st in ("ok", "setup"):
+        if st == "ok":
             return
         if st == "setup_elsewhere":
-            raise PinError("ПИН-код ещё не задан: откройте REVER 3D на компьютере, где стоит программа", 403)
+            raise PinError("ПИН-код ещё не задан: задайте его на компьютере, где стоит REVER 3D, или в REVER CRM "
+                           "(Настройки → Сеть и доступ)", 403)
         hdr = conn.headers.get("authorization", "")
         if hdr.lower().startswith("basic "):        # для своих скриптов: логин любой, пароль — ПИН-код
             try:
