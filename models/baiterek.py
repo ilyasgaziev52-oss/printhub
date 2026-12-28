@@ -234,7 +234,7 @@ def plug() -> Manifold:
 
 def socket() -> Manifold:
     """Гнездо под хвостовик. Канавка на 0,5 мм ниже буртика: язычки тянут башню вниз, на плечо, и она не качается."""
-    m = oct_(FACE + GAP, BASE - PLUG - 1, BASE - 1) + barrel(FACE + GAP, 0.35, CLICK - 0.5)
+    m = oct_(FACE + GAP, BASE - PLUG - 1, BASE + 1) + barrel(FACE + GAP, 0.35, CLICK - 0.5)
     return m + ring_solid([(0, BASE - 2.6), (SHELF + 0.07 - 2.6, BASE - 2.6), (SHELF + 0.07, BASE), (SHELF + 0.07, BASE + 5), (0, BASE + 5)], 192)
 
 
@@ -250,18 +250,23 @@ def on_wall(cs: CrossSection, ang: float, h: float = 0.9) -> Manifold:
     return m.refine_to_length(1.2).warp_batch(f)
 
 
-def pedestal() -> Manifold:
-    """Цельное основание: профильный барабан, ступени, лестница. z от 0 (дно)."""
+def drum(front: CrossSection, back: CrossSection) -> Manifold:
+    """Профильный барабан основания, общий для серии: имя спереди, город сзади, по бокам орнаменты. z от 0 (дно) до STEP1 + DROP."""
     top = STEP1 + DROP
     ogee = [(45.2 - 3.4 * (1 - math.cos(math.radians(a))), 6.6 + 4.0 * math.sin(math.radians(a))) for a in np.linspace(0, 90, 14)]
     m = ring_solid([(0, 0), (45.7, 0), (46.5, 0.8), (46.5, 5.8), (45.7, 6.6), (45.2, 6.6), *ogee, (R_DRUM, 10.6), (R_DRUM, 22.6), (43.9, 25.5), (43.9, 27.2), (43.1, 28.0),
                     (38.0, 28.0), (38.0, top - 0.6), (37.4, top), (0, top)], 256)
     m += rope(R_DRUM + 0.2, 10.6 + 0.75, 0.85, 98) + rope(38.3, 28.0 + 0.75, 0.85, 92)
-    y, h = 13.2, 6.9
-    out = [on_wall(letters("БӘЙТЕРЕК", h, 4.5, 1.6, 2.0).translate((0, y)), 0), on_wall(letters("АСТАНА", h, 4.8, 1.6, 2.3).translate((0, y)), 180)]
+    y = 13.2
+    out = [on_wall(front.translate((0, y)), 0), on_wall(back.translate((0, y)), 180)]
     for a, n in ((55, "0095"), (80, "0181"), (105, "0095"), (130, "0181")):                # по бокам орнаменты каталога REVER
         out += [on_wall(catalog(n, 13.6, 8.2, y, bold=0.3, line=1.3, gap=0.7), s * a) for s in (1, -1)]
-    m += Manifold.batch_boolean(out, OpType.Add) + steps().trim_by_plane((0, 0, 1), 1).translate((0, 0, DROP))
+    return m + Manifold.batch_boolean(out, OpType.Add)
+
+
+def pedestal() -> Manifold:
+    """Цельное основание Байтерека: барабан, ступени, лестница, гнездо башни."""
+    m = drum(letters("БӘЙТЕРЕК", 6.9, 4.5, 1.6, 2.0), letters("АСТАНА", 6.9, 4.8, 1.6, 2.3)) + steps().trim_by_plane((0, 0, 1), 1).translate((0, 0, DROP))
     m -= socket().translate((0, 0, DROP))
     return max((m - bottom()).decompose(), key=lambda c: c.volume())       # без крошек от булевых операций
 
@@ -281,10 +286,15 @@ def letters(text: str, h: float, w: float, line: float, gap: float) -> CrossSect
          "К": [[(0, 0), (0, 1)], [(0.95, 1), (0, 0.42)], [(0.3, 0.6), (1, 0)]]}
     G["С"] = [[(0.5 + 0.5 * math.cos(a), 0.5 + 0.5 * math.sin(a)) for a in np.radians(np.linspace(42, 318, 34))]]
     G["Н"] = [[(0, 0), (0, 1)], [(1, 0), (1, 1)], [(0, 0.5), (1, 0.5)]]
+    ring = [(0.5 + 0.5 * math.cos(a), 0.5 + 0.5 * math.sin(a)) for a in np.linspace(0, 2 * math.pi, 48)]
+    G |= {"Ө": [ring, [(0.03, 0.5), (0.97, 0.5)]], "Л": [[(0, 0), (0.28, 1), (1, 1), (1, 0)]], "М": [[(0, 0), (0, 1), (0.5, 0.3), (1, 1), (1, 0)]],
+          "Ы": [[(0, 1), (0, 0)], [(a * 0.56, b) for a, b in bowl(0, 0.56)], [(1, 0), (1, 1)]]}
+    wide = {"Ы": 1.5, "М": 1.2}
     out, x = [], 0.0
     for c in text:
-        out += [stroke([(x + a * w, b * h) for a, b in s], line) for s in G[c]]
-        x += w + gap
+        q = w * wide.get(c, 1)
+        out += [stroke([(x + a * q, b * h) for a, b in s], line) for s in G[c]]
+        x += q + gap
     return union2(out).translate((-(x - gap) / 2, 0))
 
 
@@ -293,12 +303,12 @@ def logo(w: float, line: float) -> CrossSection:
     return cs.offset((line - 0.0127 * w) / 2, JoinType.Miter)
 
 
-def bottom() -> Manifold:
+def bottom(word: str = "БӘЙТЕРЕК") -> Manifold:
     """Гравировка дна: канавки 0,85–0,95 мм, сверху двускатный свод. Рисунок зеркальный: читается снизу."""
     h, line = 6.5, 0.75                                       # высота букв одна у надписи и логотипа; мельче сопло 0,4 перемычки не возьмёт
     lg = logo(1.0, 0.0127)
     b = lg.bounds()
-    cs = letters("БӘЙТЕРЕК", h, 3.85, line, 1.4).translate((0, 0.8))
+    cs = letters(word, h, 3.85, line, 1.4).translate((0, 0.8))
     cs += logo(h / (b[3] - b[1]), line).translate((0, -10.8))
     horns = catalog("0095", 15.5, 9.6, 11.2, bold=0, line=0.75, gap=0.65)
     cs += max(horns.decompose(), key=lambda c: c.area()) + catalog("0181", 11.5, 6.6, -20.4, bold=0, line=0.75, gap=0.65)
@@ -418,6 +428,8 @@ def check_plug(tower: Manifold, foot: Manifold) -> None:
     t = tower.trim_by_plane((0, 0, -1), -(BASE + 30))
     v = lambda d, a=0, x=0: round((t.rotate((0, 0, a)).translate((x, 0, d)) ^ foot).volume(), 2)  # noqa: E731
     print("башня вниз и вверх, мм:", [(d, v(d)) for d in (0, 0.1, 0.3, 0.6, 1, 2, 3, 5, 10, 15, 18, 20, 21, 22, 24)])
+    stiff = tower.trim_by_plane((0, 0, -1), -(BASE + 3)).trim_by_plane((0, 0, 1), CLICK + 2.5)          # хвостовик без буртика: ничего не должен задевать
+    print("хвостовик без буртика задевает, мм³:", round(max((stiff.translate((0, 0, d)) ^ foot).volume() for d in (0.3, 1, 3, 8, 15)), 3))
     print("поворот на 45°:", v(0, 45), " прокрутить, °:", [(a, v(0, a)) for a in (1, 2, 4)], " сдвиг 0,2 мм вбок:", v(0, 0, 0.2))
 
 
@@ -432,18 +444,18 @@ def forces() -> None:
         print(f"{name}: башня {4 * out(n, SLOPE):.1f} Н, язычок гнётся на {150 * t * x / el ** 2:.2f} %; шар {2 * out(q, 1 / 3):.1f} Н, штырь {150 * tp * y / CATCH ** 2:.2f} %")
 
 
-def bambu(out: Path, parts, together: bool = False) -> None:
-    """Проект Bambu A2L: башня, шар и основание на трёх пластинах или, если together, все на одном столе."""
+def bambu(out: Path, parts, together: bool = False, title: str = "Baiterek", process: dict | None = None) -> None:
+    """Проект Bambu A2L: три детали статуэтки на трёх пластинах или, если together, все на одном столе."""
     from bambu_project import build as build_project
     from sulzer_pump import write_3mf
     spots = ((45.0, -30.0), (38.0, 52.0), (-60.0, 0.0)) if together else ((0.0, 0.0),) * 3           # между деталями не меньше 20 мм
     plate = lambda i: 1 if together else i + 1  # noqa: E731
-    name = "Baiterek_A2L_all" if together else "Baiterek_A2L"
-    write_3mf(out / "g.3mf", [(n, [(n, t)], (90.0 * i, 0.0)) for i, (n, t) in enumerate(parts)], "Baiterek")
+    name = f"{title}_A2L_all" if together else f"{title}_A2L"
+    write_3mf(out / "g.3mf", [(n, [(n, t)], (90.0 * i, 0.0)) for i, (n, t) in enumerate(parts)], title)
     spec = {"colors": ["#F3EFE3"], "bed": (330, 320), "bed_type": "Textured PEI Plate",
-            "plate_names": {"1": "Байтерек целиком"} if together else {str(i + 1): n for i, (n, _) in enumerate(parts)},
+            "plate_names": {"1": "Статуэтка целиком"} if together else {str(i + 1): n for i, (n, _) in enumerate(parts)},
             "process_overrides": {"wall_loops": "3", "sparse_infill_density": "12%", "wall_generator": "arachne", "outer_wall_speed": "80",
-                                  "enable_support": "0", "brim_type": "outer_only", "brim_width": "8", "seam_position": "back"},
+                                  "enable_support": "0", "brim_type": "outer_only", "brim_width": "8", "seam_position": "back", **(process or {})},
             "objects": [{"name": n, "plate": plate(i), "offset": spots[i], "height": float(np.ptp(t.bounds[:, 2])), "parts": [{"name": n, "filament": 1}]}
                         for i, (n, t) in enumerate(parts)]}
     for p in build_project(out / "g.3mf", out / f"{name}.3mf", spec, os.environ["BAMBU_CLI"].split(), "Bambu Lab A2L 0.4 nozzle",
