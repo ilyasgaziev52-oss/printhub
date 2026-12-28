@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import tempfile
@@ -44,11 +45,12 @@ from .discovery import default_subnet, discover_all, parse_subnet
 from .drivers import all_driver_classes, get_driver_class
 from .drivers.base import DriverError, NotSupported
 from .library import analyze_path, safe_filename, store_upload
-from .manager import PrinterManager, _file_model as file_model, _same_model as same_model, summarize_analysis
+from .manager import REASONS, PrinterManager, _file_model as file_model, _same_model as same_model, summarize_analysis
 from .models import FileEntry, PrinterConfig
 from .previews import PreviewCache
 from . import production as prodmod
 from .notify import send_telegram
+from . import hms
 from . import slicer as slicermod
 
 log = logging.getLogger("printhub.app")
@@ -78,10 +80,23 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
                       any(t.get("status") in ("slicing", "uploading", "starting") for t in mgr.transfers.values()),
                       broadcast=mgr.broadcast)
 
+    def find_error_book() -> None:
+        """Справочник ошибок Bambu лежит рядом с профилями Bambu Studio (resources/hms)."""
+        s = db.get_settings()
+        try:
+            for x in [{"path": s.get("slicer_path", "")}] + slicermod.find_slicers(""):
+                root = slicermod.profiles_root(x["path"], s.get("slicer_profiles_dir", "") if x["path"] == s.get("slicer_path") else "")
+                if root and any((root.parent / "hms").glob("hms_ru_*.json")):
+                    hms.set_catalog(root.parent / "hms")
+                    return
+        except OSError as e:
+            log.info("справочник ошибок Bambu: %s", e)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):  # noqa: ANN202
         if demo_obj:
             await demo_obj.start()
+        await asyncio.to_thread(find_error_book)
         await mgr.start()
         if not demo:
             updater.start()
@@ -680,11 +695,14 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         src = await asyncio.to_thread(mgr.source_of, it)
         versions = [v for v in db.library_versions(origin(it)) if v["role"] == "sliced"]
         size = (((src or {}).get("analysis") or {}).get("mesh") or {}).get("size_mm") or []
+        family = [origin(it), it["id"]] + [v["id"] for v in db.library_versions(origin(it))]
         out = []
         for cfg in db.list_printers():
             drv = mgr.drivers.get(cfg.id)
             if not drv:
                 continue
+            last = db.last_verdict(family, [cfg.id])
+            text, fix, tip = REASONS.get(last["reason"] if last and last["result"] == "bad" else "", ("", "", ""))
             mode, why = "no", ""
             ready = mgr.ready_for(drv, it)
             caps = drv.capabilities()
@@ -705,7 +723,8 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
                 mode, why = "other", f"нарезан под {file_model(it)}, исходной модели в каталоге нет"
             else:
                 why = "принимает другие файлы: " + ", ".join(drv.accepted_extensions()[:3])
-            out.append({"printer_id": cfg.id, "mode": mode, "why": why, "can_start": caps.start, "made": bool(mode == "slice" and made)})
+            out.append({"printer_id": cfg.id, "mode": mode, "why": why, "can_start": caps.start, "made": bool(mode == "slice" and made),
+                        "last_bad": {"text": text, "fix": fix if src is not None else "", "tip": tip} if text and text != "другое" else None})
         return {"targets": out, "source_id": src["id"] if src else ""}
 
     profile_cache: dict[tuple[str, ...], tuple[float, str]] = {}
@@ -727,6 +746,97 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
                                 f"в слайсере нет профиля «{cfg.model}»: проверьте модель в настройках принтера или установите OrcaSlicer")
         return profile_cache[k][1]
 
+    def copy_gap(brim: float) -> float:
+        return max(6.0, 2 * brim + 2)
+
+    capacity_cache: dict[str, int] = {}
+
+    async def capacity(src: Optional[dict[str, Any]], cfg: PrinterConfig, o: dict[str, Any]) -> int:
+        """Сколько штук войдёт на стол этого принтера — в том положении, в каком деталь будет печататься."""
+        if src is None or not all(cfg.build_volume):
+            return 1
+        k = f"{slice_key(src, {**o, 'copies': None})}:{cfg.model}:{cfg.build_volume}"
+        if k not in capacity_cache:
+            _, m = await asyncio.to_thread(load_item_mesh, src["id"], True)
+            popts = meshmod.PrepareOptions(**{a: v for a, v in o.items() if a in meshmod.PrepareOptions.__dataclass_fields__})
+            m2, _, _ = await asyncio.to_thread(meshmod.auto_prepare, m, cfg.build_volume, popts)
+            check = await print_check(m2, cfg.technology, str(o.get("material") or "PLA"))
+            brim = 8.0 if "brim" in (o.get("fix") or []) else check.brim_mm if o.get("tune", True) else 0.0
+            corner = [(0.0, 0.0, 18.0, 28.0)] if re.search(r"\b(X1|P1)", cfg.model or "") else None
+            gap = 4.0 if cfg.technology == "resin" else copy_gap(brim)
+            capacity_cache[k] = max(1, len(meshmod.copy_spots([float(v) for v in m2.extents[:2]], cfg.build_volume, gap, blocked=corner)[0]))
+            for old in list(capacity_cache)[:-100]:
+                capacity_cache.pop(old, None)
+        return capacity_cache[k]
+
+    @app.post("/api/library/{lid}/batch")
+    async def library_batch(lid: str, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Напечатать qty штук на выбранных принтерах: раскладка по столам. Первый стол — сейчас (action=start) или в
+        очередь, следующие — в очередь с автозапуском после «Стол очищен». action=plan — только посчитать."""
+        it = db.get_library_item(lid)
+        if not it:
+            raise HTTPException(404, "Файл не найден")
+        action = body.get("action") or "plan"
+        qty = max(1, min(1000, int(body.get("qty") or 1)))
+        jobs_ = [j for j in body.get("printers") or [] if j.get("printer_id") in mgr.drivers]
+        if not jobs_:
+            raise HTTPException(400, "Выберите принтер")
+        src = await asyncio.to_thread(mgr.source_of, it)
+        cap = []
+        for j in jobs_:
+            prep = (j.get("options") or {}).get("prep") or {}
+            fixed = {**prep, **MOLD_AS_IS} if src and is_mold_file(src) else prep
+            try:
+                cap.append(await capacity(src, mgr.drivers[j["printer_id"]].cfg, fixed) if qty > 1 else 1)
+            except Exception as e:  # noqa: BLE001
+                raise err(e) from e
+        plan: list[dict[str, Any]] = []
+        left, round_ = qty, 0
+        while left > 0:
+            for i, j in enumerate(jobs_):
+                n = min(cap[i], -(-left // (len(jobs_) - i)))      # поровну на оставшиеся принтеры, но не больше стола
+                if n > 0:
+                    plan.append({"printer_id": j["printer_id"], "name": mgr.drivers[j["printer_id"]].cfg.name, "copies": n,
+                                 "now": round_ == 0 and action != "queue", "i": i})
+                    left -= n
+            round_ += 1
+        if action != "plan":
+            for p in plan:
+                j = jobs_[p["i"]]
+                o = dict(j.get("options") or {})
+                o["prep"] = {**(o.get("prep") or {}), "copies": p["copies"]}
+                try:
+                    if p["now"]:
+                        await mgr.send_file(p["printer_id"], lid, action == "start", int(body.get("plate") or 1), o, body.get("material_id"))
+                    else:
+                        db.add_queue(lid, p["printer_id"], int(body.get("plate") or 1), {**o, "material_id": body.get("material_id")},
+                                     action == "start" or len(plan) > len(jobs_))
+                except Exception as e:  # noqa: BLE001
+                    p["error"] = str(err(e).detail)
+            await mgr.broadcast({"type": "queue_changed"})
+        return {"qty": qty, "capacity": {j["printer_id"]: c for j, c in zip(jobs_, cap)}, "plan": plan}
+
+    MOLD_AS_IS = {"orient": "none", "merge_bodies": False, "fit_rotate": False, "scale_to_fit": False}
+
+    def is_mold_file(it: dict[str, Any]) -> bool:
+        return it["filename"].lower().endswith(("_opalubka.3mf", "_forma.3mf"))
+
+    @app.get("/api/reasons")
+    async def reasons() -> list[dict[str, str]]:
+        return [{"id": k, "text": v[0], "tip": v[2]} for k, v in REASONS.items()]
+
+    @app.post("/api/jobs/{job_id}/result")
+    async def job_result(job_id: int, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Как напечаталось: good / bad (и почему) / пусто — убрать оценку."""
+        res, why = str(body.get("result") or ""), str(body.get("reason") or "")
+        if res not in ("", "good", "bad") or (why and why not in REASONS):
+            raise HTTPException(400, "Неизвестная оценка")
+        if not db.rate_job(job_id, res, why if res == "bad" else ""):
+            raise HTTPException(404, "Печать не найдена или ещё идёт")
+        await mgr.broadcast({"type": "jobs_changed"})
+        await mgr.broadcast({"type": "printers_changed"})
+        return {"ok": True}
+
     slicing = asyncio.Lock()          # слайсер занимает весь процессор: режем по одному
 
     async def slice_for(item: dict[str, Any], drv: Any, o: dict[str, Any]) -> dict[str, Any]:
@@ -737,8 +847,8 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
         cfg = drv.cfg
         o = dict(o)
         force = o.pop("force", False)
-        if src["filename"].lower().endswith(("_opalubka.3mf", "_forma.3mf")):     # детали формы уже разложены как надо
-            o.update(orient="none", merge_bodies=False, fit_rotate=False, scale_to_fit=False)
+        if is_mold_file(src):                    # детали формы уже разложены как надо
+            o.update(MOLD_AS_IS)
         async with slicing:
             key = slice_key(src, o)
             for v in db.library_versions(origin(src)):
@@ -1128,13 +1238,20 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
     def slice_key(it: dict[str, Any], o: dict[str, Any]) -> str:
         """Отпечаток «эта модель с этими настройками»: совпал — режем один раз, дальше берём готовое."""
         import hashlib
-        used = {k: v for k, v in sorted(o.items()) if k not in ("slice", "force") and v not in (None, "")}
+        used = {k: v for k, v in sorted(o.items()) if k not in ("slice", "force") and v not in (None, "", [])
+                and (k, v) not in (("copies", 1), ("quality", "standard"))}
         used.setdefault("material", "PLA")
         return hashlib.sha1(json.dumps([it["id"], it.get("size"), it.get("uploaded_at"), used], ensure_ascii=False,
                                        default=str).encode()).hexdigest()[:16]
 
     async def prepare_model(lid: str, cfg: Optional[PrinterConfig], o: dict[str, Any]) -> dict[str, Any]:
         """Одна кнопка: ремонт → ориентация → размещение → нарезка под выбранный принтер."""
+        key, o = o, dict(o)
+        fixes = set(o.get("fix") or [])                # «в прошлый раз не получилось»: см. manager.REASONS
+        copies = max(1, int(o.get("copies") or 1))
+        quality = "strong" if "strong" in fixes else str(o.get("quality") or "standard")
+        if "supports" in fixes:
+            o.update(supports="on", support_angle=o.get("support_angle") or 40)
         it, m = await asyncio.to_thread(load_item_mesh, lid, True)
         bv = cfg.build_volume if cfg and any(cfg.build_volume) else None
         popts = meshmod.PrepareOptions(**{k: v for k, v in o.items() if k in meshmod.PrepareOptions.__dataclass_fields__})
@@ -1161,8 +1278,13 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
             if o.get("tune", True):
                 extra, notes = slicermod.check_overrides(check)
                 sup_ov.update(extra)
+                if "brim" in fixes and not extra.get("brim_width"):
+                    sup_ov.update(brim_type="outer_only", brim_width="8")
+                    notes.append("кайма 8 мм: в прошлый раз деталь отлипла")
                 if notes:
                     steps.append({"step": "Настройки печати", "ok": True, "detail": ", ".join(notes)})
+            if o.get("infill"):
+                sup_ov["sparse_infill_density"] = f"{min(100, max(0, int(o['infill'])))}%"
         result: dict[str, Any] = {"steps": steps, "mesh_item_id": new["id"], "report": rep.to_dict(),
                                   "printable": rep.printable, "sliced_item_id": None, "summary": None,
                                   "check": check.to_dict()}
@@ -1171,6 +1293,19 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
             return result
         s = db.get_settings()
         model = (cfg.model if cfg else "") or ""
+        to_cut = new["stored_path"]
+        many: Optional[str] = None                     # временный файл с копиями на столе
+
+        async def put_copies(gap: float, blocked: Any = None) -> str:
+            nonlocal many
+            if not bv:
+                raise ValueError("укажите размер стола в настройках принтера, чтобы печатать несколько штук")
+            full = await asyncio.to_thread(meshmod.make_copies, m2, copies, bv, gap, blocked)
+            fd, many = tempfile.mkstemp(dir=data, suffix=".stl")
+            with os.fdopen(fd, "wb") as f:
+                f.write(await asyncio.to_thread(meshmod.export_mesh, full, "stl"))
+            steps.append({"step": "Тираж", "ok": True, "detail": f"{copies} шт. на одном столе"})
+            return many
         try:
             if tech == "resin":
                 uv = slicermod.find_uvtools(s.get("uvtools_path", ""))
@@ -1187,7 +1322,9 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
                 if prof.get("error"):
                     steps.append({"step": "Нарезка", "ok": False, "detail": prof["error"]})
                     return result
-                out, _log = await slicermod.slice_resin(ps, uv, new["stored_path"], printer_ini=prof["printer"]["path"],
+                if copies > 1:
+                    to_cut = await put_copies(4.0)
+                out, _log = await slicermod.slice_resin(ps, uv, to_cut, printer_ini=prof["printer"]["path"],
                                                         print_ini=prof["print"]["path"], work_dir=str(data / "slicing"),
                                                         exposure_s=o.get("exposure_s"), bottom_exposure_s=o.get("bottom_exposure_s"),
                                                         bottom_layers=o.get("bottom_layers"))
@@ -1198,29 +1335,41 @@ def create_app(data_dir: Optional[str] = None, demo: bool = False) -> FastAPI:
                                   "(или нарежьте модель в своём слайсере и загрузите G-code / 3MF)"})
                     return result
                 prof = await asyncio.to_thread(slicermod.slicer_for, s.get("slicer_path", ""),
-                                               s.get("slicer_profiles_dir", ""), model, o.get("material") or "PLA")
+                                               s.get("slicer_profiles_dir", ""), model, o.get("material") or "PLA", quality)
                 machine = o.get("machine") or (prof.get("machine") or {}).get("path")
                 process = o.get("process") or (prof.get("process") or {}).get("path")
                 filament = o.get("filament") or (prof.get("filament") or {}).get("path")
                 if not (machine and process):
                     steps.append({"step": "Нарезка", "ok": False, "detail": prof.get("error") or "профили не выбраны"})
                     return result
+                tweak = dict(prof.get("overrides") or {})
+                if quality == "strong" and sup_ov.get("wall_loops"):
+                    sup_ov.pop("wall_loops")           # у «прочно» периметров и так больше
+                if copies > 1:
+                    prof_m = await asyncio.to_thread(slicermod.resolve_profile, machine,
+                                                     slicermod.profiles_root(prof["slicer"], prof["profiles_dir"]))
+                    brim = float(sup_ov.get("brim_width") or 0)
+                    to_cut = await put_copies(copy_gap(brim), slicermod.exclude_areas(prof_m))
                 out, _log = await slicermod.slice_with_orca(
-                    prof["slicer"], new["stored_path"], machine=machine, process=process,
+                    prof["slicer"], to_cut, machine=machine, process=process,
                     filaments=[filament] if filament else [], work_dir=str(data / "slicing"), arrange=False,
                     orient=False, profiles_dir=prof["profiles_dir"],
                     bed_type=o.get("bed_type") if o.get("bed_type") is not None else prof.get("bed_type", ""),
-                    process_overrides=sup_ov)
-                fname = f"{Path(it['filename']).stem}.gcode.3mf"
+                    process_overrides={**tweak, **sup_ov})
+                label = (f" {slicermod.QUALITY_NAME[quality]}" if quality in slicermod.QUALITY_NAME else "") + (f" x{copies}" if copies > 1 else "")
+                fname = f"{Path(it['filename']).stem}{label}.gcode.3mf"
                 steps.append({"step": "Профили", "ok": True, "detail": " · ".join(
                     Path(p).stem for p in (machine, process, filament) if p)})
         except Exception as e:  # noqa: BLE001
             steps.append({"step": "Нарезка", "ok": False, "detail": str(e)[:1500]})
             return result
+        finally:
+            if many and os.path.exists(many):
+                os.unlink(many)
         sliced = store_upload(out, fname, mgr.library_dir)
         analysis, thumb = await asyncio.to_thread(analyze_path, sliced["stored_path"], sliced["filename"])
         sliced.update(kind=analysis["kind"], technology=tech, analysis=analysis, thumbnail=thumb, role="sliced",
-                      folder=it.get("folder") or "", source_id=origin(it), for_model=model, slice_key=slice_key(it, o))
+                      folder=it.get("folder") or "", source_id=origin(it), for_model=model, slice_key=slice_key(it, key))
         db.add_library_item(sliced)
         summ = summarize_analysis(analysis)
         steps.append({"step": "Нарезка", "ok": True, "detail": "файл для печати готов"})

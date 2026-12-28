@@ -220,7 +220,7 @@ def test_old_database_and_3mf_geometry(tmp_path):
 def test_second_slicer_is_used_when_first_does_not_know_printer(tmp_path, monkeypatch):
     from printhub import slicer
 
-    def profiles(path, folder, model, material="PLA"):
+    def profiles(path, folder, model, material="PLA", quality="standard"):
         return {"machine": {"path": "m"}} if path == "/orca" and "Centauri" in model else {"error": "нет профиля"}
     monkeypatch.setattr(slicer, "auto_profiles", profiles)
     monkeypatch.setattr(slicer, "find_slicers", lambda custom="": [{"path": "/bambu"}, {"path": "/orca"}])

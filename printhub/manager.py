@@ -37,6 +37,19 @@ BACKUP_CHECK_S = 3600.0
 FILES_EVERY_S = 1800.0        # как часто сверять, какие файлы лежат на принтерах (только пока не печатают)
 
 
+# почему не получилось: текст, чем поправить в следующий раз (настройка подготовки), что сделать руками
+REASONS: dict[str, tuple[str, str, str]] = {
+    "adhesion": ("отлипла от стола", "brim", "добавлю кайму 8 мм; вымойте пластину с мылом"),
+    "sag": ("провисло", "supports", "поставлю больше опор"),
+    "support": ("опоры не удержали", "supports", "поставлю больше опор"),
+    "weak": ("сломалась", "strong", "напечатаю прочнее: толще стенки и больше заполнение"),
+    "clog": ("засор, пластик не шёл", "", "прочистите сопло перед печатью"),
+    "string": ("нити и наплывы", "", "просушите пластик"),
+    "shift": ("слои сдвинулись", "", "проверьте ремни и что ничто не задевает голову"),
+    "other": ("другое", "", ""),
+}
+
+
 class CameraHub:
     """Одно подключение к камере на принтер, кадры раздаются всем зрителям."""
 
@@ -130,6 +143,7 @@ class PrinterManager:
         self.slice_for: Optional[Callable[[dict[str, Any], PrinterDriver, dict[str, Any]], Awaitable[dict[str, Any]]]] = None
         self._geometry: dict[str, bool] = {}
         self._files_at: dict[str, float] = {}
+        self._first_layer: set[str] = set()       # про первый слой этой печати уже написали
 
     # ------------------------------------------------------------------ жизненный цикл
     async def start(self) -> None:
@@ -313,6 +327,7 @@ class PrinterManager:
             d["status"] = {"state": "offline", "message": "Принтер отключён в настройках"}
             d["capabilities"] = {}
             d["accepts"] = []
+        d["last_job"] = self.db.last_job(pid)
         d["ready_for_next"] = self.ready_flags.get(pid, False)
         d["queue"] = [q for q in self.db.list_queue() if q["printer_id"] == pid or
                       (drv and not q["printer_id"] and q["status"] == "queued" and self._fits_queue(drv, q))]
@@ -337,6 +352,11 @@ class PrinterManager:
                 await self._on_transition(drv, prev, st.state)
             except Exception:  # noqa: BLE001
                 log.exception("ошибка обработки смены статуса")
+        if st.state == PrinterState.PRINTING and st.layer in (2, 3) and pid not in self._first_layer:
+            self._first_layer.add(pid)
+            s = self.db.get_settings()
+            if drv.capabilities().camera and s.get("telegram_token") and s.get("telegram_chat_id"):
+                self._spawn(self._notify(drv, "first_layer"))     # смысл — в снимке, без камеры и Telegram не нужно
         if seen:
             self._seen_at[pid] = time.monotonic()
             eta = time.time() + st.remaining_s if st.state != PrinterState.PAUSED and st.remaining_s else None
@@ -367,6 +387,7 @@ class PrinterManager:
                                   plate=int(sent.get("plate") or 1) if lib_id else 1,
                                   queue_id=sent.pop("queue_id", None) if lib_id else None, started_at=began)
                 self.ready_flags[pid] = False
+                self._first_layer.discard(pid)
             return
 
         if job and new in (PrinterState.FINISHED, PrinterState.CANCELLED, PrinterState.ERROR, PrinterState.IDLE):
@@ -491,9 +512,10 @@ class PrinterManager:
         if event not in (s.get("notify_events") or []):
             return
         st = drv.status
-        icons = {"finished": "✅", "error": "❌", "paused": "⏸", "offline": "📡", "cancelled": "⏹"}
+        icons = {"finished": "✅", "error": "❌", "paused": "⏸", "offline": "📡", "cancelled": "⏹",
+                 "first_layer": "👀"}
         names = {"finished": "Печать завершена", "error": "Ошибка", "paused": "Печать на паузе",
-                 "offline": "Принтер пропал из сети во время печати", "cancelled": "Печать отменена"}
+                 "offline": "Принтер пропал из сети во время печати", "cancelled": "Печать отменена", "first_layer": "Первый слой готов, проверьте, как лёг"}
         # имена экранируем: из-за «<» в имени файла Telegram отверг бы всё сообщение
         text = f"{icons.get(event, '')} <b>{html.escape(drv.cfg.name)}</b>: {names.get(event, event)}"
         if st.filename:
@@ -502,12 +524,13 @@ class PrinterManager:
             text += f"\nОшибка: {html.escape(st.error)}"
         if event == "paused" and st.progress is not None:
             text += f"\nПрогресс: {st.progress:.0f}%, осталось {format_duration(st.remaining_s)}"
-        await self.broadcast({"type": "toast", "level": "error" if event in ("error", "offline") else "info",
-                              "text": html.unescape(re.sub(r"</?b>", "", text))})
+        if event != "first_layer":
+            await self.broadcast({"type": "toast", "level": "error" if event in ("error", "offline") else "info",
+                                  "text": html.unescape(re.sub(r"</?b>", "", text))})
         token, chat = s.get("telegram_token"), s.get("telegram_chat_id")
         if token and chat:
             photo = None
-            if drv.capabilities().camera and event in ("finished", "error", "paused"):
+            if drv.capabilities().camera and event in ("finished", "error", "paused", "first_layer"):
                 try:
                     photo = await self.camera(drv.cfg.id).snapshot(timeout=6)
                 except Exception:  # noqa: BLE001
@@ -586,13 +609,20 @@ class PrinterManager:
         prep = options.pop("prep", None) or {}
         if start and drv.status.state in ACTIVE_STATES:
             raise DriverError("Принтер уже печатает")
+        if start and self.launching(pid):
+            raise DriverError("На этот принтер уже отправляется другой файл. Поставьте этот в очередь")
         # модель или файл под другой принтер: сначала нарезать под этот (если есть из чего)
-        cut = self.slice_for is not None and self.ready_for(drv, item) is False and self.source_of(item) is not None
+        # или нужно несколько копий на столе
+        cut = self.slice_for is not None and (self.ready_for(drv, item) is False or int(prep.get("copies") or 1) > 1) \
+            and self.source_of(item) is not None
         local, remote, is_tmp = ("", item["filename"], False) if cut else self.prepare_file_for(drv, item, plate)
         tid = uuid.uuid4().hex[:10]
         tr = {"id": tid, "printer_id": pid, "printer_name": drv.cfg.name, "filename": remote, "sent": 0,
               "total": 0 if cut else os.path.getsize(local), "status": "slicing" if cut else "uploading", "error": "", "start": start}
         self.transfers[tid] = tr
+        if start:
+            tr["was_ready"] = self.ready_flags.get(pid, False) or bool(queue_id)
+            self.ready_flags[pid] = False            # стол занимаем сразу: пока файл готовится, очередь его не займёт
         if cut:
             self._spawn(self._cut_and_send(drv, tr, item, start, prep, options, material_id, queue_id))
         else:
@@ -618,7 +648,9 @@ class PrinterManager:
             log.warning("подготовка %s для %s: %s", item["filename"], drv.cfg.name, tr["error"])
             if queue_id:
                 self.db.update_queue(queue_id, status="failed", message=tr["error"])
-                self.ready_flags[drv.cfg.id] = True          # печать не начиналась — стол по-прежнему свободен
+            if start:
+                self.ready_flags[drv.cfg.id] = tr["was_ready"]          # печать не начиналась — стол как был
+            if queue_id:
                 await self.broadcast({"type": "queue_changed"})
             await self.broadcast({"type": "transfer", "transfer": dict(tr)})
             return
@@ -671,8 +703,8 @@ class PrinterManager:
             log.warning("отправка %s на %s: %s", remote, drv.cfg.name, tr["error"])
             if queue_id:
                 self.db.update_queue(queue_id, status="failed", message=tr["error"])
-                if not uploaded:
-                    self.ready_flags[drv.cfg.id] = True      # печать не начиналась — стол по-прежнему свободен
+            if start and not uploaded:
+                self.ready_flags[drv.cfg.id] = tr["was_ready"]      # печать не начиналась — стол как был
         finally:
             if is_tmp:
                 try:
@@ -687,9 +719,13 @@ class PrinterManager:
     def set_ready(self, pid: str, ready: bool = True) -> None:
         self.ready_flags[pid] = ready
 
+    def launching(self, pid: str) -> bool:
+        """На принтер уже готовится или отправляется файл, который сразу начнёт печататься."""
+        return any(t["printer_id"] == pid and t["start"] and t["status"] in ("slicing", "uploading", "starting") for t in self.transfers.values())
+
     async def check_queue(self, pid: str) -> None:
         drv = self.drivers.get(pid)
-        if not drv or not self.ready_flags.get(pid):
+        if not drv or not self.ready_flags.get(pid) or self.launching(pid):
             return
         if drv.status.state not in (PrinterState.IDLE, PrinterState.FINISHED, PrinterState.CANCELLED):
             return
@@ -713,8 +749,8 @@ class PrinterManager:
             raise DriverError("Выберите принтер для задания")
         if q["status"] in ("uploading", "uploaded"):
             raise DriverError("Это задание уже отправляется на принтер")
-        if self.get(pid).status.state in ACTIVE_STATES:       # задание не виновато — остаётся ждать
-            raise DriverError("Принтер уже печатает")
+        if self.get(pid).status.state in ACTIVE_STATES or self.launching(pid):       # задание не виновато — остаётся ждать
+            raise DriverError("Принтер уже печатает или готовится печатать")
         was_ready = self.ready_flags.get(pid, False)
         self.db.update_queue(qid, status="uploading", printer_id=pid, message="Загрузка файла…")
         self.ready_flags[pid] = False

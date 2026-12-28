@@ -22,6 +22,7 @@ from ..models import (Capabilities, DiscoveredPrinter, FileEntry, MaterialSlot, 
                       Temperature)
 from .base import DriverError, NotSupported, PrinterDriver, ProgressCallback, ffmpeg_jpeg_frames, tcp_check
 from .mqtt_util import MqttBridge
+from ..hms import explain
 
 # DevModel (SSDP) → модель
 DEV_MODELS = {
@@ -520,15 +521,15 @@ class BambuDriver(PrinterDriver):
         # ошибки
         errors = []
         if err and err != CANCELLED_ERROR:
-            h = f"{err:08X}"
-            errors.append(f"Ошибка {h[:4]}_{h[4:]}")
+            errors.append(explain(f"{err:08X}", self.serial))
         for hms in (r.get("hms") or [])[:3]:
             try:
                 a, c = int(hms.get("attr", 0)), int(hms.get("code", 0))
-                errors.append(f"HMS_{a >> 16:04X}_{a & 0xFFFF:04X}_{c >> 16:04X}_{c & 0xFFFF:04X}")
+                errors.append(explain(f"{a & 0xFFFFFFFF:08X}{c & 0xFFFFFFFF:08X}", self.serial))
             except (TypeError, ValueError):
                 pass
-        st.error = "; ".join(errors)
+        said: set[str] = set()                       # об одном и том же принтер сообщает двумя кодами
+        st.error = " · ".join(e for e in errors if e and not (e.split(" [")[0] in said or said.add(e.split(" [")[0])))
 
         # материалы
         st.materials = self._materials()
