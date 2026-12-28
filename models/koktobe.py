@@ -1,5 +1,5 @@
-"""Статуэтка «Көктөбе» — телебашня в Алматы, 238 мм, PLA (FDM), пара к Байтереку на таком же основании. Три детали без клея:
-основание со зданием станции, башня с двумя площадками, антенна. Обе защёлки снимаются с тем же усилием, что и надеваются.
+"""Статуэтка «Көктөбе» — телебашня в Алматы, 238 мм, PLA (FDM), пара к Байтереку. Три детали без клея:
+гора со зданием станции и лесом, башня с двумя площадками, антенна. Обе защёлки снимаются с тем же усилием, что и надеваются.
 
 Отметки площадок — с проектного чертежа башни (371,5 м), вид — по фото. По ширине башня на 20 % толще точного
 масштаба: иначе ствол 7,5 мм легко ломался бы. Все детали печатаются стоя, без поддержек, сопло 0,4.
@@ -18,7 +18,7 @@ import numpy as np
 from manifold3d import CrossSection, Manifold, OpType
 from yurt_keychain import ROOT, poly, ring_solid, stroke, union2
 
-P0 = B.STEP1 + B.DROP                                        # верх барабана; высоты башни ниже отсчитаны от него
+P0 = 24.0                                                    # вершина горы; высоты башни ниже отсчитаны от неё
 TOP = B.TOP + B.DROP - P0
 M = TOP / 371.5                                              # мм на метр высоты
 W = M / 2 * 1.2                                              # мм радиуса на метр ширины: на 20 % толще точного масштаба, чтобы не ломалась
@@ -181,8 +181,8 @@ def tent(x0, x1, y0, y1, z, over, rise, inset) -> Manifold:
     return Manifold.batch_hull([s(0, z - over), s(over, z)]) + Manifold.batch_hull([s(over, z), s(over, z + 0.55), s(-inset, z + 0.55 + rise)])
 
 
-BLOCKS = ((-15.5, 15.5, -14.0, 17.0, 5.9, 1.2, 2.0, 7.0), (-14.0, 7.5, -23.5, -12.0, 3.9, 1.0, 1.1, 3.6),            # корпус и передняя пристройка
-          (-28.5, -14.0, 3.0, 9.5, 3.4, 0.9, 0.5, 2.0), (14.0, 29.0, 6.5, 12.5, 3.4, 0.9, 0.5, 2.0))               # переходы слева и справа
+BLOCKS = ((-15.5, 15.5, -14.0, 15.5, 5.9, 1.2, 2.0, 7.0), (-13.5, 7.0, -21.5, -12.0, 3.9, 1.0, 1.1, 3.6),            # корпус и передняя пристройка
+          (-22.5, -14.0, 1.0, 7.5, 3.4, 0.9, 0.5, 2.0), (14.0, 22.5, 4.0, 10.0, 3.4, 0.9, 0.5, 2.0))               # переходы слева и справа
 
 
 def roofs() -> Manifold:
@@ -198,68 +198,100 @@ def house() -> Manifold:
         n = int((x1 - x0 - 1.2) // step)
         xs = (x0 + x1) / 2 + (np.arange(n) - (n - 1) / 2) * step
         return [on_face(rect(x - w / 2, x + w / 2, z0, z1), y, DEEP).rotate((0, 0, a)) for x in xs]
-    win = row(-14, 7.5, 23.5, 0.8, 2.5, 0) + row(8, 15.5, 14, 0.8, 2.4, 0) + row(-15.5, 15.5, 14, 4.0, 4.6, 0, 1.2, 2.2)
-    win += row(-14, 2.6, 15.5, 0.8, 2.4, 90) + row(12.9, 17, 15.5, 0.8, 2.4, 90) + row(-14, 17, 15.5, 3.7, 4.6, 90)
-    win += row(-15.5, 15.5, 17, 0.8, 2.4, 180) + row(-15.5, 15.5, 17, 3.7, 4.6, 180)
-    win += row(-17, -9.9, 15.5, 0.8, 2.4, 270) + row(-2.5, 14, 15.5, 0.8, 2.4, 270) + row(-17, 14, 15.5, 3.7, 4.6, 270)
+    win = row(-13.5, 7.0, 21.5, 0.8, 2.5, 0) + row(7.5, 15.5, 14, 0.8, 2.4, 0) + row(-15.5, 15.5, 14, 4.0, 4.6, 0, 1.2, 2.2)
+    win += row(-14, 3.0, 15.5, 0.8, 2.4, 90) + row(11.0, 15.5, 15.5, 0.8, 2.4, 90) + row(-14, 15.5, 15.5, 3.7, 4.6, 90)
+    win += row(-15.5, 15.5, 15.5, 0.8, 2.4, 180) + row(-15.5, 15.5, 15.5, 3.7, 4.6, 180)
+    win += row(-15.5, -8.5, 15.5, 0.8, 2.4, 270) + row(0, 14, 15.5, 0.8, 2.4, 270) + row(-15.5, 14, 15.5, 3.7, 4.6, 270)
     m -= Manifold.batch_boolean(win, OpType.Add)
     for i in range(3):                                       # лестница ко входу справа от пристройки
-        m += rect(9.0, 14.5, -14 - 1.4 * (3 - i) - 0.6, -13).extrude(0.4 * (i + 1) + 1).translate((0, 0, -1))
+        m += rect(8.6, 14.0, -14 - 1.4 * (3 - i) - 0.6, -13).extrude(0.4 * (i + 1) + 1).translate((0, 0, -1))
     return m + roofs()
 
 
+RIM, SIGN, SIGN_H = 45.0, 45.6, 10.4                         # подошва горы, радиус и высота таблички с именем
+SIGN_A = 33.0                                                # половина угла таблички
+
+
+def height(x, y):
+    """Рельеф горы: плато под станцией, вниз расходятся хребты и лощины. x, y — массивы, z = 0 — дно."""
+    q, a = np.hypot(x, y), np.arctan2(y, x)
+    away = np.full(np.shape(x), 1e9)                         # расстояние до площадки вокруг здания
+    for x0, x1, y0, y1, *_ in (*BLOCKS, (8.0, 14.6, -19.0, -13.0)):
+        dx, dy = np.maximum(np.maximum(x0 - 2.0 - x, x - x1 - 2.0), 0), np.maximum(np.maximum(y0 - 2.0 - y, y - y1 - 2.0), 0)
+        away = np.minimum(away, np.hypot(dx, dy))
+    away = np.sqrt(away ** 2 + 0.8) - 0.8 ** 0.5             # скруглённая бровка
+    u = away / (away + np.maximum(RIM - q, 0) + 1e-9)        # 0 у здания, 1 у подошвы
+    b = a + 0.16 * np.sin(q / 6.0 + 2 * a) + 0.09 * np.sin(q / 3.1 - 3 * a)              # хребты слегка вьются
+    fold = lambda t: np.sqrt(np.sin(t) ** 2 + 0.035)  # noqa: E731    # лощины с округлым дном: ложатся на сетку без зубцов
+    rib = 0.62 * fold(4.5 * b + 0.6) + 0.38 * fold(10.5 * b + 1.9 + q / 9)
+    bump = np.sin(x / 2.3 + 1.0) * np.sin(y / 2.7 + 0.4) * 0.35 + np.sin(x / 1.3 + y / 1.7) * 0.18
+    fall = (1 - u) ** 1.12
+    mid = np.clip(4 * u * (1 - u), 0, 1)
+    h = 2.2 + (P0 - 2.2) * fall + mid * (7.0 * (rib - 0.66) + bump)
+    side = np.abs((np.degrees(a) + 90 + 180) % 360 - 180)    # терраса за табличкой, к краям сходит на нет
+    lawn = (SIGN_H - 0.7) * np.clip((SIGN_A + 13 - side) / 13, 0, 1) ** 0.8
+    d = h - lawn
+    return 0.5 * (h + lawn + np.sqrt(d * d + 1.2)) - 0.12    # плавный максимум
+
+
+def ground() -> Manifold:
+    from manifold3d import Mesh
+    na, nr = 640, 120
+    a = np.arange(na) * 2 * math.pi / na
+    t = np.linspace(0, 1, nr + 1)[1:]
+    edge = RIM + 0.7 * np.sin(5 * a + 1) + 0.5 * np.sin(11 * a)                           # подошва не ровный круг
+    x, y = np.outer(t, edge * np.cos(a)), np.outer(t, edge * np.sin(a))
+    z = np.maximum(height(x, y), 1.8)
+    z = np.where((np.hypot(x, y) > SIGN - 1.6) & (np.abs(np.degrees(np.arctan2(y, x)) + 90) < SIGN_A), np.minimum(z, SIGN_H - 1.0), z)
+    v = np.concatenate([[[0, 0, P0]], np.stack([x, y, z], -1).reshape(-1, 3), np.stack([x[-1], y[-1], 0 * a], -1), [[0, 0, 0]]])
+    i, n = np.arange(na), (np.arange(na) + 1) % na
+    f = [np.stack([0 * i, 1 + i, 1 + n], 1)]
+    for k in range(nr):                                      # последний пояс — кромка подошвы
+        p, q = 1 + k * na, 1 + (k + 1) * na
+        f += [np.stack([p + i, q + i, q + n], 1), np.stack([p + i, q + n, p + n], 1)]
+    last = 1 + nr * na
+    f.append(np.stack([np.full(na, len(v) - 1), last + n, last + i], 1))
+    m = Manifold(Mesh(v.astype(np.float32), np.concatenate(f).astype(np.uint32)))
+    assert m.volume() > 0
+    return m
+
+
+def sign() -> Manifold:
+    """Табличка с именем у подножия, изогнута по кромке горы."""
+    m = ring_solid([(SIGN - 4, 0), (SIGN - 0.6, 0), (SIGN, 0.6), (SIGN, SIGN_H - 0.6), (SIGN - 0.6, SIGN_H), (SIGN - 1.9, SIGN_H), (SIGN - 4, SIGN_H - 2.1)], 240)
+    w = np.radians(np.linspace(-90 - SIGN_A, -90 + SIGN_A, 40))
+    m ^= poly([(0, 0)] + [(80 * math.cos(q), 80 * math.sin(q)) for q in w]).extrude(40).translate((0, 0, -5))
+    return m + B.on_wall(B.letters("КӨКТӨБЕ", 6.2, 4.7, 1.5, 2.1).translate((0, 2.1)), 0, 0.8, SIGN)
+
+
 def trees() -> Manifold:
-    """Лес вокруг станции: конусы, стоят с просветом не меньше 1 мм."""
-    rng, spots, out = np.random.default_rng(7), [], []
-    for _ in range(4000):
-        a, q = rng.uniform(0, 2 * math.pi), math.sqrt(rng.uniform(18.0 ** 2, 35.4 ** 2))
-        x, y, r = q * math.cos(a), q * math.sin(a), rng.uniform(1.3, 1.85)
+    """Лес на склонах: конусы с просветом не меньше 0,8 мм. z = 0 — дно горы."""
+    rng, spots, out = np.random.default_rng(11), [], []
+    for _ in range(9000):
+        a, q = rng.uniform(0, 2 * math.pi), math.sqrt(rng.uniform(16.0 ** 2, 41.5 ** 2))
+        x, y, r = q * math.cos(a), q * math.sin(a), rng.uniform(1.05, 1.5)
         inside = any(x0 - r - 1.9 < x < x1 + r + 1.9 and y0 - r - 1.9 < y < y1 + r + 1.9 for x0, x1, y0, y1, *_ in BLOCKS)
-        path = 6.5 < x < 17.5 and y < -12                    # дорожка ко входу
-        if inside or path or q + r > 36.6 or any(math.hypot(x - u, y - v) < r + w + 0.6 for u, v, w in spots):
+        path = 6.5 < x < 16.5 and -21 < y < -12              # дорожка ко входу
+        front = q > SIGN - 4.5 and abs((math.degrees(a) + 270) % 360 - 180) < SIGN_A + 6                 # не загораживать табличку
+        if inside or path or front or any(math.hypot(x - u, y - v) < r + w + 0.8 for u, v, w in spots):
             continue
         spots.append((x, y, r))
-        h = r * rng.uniform(1.9, 2.5)
-        out.append(ring_solid([(0, -0.5), (r, -0.5), (r, 0.3), (0.35, h), (0, h)], 14).rotate((0, 0, rng.uniform(0, 90))).translate((x, y, 0)))
-        if len(out) >= 60:
+        ring = [float(height(np.array(x + r * math.cos(b)), np.array(y + r * math.sin(b)))) for b in np.linspace(0, 6.3, 9)]
+        lo, top = min(ring) - 0.6, float(height(np.array(x), np.array(y)))
+        h, t = r * rng.uniform(2.5, 3.2), top + 0.15         # крона, под ней со стороны склона короткий ствол, снизу 45°
+        out.append(ring_solid([(0, lo), (0.45 * r, lo), (0.45 * r, t - 0.55 * r), (r, t), (0.3, t + h), (0, t + h)], 10).rotate((0, 0, rng.uniform(0, 90))).translate((x, y, 0)))
+        if len(out) >= 120:
             break
     return Manifold.batch_boolean(out, OpType.Add)
 
 
 def base() -> Manifold:
-    m = B.drum(B.letters("КӨКТӨБЕ", 6.9, 5.0, 1.6, 2.2), B.letters("АЛМАТЫ", 6.9, 4.6, 1.6, 2.2)) + (house() + trees()).translate((0, 0, P0)) - socket().translate((0, 0, P0))
+    m = ground() + sign() + trees() + house().translate((0, 0, P0)) - socket().translate((0, 0, P0))
     return max((m - B.bottom("КӨКТӨБЕ")).decompose(), key=lambda c: c.volume())
 
 
-def paint(t: Manifold, a: Manifold, b: Manifold) -> dict[str, tuple[Manifold, str]]:
-    """Те же три детали, разделённые по цветам настоящей башни: для показа и как схема покраски."""
-    x1, x2, x3 = levels()
-    c = math.cos(math.pi / 12)
-    dark = []
-    for r, z, h in ((DECK - 0.15, x1, DK[1]), (POD - 0.15, x2, PD[1]), (POD - 0.15, x3, PD[3])):
-        dark.append(twelve([(0, z + 0.02), (r - 0.07 / c, z + 0.02), (r - 0.07 / c, z + h - 0.02), (0, z + h - 0.02)]))
-    e = x1 + DK[1] + DK[2]
-    dark.append(twelve([(0, e + 0.17), (DECK - 0.55 - 0.06 / c, e + 0.17), (DECK - 0.55 - 0.06 / c, e + 1.1), (0, e + 1.1)]))
-    dark += [twelve([(0, q * M - 1.18), (LOW - 0.07 / c, q * M - 1.18), (LOW - 0.07 / c, q * M + 1.18), (0, q * M + 1.18)]) for q in WINDOWS]
-    core = Manifold.cylinder(400, 2.4, 2.4, 24)
-    dark = Manifold.batch_boolean(dark, OpType.Add) - core
-    ring = lambda q, z, o, h=2.15: ring_solid([(q + 0.3, z - o - 0.1), (q + 3, z - o - 0.1), (q + 3, z + h), (q + 0.3, z + h)], 72)  # noqa: E731
-    e = x1 + sum(DK[1:5]) - 0.12                             # ржаво-бурое: балконы и крыша первой площадки
-    rust = [ring_solid([(HIGH + 0.3, e), (DECK + 2, e), (DECK + 2, e + 1.4), (HIGH + 0.3, e + 1.4)], 72), ring(FOOT, 39.07 * M, 1.2), ring(LOW, 44.0 * M + 1.2, 1.25), ring(LOW, 126.62 * M, 1.25), ring(LOW, 155.5 * M, 1.1),
-            ring(HIGH, 213.0 * M, 1.25), ring(HIGH, 224.5 * M, 1.25),
-            Manifold.cube((1.7, 2.0, 24.2 * M)).translate((-0.85, -HIGH - 2.03, 189.9 * M)).rotate((0, 0, 30))]
-    rust = Manifold.batch_boolean(rust, OpType.Add) - dark
-    slab = lambda lo, hi: ring_solid([(0, lo), (6, lo), (6, hi), (0, hi)], 24)  # noqa: E731
-    grey = Manifold.batch_boolean([slab(BANDS[k], BANDS[k + 1]) for k in range(1, 11, 2)] + [slab(332 * M, 344.0 * M - 1.1), slab(345 * M + 0.7, TOP - 6.0)], OpType.Add)
-    grey -= Manifold.batch_boolean([slab(q * M - 1.3, q * M + 0.72) for q in RINGS], OpType.Add)
-    up = lambda m: m.translate((0, 0, P0))  # noqa: E731
-    wood, top = up(Manifold.batch_boolean([Manifold.cylinder(6, q, q, 20).translate((x, y, 0.02)) for x, y, q in ((*(np.array(t.bounding_box()[:2]) + np.array(t.bounding_box()[3:5])) / 2, (t.bounding_box()[3] - t.bounding_box()[0]) / 2 + 0.28) for t in trees().decompose())], OpType.Add)), up(roofs())
-    return {"tower": (t - dark - rust, "#B3B7B6"), "glass": (t ^ dark, "#2B2420"), "rust": (t ^ rust, "#80503F"), "antenna": (a - grey, "#C2411C"), "antenna_grey": (a ^ grey, "#D5D9DA"),
-            "base": (b - wood - top, "#E9E3D6"), "roof": ((b ^ top) - wood, "#7B4336"), "trees": (b ^ wood, "#46683F")}
-
-
 def build() -> tuple[Manifold, Manifold, Manifold]:
-    """Башня и антенна (z = 0 — верх барабана) и основание (z = 0 — дно)."""
+    """Башня и антенна (z = 0 — вершина горы) и основание (z = 0 — дно)."""
     return B.tidy(tower(), 0.005), B.tidy(antenna(), 0.005), B.tidy(base(), 0.005)
 
 

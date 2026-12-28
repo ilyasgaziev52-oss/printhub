@@ -238,14 +238,14 @@ def socket() -> Manifold:
     return m + ring_solid([(0, BASE - 2.6), (SHELF + 0.07 - 2.6, BASE - 2.6), (SHELF + 0.07, BASE), (SHELF + 0.07, BASE + 5), (0, BASE + 5)], 192)
 
 
-def on_wall(cs: CrossSection, ang: float, h: float = 0.9) -> Manifold:
+def on_wall(cs: CrossSection, ang: float, h: float = 0.9, wall: float = R_DRUM) -> Manifold:
     """Рельеф на барабане: нижние кромки скошены под 45°, печатаются без поддержек."""
     m = cs.extrude(h + 0.6).translate((0, 0, -0.6))
     m ^= m.transform(np.array([[1, 0, 0, 0], [0, 1, 1, 0], [0, 0, 1, 0]], float))      # выступ → сдвиг вверх
     a0 = math.radians(ang)
 
     def f(v):
-        q, a = R_DRUM + v[:, 2], v[:, 0] / R_DRUM + a0
+        q, a = wall + v[:, 2], v[:, 0] / wall + a0
         return np.stack([q * np.sin(a), -q * np.cos(a), v[:, 1]], 1)
     return m.refine_to_length(1.2).warp_batch(f)
 
