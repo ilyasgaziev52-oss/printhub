@@ -87,7 +87,7 @@ CREATE TABLE IF NOT EXISTS queue (
 
 # появились позже таблицы jobs: пластина, задание очереди и что было известно при последней связи с принтером
 JOB_COLUMNS = {"plate": "INTEGER DEFAULT 1", "queue_id": "INTEGER", "seen_at": "REAL", "eta_at": "REAL",
-               "progress": "REAL"}
+               "progress": "REAL", "result": "TEXT DEFAULT ''", "reason": "TEXT DEFAULT ''"}
 
 # каталог: папка; из какой модели получен файл, что это (prepared — исправленная модель, sliced — нарезка),
 # под какую модель принтера и с какими настройками
@@ -103,7 +103,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "depreciation_per_hour": 0.0,
     "telegram_token": "",
     "telegram_chat_id": "",
-    "notify_events": ["finished", "error", "paused", "offline"],
+    "notify_events": ["finished", "error", "paused", "offline", "first_layer"],
     "slicer_path": "",
     "slicer_profiles_dir": "",
     "prusaslicer_path": "",
@@ -391,19 +391,36 @@ class Database:
             return self._all("SELECT * FROM jobs WHERE printer_id=? ORDER BY id DESC LIMIT ?", (printer_id, limit))
         return self._all("SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,))
 
+    def last_job(self, printer_id: str, within_s: float = 86400.0) -> Optional[dict[str, Any]]:
+        """Последняя печать на принтере, если она закончилась недавно."""
+        j = self._one("SELECT id, filename, status, ended_at, result, reason FROM jobs WHERE printer_id=? ORDER BY id DESC LIMIT 1", (printer_id,))
+        return j if j and j["ended_at"] and time.time() - j["ended_at"] < within_s and j["status"] in ("finished", "error", "cancelled") else None
+
+    def rate_job(self, job_id: int, result: str, reason: str) -> bool:
+        return self._exec("UPDATE jobs SET result=?, reason=? WHERE id=? AND status!='printing'", (result, reason, job_id)).rowcount > 0
+
+    def last_verdict(self, library_ids: list[str], printer_ids: list[str]) -> Optional[dict[str, Any]]:
+        """Чем кончилась последняя оценённая печать этой модели на этих принтерах."""
+        if not library_ids or not printer_ids:
+            return None
+        q = lambda v: ",".join("?" * len(v))
+        return self._one(f"SELECT result, reason, ended_at FROM jobs WHERE result!='' AND library_id IN ({q(library_ids)}) "
+                         f"AND printer_id IN ({q(printer_ids)}) ORDER BY id DESC LIMIT 1", (*library_ids, *printer_ids))
+
     def stats(self) -> dict[str, Any]:
         per_printer = self._all(
             "SELECT printer_id, printer_name, COUNT(*) AS jobs, "
-            "SUM(CASE WHEN status='finished' THEN 1 ELSE 0 END) AS finished, "
-            "SUM(CASE WHEN status IN ('error','cancelled') THEN 1 ELSE 0 END) AS failed, "
+            "SUM(CASE WHEN status='finished' AND COALESCE(result,'')!='bad' THEN 1 ELSE 0 END) AS finished, "
+            "SUM(CASE WHEN status IN ('error','cancelled') OR result='bad' THEN 1 ELSE 0 END) AS failed, "
             "COALESCE(SUM(duration_s),0) AS hours_s, COALESCE(SUM(material_g),0) AS material_g, "
             "COALESCE(SUM(material_ml),0) AS material_ml, COALESCE(SUM(cost),0) AS cost "
             "FROM jobs GROUP BY printer_id ORDER BY jobs DESC")
         total = self._one(
-            "SELECT COUNT(*) AS jobs, SUM(CASE WHEN status='finished' THEN 1 ELSE 0 END) AS finished, "
+            "SELECT COUNT(*) AS jobs, SUM(CASE WHEN status='finished' AND COALESCE(result,'')!='bad' THEN 1 ELSE 0 END) AS finished, "
             "COALESCE(SUM(duration_s),0) AS hours_s, COALESCE(SUM(material_g),0) AS material_g, "
             "COALESCE(SUM(material_ml),0) AS material_ml, COALESCE(SUM(cost),0) AS cost FROM jobs") or {}
-        return {"total": total, "per_printer": per_printer}
+        bad = self._all("SELECT printer_name, reason, COUNT(*) AS n FROM jobs WHERE result='bad' GROUP BY printer_name, reason ORDER BY n DESC")
+        return {"total": total, "per_printer": per_printer, "bad": bad}
 
     # ---------------------------------------------------------- очередь
     def list_queue(self, include_done: bool = False) -> list[dict[str, Any]]:

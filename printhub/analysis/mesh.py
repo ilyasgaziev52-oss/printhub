@@ -419,6 +419,49 @@ def place_on_bed(mesh: trimesh.Trimesh, bed_size: Optional[list[float]] = None) 
     return mesh
 
 
+def copy_spots(size: list[float], bed: list[float], gap: float = 6.0, margin: float = 5.0,
+               blocked: Optional[list[tuple[float, float, float, float]]] = None) -> tuple[list[tuple[float, float]], bool]:
+    """Где на столе встанут копии детали size (X, Y): центры мест от середины стола к краям и надо ли повернуть
+    деталь на 90°. blocked — запретные прямоугольники стола (у Bambu X1/P1 — угол для чистки сопла)."""
+    best: tuple[list[tuple[float, float]], bool] = ([], False)
+    for turn in (False, True):
+        w, d = (size[1], size[0]) if turn else (size[0], size[1])
+        fw, fd = bed[0] - 2 * margin, bed[1] - 2 * margin
+        if w > bed[0] or d > bed[1] or w <= 0 or d <= 0:
+            continue
+        nx, ny = max(1, int((fw + gap) // (w + gap))), max(1, int((fd + gap) // (d + gap)))
+        spots = []
+        for i in range(nx):
+            for j in range(ny):
+                x = bed[0] / 2 + (i - (nx - 1) / 2) * (w + gap)
+                y = bed[1] / 2 + (j - (ny - 1) / 2) * (d + gap)
+                if not any(x + w / 2 > b[0] and x - w / 2 < b[2] and y + d / 2 > b[1] and y - d / 2 < b[3] for b in blocked or []):
+                    spots.append((x, y))
+        if len(spots) > len(best[0]):
+            best = (spots, turn)
+    best[0].sort(key=lambda p: (p[0] - bed[0] / 2) ** 2 + (p[1] - bed[1] / 2) ** 2)
+    return best
+
+
+def make_copies(mesh: trimesh.Trimesh, n: int, bed: list[float], gap: float = 6.0,
+                blocked: Optional[list[tuple[float, float, float, float]]] = None) -> trimesh.Trimesh:
+    """n копий детали на одном столе. Не помещаются — ValueError с тем, сколько войдёт."""
+    spots, turn = copy_spots([float(v) for v in mesh.extents[:2]], bed, gap, blocked=blocked)
+    if len(spots) < n:
+        raise ValueError(f"на стол войдёт {len(spots)} шт., а нужно {n}")
+    m = mesh.copy()
+    if turn:
+        rotate_mesh(m, z=90)
+    lo, hi = m.bounds
+    m.apply_translation([-(lo[0] + hi[0]) / 2, -(lo[1] + hi[1]) / 2, -lo[2]])
+    parts = []
+    for x, y in spots[:n]:
+        c = m.copy()
+        c.apply_translation([x, y, 0])
+        parts.append(c)
+    return trimesh.util.concatenate(parts)
+
+
 def scale_mesh(mesh: trimesh.Trimesh, factor: float | list[float]) -> trimesh.Trimesh:
     f = np.array(factor if isinstance(factor, (list, tuple)) else [factor] * 3, dtype=float)
     if np.any(f <= 0):

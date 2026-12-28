@@ -416,8 +416,46 @@ def _compatible(path: str) -> list[str]:
     return comp if isinstance(comp, list) else []
 
 
+# качество: какие профили искать (по порядку) и что поменять в обычном профиле, если таких нет
+QUALITY = {
+    "standard": (("0.20mm standard", "0.20mm"), {}),
+    "fast": (("0.24mm draft", "0.28mm extra draft", "0.25mm draft", "0.24mm", "0.28mm"), {"layer_height": "0.28"}),
+    "fine": (("0.12mm fine", "0.12mm high quality", "0.16mm optimal", "0.12mm", "0.16mm"), {"layer_height": "0.12"}),
+    "strong": (("0.20mm strength",), {"wall_loops": "5", "sparse_infill_density": "25%"}),
+}
+QUALITY_NAME = {"fast": "быстро", "fine": "красиво", "strong": "прочно"}
+
+
+def pick_process(procs: list[dict[str, Any]], quality: str = "standard") -> tuple[Optional[dict[str, Any]], dict[str, str]]:
+    """(профиль печати, поправки к нему) для выбранного качества."""
+    names, instead = QUALITY.get(quality) or QUALITY["standard"]
+    for want in names:
+        for p in procs:
+            if p["name"].lower().startswith(want):
+                return p, {}
+    if quality != "standard":
+        base, _ = pick_process(procs)
+        return base, dict(instead)
+    return (procs[0] if procs else None), {}
+
+
+def exclude_areas(machine: dict[str, Any]) -> list[tuple[float, float, float, float]]:
+    """Запретные места стола из профиля принтера (bed_exclude_area), прямоугольники x0, y0, x1, y1."""
+    pts = []
+    for s in machine.get("bed_exclude_area") or []:
+        m = re.fullmatch(r"\s*(-?[\d.]+)x(-?[\d.]+)\s*", str(s))
+        if m:
+            pts.append((float(m.group(1)), float(m.group(2))))
+    out = []
+    for i in range(0, len(pts) - 3, 4):
+        xs, ys = [p[0] for p in pts[i:i + 4]], [p[1] for p in pts[i:i + 4]]
+        if max(xs) > min(xs) and max(ys) > min(ys):
+            out.append((min(xs), min(ys), max(xs), max(ys)))
+    return out
+
+
 def auto_profiles(slicer_path: str, profiles_dir: str, printer_model: str,
-                  material: str = "PLA") -> dict[str, Any]:
+                  material: str = "PLA", quality: str = "standard") -> dict[str, Any]:
     """Подбирает профили принтера, печати и филамента по названию модели принтера."""
     prof = list_profiles(slicer_path, profiles_dir)
     if prof.get("error") and not prof["machines"]:
@@ -438,9 +476,7 @@ def auto_profiles(slicer_path: str, profiles_dir: str, printer_model: str,
         return {"error": f"Не найден профиль принтера для «{printer_model}» — выберите вручную"}
     mname = machine["name"]
     procs = [p for p in prof["processes"] if mname in _compatible(p["path"])]
-    process = (next((p for p in procs if "0.20mm standard" in p["name"].lower()), None)
-               or next((p for p in procs if "0.20mm" in p["name"].lower()), None)
-               or (procs[0] if procs else None))
+    process, tweak = pick_process(procs, quality)
     if process is None:
         return {"error": f"Не найден профиль печати для «{mname}» — выберите вручную"}
     mat = material.upper()
@@ -450,16 +486,17 @@ def auto_profiles(slicer_path: str, profiles_dir: str, printer_model: str,
     filament = (next((f for f in pick if "basic" in f["name"].lower() or "generic" in f["name"].lower()), None)
                 or (pick[0] if pick else None))
     bed = "Textured PEI Plate" if printer_model.lower().startswith("bambu") else ""
-    return {"machine": machine, "process": process, "filament": filament, "bed_type": bed}
+    return {"machine": machine, "process": process, "filament": filament, "bed_type": bed, "overrides": tweak}
 
 
-def slicer_for(slicer_path: str, profiles_dir: str, printer_model: str, material: str = "PLA") -> dict[str, Any]:
+def slicer_for(slicer_path: str, profiles_dir: str, printer_model: str, material: str = "PLA",
+               quality: str = "standard") -> dict[str, Any]:
     """Слайсер, который знает этот принтер: сначала выбранный в настройках, потом остальные установленные
     (Bambu Studio не знает Elegoo Centauri, а OrcaSlicer знает). Ответ auto_profiles + slicer, profiles_dir."""
     first: Optional[dict[str, Any]] = None
     tries = [(slicer_path, profiles_dir)] + [(x["path"], "") for x in find_slicers(slicer_path)]
     for path, folder in dict.fromkeys(tries):
-        prof = {**auto_profiles(path, folder, printer_model, material), "slicer": path, "profiles_dir": folder}
+        prof = {**auto_profiles(path, folder, printer_model, material, quality), "slicer": path, "profiles_dir": folder}
         if not prof.get("error"):
             return prof
         first = first or prof

@@ -424,6 +424,27 @@ function noteHtml(id, m) {
   return `<details class="pc-note" ${S.noteOpen.has(id) ? 'open' : ''}><summary>⚠ ${short}</summary><div class="pc-note-pop">${esc(m)}</div></details>`;
 }
 
+/** «Как напечаталось?» — после печати, пока не ответили. По ответам программа поправит настройки в следующий раз. */
+function rateHtml(p, active) {
+  const j = p.last_job;
+  if (!j || active || j.result || j.status === 'cancelled') return '';
+  return `<div class="rate"><span class="small">${j.status === 'error' ? 'Что случилось с печатью?' : 'Как напечаталось?'}</span>
+    <button class="btn small" data-rate="good" data-job="${j.id}">👍 Хорошо</button><button class="btn small" data-rate="bad" data-job="${j.id}">👎 Брак</button></div>`;
+}
+async function rateJob(id, result, done) {
+  const save = async (reason = '') => {
+    if (!await guard(() => api(`/jobs/${id}/result`, { method: 'POST', json: { result, reason } }), result === 'bad' ? 'Записал. Учту в следующий раз' : result ? 'Отлично!' : 'Оценка снята')) return false;
+    if (done) done(); else refreshPrinters();
+    return true;
+  };
+  if (result !== 'bad') { save(); return; }
+  const list = await guard(() => api('/reasons'));
+  if (!list) return;
+  const m = modal('Что пошло не так?', `<div class="aw-list">${list.map((x) => `<button class="aw-card reason" data-r="${x.id}"><span class="aw-txt"><b>${esc(x.text[0].toUpperCase() + x.text.slice(1))}</b>
+    ${x.tip ? `<span class="small muted">В следующий раз ${esc(x.tip)}</span>` : ''}</span></button>`).join('')}</div>`);
+  $$('[data-r]', m.el).forEach((b) => { b.onclick = async () => { if (await save(b.dataset.r)) m.close(); }; });
+}
+
 /** Заменить разметку, только если она изменилась — DOM под курсором остаётся на месте. */
 function setHtml(el, html) { if (el && el.__html !== html) { el.innerHTML = html; el.__html = html; } }
 
@@ -463,12 +484,14 @@ function updatePrinterCard(id) {
       <div class="progress"><div style="width:${progress ?? 0}%"></div></div>
       ${file ? `<div class="pc-file" title="${esc(st.filename)}">${esc(file)}</div>` : ''}`
       : state === 'offline' ? '' : `<div class="pc-idle muted">${state === 'idle' ? 'Свободен, можно печатать' : esc(STATE_RU[state] || state)}</div>`}
+    ${rateHtml(p, active)}
     <div class="pc-chips">${tchip('nozzle', '🔥')}${tchip('bed', '▭')}${tchip('chamber', '◫')}
       ${activeMat ? `<span class="pc-chip"><span class="swatch" style="background:${esc(activeMat.color || '#888')}"></span>${esc(activeMat.type || activeMat.name || '')}</span>` : ''}
       ${queueCount ? `<span class="pc-chip">в очереди: ${queueCount}</span>` : ''}</div>
     ${st.error ? `<div class="msg err">⚠ ${esc(st.error)}</div>` : ''}
     ${state === 'offline' && p.last_error ? `<div class="msg err small">${esc(p.last_error.replace(/^\w+(Error|Exception): /, ''))}</div>
       ${SECRET[cfg.kind] && /код доступа|401|ключ/i.test(p.last_error) ? '<button class="btn small primary pc-code" data-newcode>🔑 Вписать новый код</button>' : ''}` : ''}`);
+  $$('[data-rate]', card).forEach((b) => { b.onclick = () => rateJob(+b.dataset.job, b.dataset.rate); });
   if ($('[data-newcode]', card)) $('[data-newcode]', card).onclick = () => newCode(id);
 
   const kv = [];
@@ -1583,6 +1606,7 @@ function prepOpts(raw = false) {
   return po;
 }
 
+const QUALITIES = [['fast', 'Быстро', 'черновик'], ['standard', 'Обычно', 'слой 0,2'], ['fine', 'Красиво', 'тонкий слой'], ['strong', 'Прочно', 'толще стенки']];
 const TARGET_TXT = { ready: ['idle', 'готов к печати'], slice: ['printing', 'нарежется сам'], other: ['paused', 'другой принтер'], no: ['offline', 'нельзя'] };
 /** Печать из каталога на любом принтере (или сразу на нескольких). prefer — какой отметить сразу. */
 async function sendDialog(id, prefer = '') {
@@ -1608,8 +1632,12 @@ async function sendDialog(id, prefer = '') {
         <span class="aw-txt"><b>${esc(c.name)}</b><span class="small muted">${esc(STATE_RU[p.status?.state] || '')}${busy(p) && p.status.remaining_s ? `, ещё ${fmtDur(p.status.remaining_s)}` : ''}${x.why ? ` · ${esc(x.why)}` : ''}</span></span>
         <span class="badge ${cls}">${txt}</span></label>`; }).join('')}</div>
     <div class="form form-2" style="margin-top:14px">
+      <div class="field">Сколько штук<span class="qty"><button type="button" class="btn" data-q="-1" aria-label="Меньше">−</button><input name="qty" type="number" min="1" max="1000" value="1" inputmode="numeric" aria-label="Сколько штук"><button type="button" class="btn" data-q="1" aria-label="Больше">+</button></span></div>
       <label class="field">Чем печатаем<select name="material"><option value="">не учитывать на складе</option>${stock.map((x) => `<option value="${x.id}">${esc(x.name)} · ${esc(x.type)} · ${fmtNum(x.remaining_g, 0)} г</option>`).join('')}</select></label>
       ${plates.length > 1 ? `<label class="field">Пластина<select name="plate">${plates.map((p) => `<option value="${p.index}">№${p.index} · ${fmtDur(p.prediction_s)} · ${fmtNum(p.weight_g, 1)} г</option>`).join('')}</select></label>` : ''}</div>
+    <div id="send-quality" class="hidden"><div class="field" style="margin-top:12px">Качество<div class="seg q-seg">${QUALITIES.map(([k, n, s]) => `<button type="button" data-quality="${k}"><b>${n}</b><span class="small muted">${s}</span></button>`).join('')}</div></div>
+      <label class="field" style="margin-top:12px;max-width:260px">Заполнение<select name="infill"><option value="">как обычно для этого качества</option>${[10, 15, 25, 40, 60, 100].map((v) => `<option value="${v}">${v}%${v === 100 ? ', монолит' : ''}</option>`).join('')}</select></label></div>
+    <div id="send-plan" class="small"></div>
     <details class="aw-more"><summary>Параметры запуска</summary><div class="checks" style="margin-top:6px">
       <label data-for="bambu"><input type="checkbox" name="use_ams" checked> AMS</label>
       <label data-for="any"><input type="checkbox" name="bed_leveling" checked> Выравнивание стола</label>
@@ -1621,7 +1649,35 @@ async function sendDialog(id, prefer = '') {
   const f = m.el, out = $('.aw-res', f), g = (n) => $(`[name="${n}"]`, f);
   const chosen = () => $$('.send-list input:checked', f).map((x) => S.printers[x.value]).filter(Boolean);
   // материал — тот, что сейчас заправлен в первый выбранный принтер
-  let touched = false;
+  let touched = false, plan = null, planTimer, planSeq = 0;
+  let quality = localStorageGet('quality') || 'standard';
+  const drawQuality = () => $$('[data-quality]', f).forEach((x) => x.classList.toggle('active', x.dataset.quality === quality));
+  $$('[data-quality]', f).forEach((x) => { x.onclick = () => { quality = x.dataset.quality; localStorageSet('quality', quality); drawQuality(); upd(); }; });
+  drawQuality();
+  const qty = () => Math.max(1, Math.min(1000, Math.round(+g('qty').value) || 1));
+  $$('[data-q]', f).forEach((x) => { x.onclick = () => { g('qty').value = Math.max(1, qty() + +x.dataset.q); upd(); }; });
+  g('qty').oninput = () => upd();
+  g('infill').onchange = () => upd();
+  const cuts = (pp) => !!tg_.source_id && (T[pp.config.id].mode === 'slice' || qty() > 1);      // нарезка будет наша — качество выбираем мы
+  const body = (action) => ({ action, qty: qty(), printers: chosen().map((pp) => ({ printer_id: pp.config.id, options: opts(pp) })), ...common() });
+  /** Как тираж разложится по столам. Считает сервер: сколько штук входит на стол, зависит от положения детали. */
+  function askPlan() {
+    clearTimeout(planTimer);
+    const el = $('#send-plan', f), seq = ++planSeq;
+    plan = null;
+    if (qty() < 2 || !chosen().length) { el.innerHTML = ''; return; }
+    el.innerHTML = '<div class="aw-wait" style="margin-top:12px"><span class="spin"></span> Считаю, сколько войдёт на стол…</div>';
+    planTimer = setTimeout(async () => {
+      const x = await api(`/library/${id}/batch`, { method: 'POST', json: body('plan') }).catch((e) => ({ error: e.message }));
+      if (seq !== planSeq || !el.isConnected) return;
+      if (x.error) { el.innerHTML = `<div class="aw-bad" style="margin-top:12px">${esc(x.error)}</div>`; return; }
+      plan = x.plan;
+      const by = {};
+      plan.forEach((y) => { (by[y.name] = by[y.name] || []).push(y.copies); });
+      el.innerHTML = `<div class="plan">${Object.entries(by).map(([n, a]) => `<div><b>${esc(n)}</b>: ${a.map((c) => `${c} шт.`).join(' → ')}</div>`).join('')}
+        ${plan.length > Object.keys(by).length ? '<div class="muted">Первый стол сейчас, остальные встанут в очередь: каждый начнётся, когда вы нажмёте «Стол очищен» на карточке принтера.</div>' : ''}</div>`;
+    }, 350);
+  }
   g('material').onchange = () => { touched = true; upd(); };
   const loaded = (p) => { const s = (p.status?.materials || []); const a = s.find((x) => x.active) || (s.length === 1 ? s[0] : null); return a ? (a.type || '').toUpperCase() : ''; };
   const matType = () => { const x = stock.find((y) => y.id === +g('material').value); return x ? (x.type || '').toUpperCase() : ''; };
@@ -1630,26 +1686,31 @@ async function sendDialog(id, prefer = '') {
     if (!touched && ps.length) { const x = stock.find((y) => (y.type || '').toUpperCase() === loaded(ps[0])); g('material').value = x ? x.id : ''; }
     const has = (k) => ps.some((p) => k.includes(p.config.kind));
     $$('[data-for]', f).forEach((el) => el.classList.toggle('hidden', el.dataset.for === 'bambu' ? !has(['bambu']) : !has(['bambu', 'elegoo_sdcp', 'elegoo_cc2', 'anycubic_lan'])));
+    $('#send-quality', f).classList.toggle('hidden', !ps.some((p) => cuts(p) && p.config.technology !== 'resin'));
+    askPlan();
     const notes = [];
+    ps.forEach((p) => { const b = T[p.config.id].last_bad; if (b) notes.push([b.fix ? 'good' : 'warn', `В прошлый раз на «${p.config.name}» эта модель ${b.text === 'сломалась' || b.text.startsWith('отлип') || b.text === 'провисло' ? '' : 'не удалась: '}${b.text}. Теперь ${b.tip}.`]); });
     ps.filter((p) => T[p.config.id].mode === 'slice' && !T[p.config.id].made).forEach((p) => notes.push(['good', `Для «${p.config.name}» сначала нарежу модель, обычно это пара минут. В следующий раз возьму готовое.`]));
     ps.filter((p) => T[p.config.id].mode === 'other').forEach((p) => notes.push(['bad', `Файл нарезан под другой принтер, для «${p.config.name}» это может быть опасно. Добавьте в каталог исходную модель (STL или 3MF): нарежу под него.`]));
     ps.filter(busy).forEach((p) => notes.push(['warn', `«${p.config.name}» печатает: можно поставить в очередь.`]));
     ps.filter(off).forEach((p) => notes.push(['warn', `«${p.config.name}» не в сети: можно поставить в очередь.`]));
     const want = matType();
     ps.forEach((p) => { const now = loaded(p); if (want && now && !now.startsWith(want) && !want.startsWith(now)) notes.push(['warn', `В «${p.config.name}» сейчас ${now}, а выбран ${want}.`]); });
-    const x = stock.find((y) => y.id === +g('material').value), need = (it.summary?.material_g || 0) * ps.length;
+    const x = stock.find((y) => y.id === +g('material').value), need = (it.summary?.material_g || 0) * Math.max(qty(), ps.length);
     if (x && need && x.remaining_g < need) notes.push(['warn', `Материала может не хватить: нужно около ${fmtNum(need, 0)} г, на складе ${fmtNum(x.remaining_g, 0)} г.`]);
     out.innerHTML = notes.map(([k, s]) => `<div class="aw-${k}" style="font-weight:400">${esc(s)}</div>`).join('');
     const free = ps.filter((p) => !busy(p) && !off(p) && T[p.config.id].can_start);
     $('#go', f).disabled = !ps.length || free.length !== ps.length;
     $('#go', f).textContent = ps.length > 1 ? `▶ Напечатать на ${ps.length}` : '▶ Напечатать';
     $('#to-queue', f).disabled = !ps.length;
-    $('#upload-only', f).disabled = !ps.length || ps.some(off);
+    $('#upload-only', f).disabled = !ps.length || ps.some(off) || qty() > 1;
   }
   $$('.send-list input', f).forEach((x) => { x.onchange = upd; });
   upd();
   const opts = (p) => {
-    const k = p.config.kind, c = (n) => g(n).checked, prep = { ...prepOpts() };
+    const k = p.config.kind, c = (n) => g(n).checked, prep = { ...prepOpts() }, bad = T[p.config.id].last_bad;
+    if (p.config.technology !== 'resin') { prep.quality = quality; if (g('infill').value) prep.infill = +g('infill').value; }
+    if (bad && bad.fix) prep.fix = [bad.fix];
     if (matType()) prep.material = matType();
     const o = k === 'bambu' ? { use_ams: c('use_ams'), bed_leveling: c('bed_leveling'), flow_cali: c('flow_cali'), timelapse: c('timelapse') }
       : ['elegoo_sdcp', 'elegoo_cc2'].includes(k) ? { calibration: c('bed_leveling'), timelapse: c('timelapse') }
@@ -1661,17 +1722,17 @@ async function sendDialog(id, prefer = '') {
     const ps = chosen(), risky = ps.filter((p) => T[p.config.id].mode === 'other').map((p) => p.config.name);
     if (risky.length && !confirmBox(`Файл нарезан под другой принтер. Всё равно отправить на «${risky.join('», «')}»?`)) return;
     if (start && !confirmBox(`Стол свободен и материал заправлен: ${ps.map((p) => p.config.name).join(', ')}? Запустить печать?`)) return;
-    let ok = 0;
-    for (const p of ps) if (await guard(() => api(`/library/${id}/send`, { method: 'POST', json: { printer_id: p.config.id, start, options: opts(p), ...common() } }))) ok += 1;
-    if (ok) { m.close(); toast('Принято. Ход подготовки и загрузки виден на карточке принтера'); setTab('printers'); }
+    const x = await guard(() => api(`/library/${id}/batch`, { method: 'POST', json: body(start ? 'start' : 'upload') }));
+    if (!x) return;
+    const bad = x.plan.filter((y) => y.error);
+    bad.forEach((y) => toast(`${y.name}: ${y.error}`, 'error', 10000));
+    if (bad.length < x.plan.length) { m.close(); toast('Принято. Ход подготовки и загрузки виден на карточке принтера'); setTab('printers'); }
   };
   $('#go', f).onclick = () => send(true);
   $('#upload-only', f).onclick = () => send(false);
   $('#to-queue', f).onclick = async () => {
-    const c = common();
-    let ok = 0;
-    for (const p of chosen()) if (await guard(() => api('/queue', { method: 'POST', json: { library_id: id, printer_id: p.config.id, plate: c.plate, options: { ...opts(p), material_id: c.material_id }, auto_start: false } }))) ok += 1;
-    if (ok) { m.close(); toast(`В очереди: ${ok}`, 'ok'); }
+    const x = await guard(() => api(`/library/${id}/batch`, { method: 'POST', json: body('queue') }));
+    if (x) { m.close(); toast(`В очереди: ${x.plan.length} ${plural(x.plan.length, 'задание', 'задания', 'заданий')}`, 'ok'); }
   };
 }
 
@@ -2076,6 +2137,11 @@ async function renderCalc() {
 }
 
 // ------------------------------------------------------------------ очередь
+function prepLabel(o) {
+  const q = (o || {}).prep || {}, name = (QUALITIES.find(([k]) => k === q.quality && k !== 'standard') || [])[1];
+  const s = [q.copies > 1 ? `${q.copies} шт.` : '', name ? name.toLowerCase() : ''].filter(Boolean).join(', ');
+  return s ? ` <span class="badge">${s}</span>` : '';
+}
 async function renderQueue() {
   const [q, items] = await Promise.all([api('/queue'), api('/library')]);
   const printers = S.order.map((id) => S.printers[id]).filter(Boolean);
@@ -2088,7 +2154,7 @@ async function renderQueue() {
       <button class="btn primary" id="q-add" ${printable.length ? '' : 'disabled'}>Добавить</button></div>
       <p class="small muted">Автозапуск срабатывает, только когда вы нажмёте «Стол очищен» на карточке принтера: программа не знает, сняли ли деталь со стола. «Любой подходящий» — свободный принтер той модели, под которую нарезан файл.</p></div>
     <div class="panel">${q.length ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>Файл</th><th>Принтер</th><th class="num">Время</th><th>Статус</th><th>Авто</th><th></th></tr></thead><tbody>
-      ${q.map((x, i) => `<tr><td>${i + 1}</td><td>${esc(x.filename)}${x.plate > 1 ? ` <span class="small muted">пластина ${x.plate}</span>` : ''}</td>
+      ${q.map((x, i) => `<tr><td>${i + 1}</td><td>${esc(x.filename)}${prepLabel(x.options)}${x.plate > 1 ? ` <span class="small muted">пластина ${x.plate}</span>` : ''}</td>
         <td><select data-printer="${x.id}"><option value="">— любой —</option>${printers.map((p) => `<option value="${p.config.id}" ${p.config.id === x.printer_id ? 'selected' : ''}>${esc(p.config.name)}</option>`).join('')}</select></td>
         <td class="num">${fmtDur(x.summary.time_s)}</td><td class="small">${esc({ queued: 'ожидает', uploading: 'загрузка', uploaded: 'загружено', started: 'запущено', failed: 'ошибка' }[x.status] || x.status)}${x.message ? `<div class="muted">${esc(x.message)}</div>` : ''}</td>
         <td><input type="checkbox" data-auto="${x.id}" ${x.auto_start ? 'checked' : ''}></td>
@@ -2124,7 +2190,8 @@ async function renderQueue() {
 
 // ------------------------------------------------------------------ история
 async function renderHistory() {
-  const [jobs, stats] = await Promise.all([api('/jobs'), api('/stats')]);
+  const [jobs, stats, reasons] = await Promise.all([api('/jobs'), api('/stats'), api('/reasons')]);
+  const why = Object.fromEntries(reasons.map((x) => [x.id, x.text]));
   const t = stats.total || {};
   const STATUS = { printing: 'печатается', finished: '✓ готово', cancelled: 'отменено', error: '✗ ошибка' };
   view('jobs-h').innerHTML = `<h2>История и статистика</h2>
@@ -2137,10 +2204,17 @@ async function renderHistory() {
       <div class="stat"><span class="v">${money(t.cost || 0)}</span><span class="l">себестоимость</span></div></div></div>
     ${stats.per_printer.length ? `<div class="panel"><h3>По принтерам</h3><div class="table-wrap"><table><thead><tr><th>Принтер</th><th class="num">Заданий</th><th class="num">Успешно</th><th class="num">Сбоев</th><th class="num">Часы</th><th class="num">Материал</th><th class="num">Стоимость</th></tr></thead><tbody>
       ${stats.per_printer.map((p) => `<tr><td>${esc(p.printer_name)}</td><td class="num">${p.jobs}</td><td class="num">${p.finished}</td><td class="num">${p.failed}</td><td class="num">${fmtNum(p.hours_s / 3600, 1)}</td><td class="num">${p.material_ml ? fmtNum(p.material_ml, 0) + ' мл' : fmtNum(p.material_g, 0) + ' г'}</td><td class="num">${money(p.cost)}</td></tr>`).join('')}</tbody></table></div></div>` : ''}
+    ${(stats.bad || []).length ? `<div class="panel"><h3>Причины брака</h3>${stats.bad.map((x) => `<div class="ck-item warning"><span class="aw-txt"><b>${esc(why[x.reason] || 'не указана')}</b><span class="small muted">${esc(x.printer_name)}</span></span><span class="badge">${x.n}</span></div>`).join('')}</div>` : ''}
     <div class="panel"><h3>Задания</h3>${jobs.length ? `<div class="table-wrap"><table><thead><tr><th>Начало</th><th>Принтер</th><th>Файл</th><th>Статус</th><th class="num">Длительность</th><th class="num">Материал</th><th class="num">Стоимость</th></tr></thead><tbody>
-      ${jobs.map((j) => `<tr><td class="small">${fmtDate(j.started_at)}</td><td>${esc(j.printer_name)}</td><td style="overflow-wrap:anywhere">${esc(j.filename)}</td><td class="small">${STATUS[j.status] || esc(j.status)}</td>
+      ${jobs.map((j) => `<tr><td class="small">${fmtDate(j.started_at)}</td><td>${esc(j.printer_name)}</td><td style="overflow-wrap:anywhere">${esc(j.filename)}</td><td class="small">${j.result === 'bad' ? `<span style="color:var(--err)">✗ брак${why[j.reason] ? `: ${esc(why[j.reason])}` : ''}</span>` : `${STATUS[j.status] || esc(j.status)}${j.result === 'good' ? ' 👍' : ''}`}
+          ${j.status !== 'printing' ? `<button class="btn small rate-h" data-hrate="${j.id}" title="${j.result ? 'Изменить оценку' : 'Как напечаталось?'}">${j.result === 'bad' ? '↺' : '👎'}</button>` : ''}</td>
         <td class="num">${fmtDur(j.duration_s ?? (Date.now() / 1000 - j.started_at))}</td><td class="num">${j.material_ml ? fmtNum(j.material_ml, 1) + ' мл' : j.material_g ? fmtNum(j.material_g, 1) + ' г' : '—'}</td><td class="num">${j.cost != null ? money(j.cost) : '—'}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">Пока ничего не печаталось</div>'}</div>`;
 }
+
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-hrate]');
+  if (b) rateJob(+b.dataset.hrate, b.textContent.trim() === '↺' ? '' : 'bad', renderHistory);
+});
 
 // ------------------------------------------------------------------ материалы
 async function renderMaterials() {
@@ -2261,7 +2335,7 @@ async function renderSettings() {
     <div class="panel"><h3>Уведомления в Telegram</h3><div class="form">
       <label class="field">Токен бота (от @BotFather)<input name="telegram_token" value="${esc(s.telegram_token)}"></label>
       <label class="field">Chat ID<input name="telegram_chat_id" value="${esc(s.telegram_chat_id)}"></label></div>
-      <div class="row" style="margin-top:8px">${[['finished', 'завершение'], ['error', 'ошибка'], ['paused', 'пауза'], ['cancelled', 'отмена'], ['offline', 'потеря связи при печати']].map(([k, v]) => `<label class="row small"><input type="checkbox" data-ev="${k}" ${ev.has(k) ? 'checked' : ''}> ${v}</label>`).join('')}</div>
+      <div class="row" style="margin-top:8px">${[['finished', 'завершение'], ['error', 'ошибка'], ['paused', 'пауза'], ['cancelled', 'отмена'], ['offline', 'потеря связи при печати'], ['first_layer', 'снимок первого слоя (если есть камера)']].map(([k, v]) => `<label class="row small"><input type="checkbox" data-ev="${k}" ${ev.has(k) ? 'checked' : ''}> ${v}</label>`).join('')}</div>
       <div class="row" style="margin-top:8px"><button class="btn" id="tg-test">Отправить тест</button></div></div>
   </div><div>
     <div class="panel"><h3>Слайсер</h3><div class="form" style="grid-template-columns:1fr">
