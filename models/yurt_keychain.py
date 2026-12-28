@@ -535,6 +535,8 @@ def main() -> None:
     trimesh.util.concatenate([to_trimesh(shell), loose]).export(out / "yurt_felt_with_supports.stl")
     if os.environ.get("BAMBU_CLI"):
         bambu(out, to_trimesh(core), to_trimesh(shell), loose)
+        bambu_batch(out, "Низ", to_trimesh(core), None, "#00AFCA")
+        bambu_batch(out, "Верх", to_trimesh(shell), loose, "#F3EFE3")
 
 
 def bambu(out: Path, core: trimesh.Trimesh, felt: trimesh.Trimesh, loose: trimesh.Trimesh) -> None:
@@ -563,6 +565,29 @@ def bambu(out: Path, core: trimesh.Trimesh, felt: trimesh.Trimesh, loose: trimes
                         "0.12mm Fine @BBL A1", "Bambu PLA Basic @BBL A1", sliced_dst=out / "yurt_bambu_A1.gcode.3mf")
     for p in rep:
         print(f"пластина {p['plate']}: {p['time_s'] // 60} мин, {p['weight_g']} г, высота {p['max_z']} мм")
+
+
+def bambu_batch(out: Path, name: str, part: trimesh.Trimesh, loose: trimesh.Trimesh | None, color: str, n: int = 10) -> None:
+    """Проект Bambu A2L: n одинаковых деталей на одном столе. Низ и верх — разные файлы, каждый под свой принтер и цвет."""
+    from bambu_project import build as build_project
+    from sulzer_pump import write_3mf
+    turn = trimesh.transformations.rotation_matrix(math.pi / 4, (0, 0, 1))
+    turn[2, 3] = -part.bounds[0][2]
+    bodies = [(name, part.copy())] + ([("Съёмные вставки", loose.copy())] if loose is not None else [])
+    for _, t in bodies:
+        t.apply_transform(turn)
+    cols, step = 4, 58.0                                     # между деталями около 18 мм; помещается и на стол 256 мм
+    rows = [min(cols, n - k) for k in range(0, n, cols)]
+    spots = [((c - (m - 1) / 2) * step, ((len(rows) - 1) / 2 - r) * step) for r, m in enumerate(rows) for c in range(m)]
+    write_3mf(out / f"{name}_g.3mf", [(f"{name} {i + 1}", bodies, (60.0 * i, 0.0)) for i in range(n)], "Yurt")
+    spec = {"colors": [color], "bed": (330, 320), "bed_type": "Textured PEI Plate", "plate_names": {"1": f"{name}, {n} шт."},
+            "process_overrides": {"wall_loops": "4", "sparse_infill_density": "25%", "seam_position": "back", "wall_generator": "arachne",
+                                  "outer_wall_speed": "80", "enable_support": "0"},
+            "objects": [{"name": f"{name} {i + 1}", "plate": 1, "offset": q, "height": float(np.ptp(bodies[0][1].bounds[:, 2])),
+                         "parts": [{"name": b, "filament": 1} for b, _ in bodies]} for i, q in enumerate(spots)]}
+    for p in build_project(out / f"{name}_g.3mf", out / f"{name}_{n}_A2L.3mf", spec, os.environ["BAMBU_CLI"].split(), "Bambu Lab A2L 0.4 nozzle",
+                           "0.12mm High Quality @BBL A2L", "Bambu PLA Basic @BBL A2L 0.4 nozzle", sliced_dst=out / f"{name}_{n}_A2L.gcode.3mf"):
+        print(f"{name}, {n} шт.: {p['time_s'] // 60} мин, {p['weight_g']} г, высота {p['max_z']} мм")
 
 
 if __name__ == "__main__":
