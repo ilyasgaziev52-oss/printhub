@@ -1,4 +1,4 @@
-"""Брелок «Казахская юрта»: две детали из PLA двух цветов, собирается без клея.
+"""Брелок «Казахская юрта» из PLA двух цветов, собирается без клея. Войлок — одной деталью со вставками или из двух (split_felt) без вставок.
 
   * ядро (голубое) — пол с витым кантом, двустворчатая дверь, три объёмных панно (орнаменты слева и справа,
     солнце с беркутом сзади), птицы на скатах крыши и шанырак; дуги шанырака — ушко для кольца;
@@ -437,6 +437,38 @@ def door_roll() -> Manifold:
     return m if m.volume() > 0 else Manifold()
 
 
+Z_CUT = 14.9               # разъём войлока под самым карнизом: шов не виден
+
+
+def split_felt(shell: Manifold) -> tuple[Manifold, Manifold]:
+    """Войлок из двух деталей без вставок: стены печатаются вверх ногами (арки и дверь не нависают), купол стоит на плоском дне.
+    Ядро то же самое. Стены держат защёлки у пола, купол — рёбрышки на внутренних ножках: они входят в карманы ядра с натягом 0,08 мм."""
+    walls = shell.trim_by_plane((0, 0, -1), -Z_CUT)
+    walls = max((walls - Manifold.cylinder(40, 15.9, 15.9, 120)).decompose(), key=lambda q: q.volume())       # без ножек купола
+    z, y, r = DOOR_Z + 1.75, 18.3, 1.35                      # рулон над дверью: сверху скат 45°, чтобы встал на стол перевёрнутым
+    top = Manifold()
+    for q, x0, x1 in ((r, -5.7, 5.7), (1.22 * r, -3.7, -2.7), (1.22 * r, 2.7, 3.7)):
+        roof = poly([(-0.707 * q, 0.707 * q), (0, 0), (0.707 * q, 0.707 * q), (0, 1.414 * q)]).extrude(x1 - x0).translate((0, 0, x0))
+        top += roof.transform(np.array([[0, 0, 1, 0], [-1, 0, 0, -y], [0, 1, 0, z]], float)) if roof.volume() > 0 else Manifold()
+    walls += top.trim_by_plane((0, 0, -1), -Z_CUT)
+    dome_ = shell.trim_by_plane((0, 0, 1), Z_CUT)
+    plan = (dome_.slice(Z_CUT + 0.05) ^ disc(0, 0, 15.6, 120)).decompose()
+    ribs = []
+    for leg in plan:                                         # по два рёбрышка на ножку, с боков
+        if leg.area() < 3:
+            continue
+        c = max(leg.to_polygons(), key=len)
+        a = np.arctan2(c[:, 1], c[:, 0])
+        mid = math.atan2(c[:, 1].mean(), c[:, 0].mean())
+        off = (a - mid + math.pi) % (2 * math.pi) - math.pi
+        rad = np.hypot(c[:, 0], c[:, 1])
+        for k in (np.argmax(off * rad), np.argmin(off * rad)):
+            q = c[k] + (c.mean(0) - c[k]) / np.linalg.norm(c.mean(0) - c[k]) * 0.27
+            ribs.append(ring_solid([(0, 0), (0.35, 0), (0.55, 0.5), (0.55, 4.0), (0.2, 4.6), (0, 4.6)], 24).translate((q[0], q[1], Z_CUT)))
+    dome_ += Manifold.batch_boolean(ribs, OpType.Add) ^ dome_solid(-1.0)
+    return tidy(walls), tidy(dome_)
+
+
 def felt_supports(shell: Manifold) -> Manifold:
     """Съёмные вставки под войлок: тонкие гармошки, стоят на столе отдельно и нигде не касаются детали.
     Две пустые прослойки по 0,12 мм под потолком и 0,35 мм по бокам — после печати вынимаются пальцами."""
@@ -533,10 +565,16 @@ def main() -> None:
     print(f"съёмных вставок {len(props.decompose())}, пересечение с войлоком {(props ^ shell).volume():.3f} мм³")
     loose = trimesh.util.concatenate([to_trimesh(q) for q in props.decompose()])
     trimesh.util.concatenate([to_trimesh(shell), loose]).export(out / "yurt_felt_with_supports.stl")
+    walls, top = split_felt(shell)
+    flat = [to_trimesh(walls.rotate((180, 0, 0)).translate((0, 0, Z_CUT))), to_trimesh(top.translate((0, 0, -Z_CUT)))]        # как лежат на столе
+    for f, t in zip(("walls", "dome"), flat):
+        assert t.is_watertight
+        t.export(out / f"yurt_{f}.stl")
+    print(f"верх из двух деталей: стены задевают ядро {(walls ^ core).volume():.3f} мм³, купол держится рёбрышками {(top ^ core).volume():.2f} мм³")
     if os.environ.get("BAMBU_CLI"):
         bambu(out, to_trimesh(core), to_trimesh(shell), loose)
-        bambu_batch(out, "Низ", to_trimesh(core), None, "#00AFCA")
-        bambu_batch(out, "Верх", to_trimesh(shell), loose, "#F3EFE3")
+        bambu_batch(out, "Низ", [("Низ", to_trimesh(core), None)], "#00AFCA")
+        bambu_batch(out, "Верх", [("Стены", flat[0], None), ("Купол", flat[1], None)], "#F3EFE3", step=52.0)
 
 
 def bambu(out: Path, core: trimesh.Trimesh, felt: trimesh.Trimesh, loose: trimesh.Trimesh) -> None:
@@ -567,24 +605,27 @@ def bambu(out: Path, core: trimesh.Trimesh, felt: trimesh.Trimesh, loose: trimes
         print(f"пластина {p['plate']}: {p['time_s'] // 60} мин, {p['weight_g']} г, высота {p['max_z']} мм")
 
 
-def bambu_batch(out: Path, name: str, part: trimesh.Trimesh, loose: trimesh.Trimesh | None, color: str, n: int = 10) -> None:
-    """Проект Bambu A2L: n одинаковых деталей на одном столе. Низ и верх — разные файлы, каждый под свой принтер и цвет."""
+def bambu_batch(out: Path, name: str, kinds, color: str, n: int = 10, step: float = 58.0) -> None:
+    """Проект Bambu A2L: по n штук каждой детали из kinds — [(название, сетка, вставки или None)] — на одном столе, один цвет."""
     from bambu_project import build as build_project
     from sulzer_pump import write_3mf
-    turn = trimesh.transformations.rotation_matrix(math.pi / 4, (0, 0, 1))
-    turn[2, 3] = -part.bounds[0][2]
-    bodies = [(name, part.copy())] + ([("Съёмные вставки", loose.copy())] if loose is not None else [])
-    for _, t in bodies:
-        t.apply_transform(turn)
-    cols, step = 4, 58.0                                     # между деталями около 18 мм; помещается и на стол 256 мм
-    rows = [min(cols, n - k) for k in range(0, n, cols)]
+    kit = []
+    for kind, part, loose in kinds:
+        turn = trimesh.transformations.rotation_matrix(math.pi / 4, (0, 0, 1))
+        turn[2, 3] = -part.bounds[0][2]
+        bodies = [(kind, part.copy())] + ([("Съёмные вставки", loose.copy())] if loose is not None else [])
+        for _, t in bodies:
+            t.apply_transform(turn)
+        kit += [(f"{kind} {i + 1}", bodies) for i in range(n)]
+    cols = 4 if len(kit) <= 12 else 5
+    rows = [min(cols, len(kit) - k) for k in range(0, len(kit), cols)]
     spots = [((c - (m - 1) / 2) * step, ((len(rows) - 1) / 2 - r) * step) for r, m in enumerate(rows) for c in range(m)]
-    write_3mf(out / f"{name}_g.3mf", [(f"{name} {i + 1}", bodies, (60.0 * i, 0.0)) for i in range(n)], "Yurt")
+    write_3mf(out / f"{name}_g.3mf", [(o, b, (60.0 * i, 0.0)) for i, (o, b) in enumerate(kit)], "Yurt")
     spec = {"colors": [color], "bed": (330, 320), "bed_type": "Textured PEI Plate", "plate_names": {"1": f"{name}, {n} шт."},
             "process_overrides": {"wall_loops": "4", "sparse_infill_density": "25%", "seam_position": "back", "wall_generator": "arachne",
                                   "outer_wall_speed": "80", "enable_support": "0"},
-            "objects": [{"name": f"{name} {i + 1}", "plate": 1, "offset": q, "height": float(np.ptp(bodies[0][1].bounds[:, 2])),
-                         "parts": [{"name": b, "filament": 1} for b, _ in bodies]} for i, q in enumerate(spots)]}
+            "objects": [{"name": o, "plate": 1, "offset": q, "height": float(np.ptp(b[0][1].bounds[:, 2])), "parts": [{"name": k, "filament": 1} for k, _ in b]}
+                        for (o, b), q in zip(kit, spots)]}
     for p in build_project(out / f"{name}_g.3mf", out / f"{name}_{n}_A2L.3mf", spec, os.environ["BAMBU_CLI"].split(), "Bambu Lab A2L 0.4 nozzle",
                            "0.12mm High Quality @BBL A2L", "Bambu PLA Basic @BBL A2L 0.4 nozzle", sliced_dst=out / f"{name}_{n}_A2L.gcode.3mf"):
         print(f"{name}, {n} шт.: {p['time_s'] // 60} мин, {p['weight_g']} г, высота {p['max_z']} мм")
