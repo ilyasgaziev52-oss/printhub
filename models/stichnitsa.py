@@ -128,7 +128,7 @@ def mramor() -> dict[str, Manifold]:
     for m in range(-1, 2 * rows + 2):                                                  # алмазная огранка: пирамидки вершинами наружу
         a = np.arange(2 * n) * pi / n
         r = np.where((np.arange(2 * n) + m) % 2 == 0, apex, valley)
-        lev.append(np.c_[r * np.cos(a), r * np.sin(a), np.full(2 * n, m * pitch / 2)])
+        lev.append(np.c_[r * np.cos(a), r * np.sin(a), np.full(2 * n, m * pitch / 2 + 0.06)])     # +0,06: ряды не совпадают с плоскостями реза
     k = 2 * n
     v = np.vstack(lev + [[[0, 0, lev[0][0, 2]]], [[0, 0, lev[-1][0, 2]]]])
     f = []
@@ -142,6 +142,7 @@ def mramor() -> dict[str, Manifold]:
     assert gem.volume() > 0, gem.status()
     # острые вершины срезаны площадками: гипс на них не крошится
     keep = cyl(49.6, 52.3, 0, 2.7, 512) + cyl(52.3, 52.3, 2.69, SPLIT - 2.0, 512) + cyl(52.3, 50.3, SPLIT - 2.01, SPLIT, 512)
+    keep = keep.rotate((0, 0, 0.31))                                                   # и рёбра не ложатся на рёбра
     low = (gem ^ keep).trim_by_plane((0, 0, -1), -SPLIT)
     ap = 1 / cos(pi / n)
     band = Manifold.cylinder(LID - 1.2, 51.6 * ap, 51.6 * ap, n).translate((0, 0, SPLIT)) + \
